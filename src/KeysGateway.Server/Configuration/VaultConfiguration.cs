@@ -1,0 +1,26 @@
+namespace KeysGateway.Server.Configuration;
+
+/// <summary>The Vault endpoint.</summary>
+public sealed class VaultConfiguration
+{
+    /// <summary>Gets or sets a value indicating whether the Vault API runs.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Gets or sets the listen URL, for example <c>https://0.0.0.0:8200</c>. Production requires https.</summary>
+    public string Url { get; set; } = "https://0.0.0.0:8200";
+
+    /// <summary>Gets or sets the TLS certificate (PEM) path.</summary>
+    public string? CertificatePath { get; set; }
+
+    /// <summary>Gets or sets the TLS private key (PEM) path.</summary>
+    public string? CertificateKeyPath { get; set; }
+
+    /// <summary>Gets or sets the environment variable that holds the base64 token pepper (default KEYSGATEWAY_TOKEN_PEPPER).</summary>
+    public string TokenPepperEnvironmentVariable { get; set; } = "KEYSGATEWAY_TOKEN_PEPPER";
+
+    /// <summary>Gets the KV mounts.</summary>
+    public List<MountConfiguration> Mounts { get; } = [];
+
+    /// <summary>Gets the tokens.</summary>
+    public List<TokenConfiguration> Tokens { get; } = [];
+}

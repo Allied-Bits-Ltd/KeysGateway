@@ -1,0 +1,815 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+
+using KeysGateway.Core.Objects;
+using KeysGateway.Core.Protection;
+using KeysGateway.Core.Security;
+using KeysGateway.Core.Storage;
+using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
+
+// Private helpers are ordered by the flow they implement rather than by static/instance.
+#pragma warning disable SA1204
+
+namespace KeysGateway.Core.Kv;
+
+/// <summary>
+/// The KV v2 secret service behind the Vault-compatible API.
+/// </summary>
+/// <remarks>
+/// <para>Each KV path is a MAC-protected container document in the metadata store, holding the version list and
+/// settings. Each version's data is an immutable, envelope-encrypted material record. A write stores the new record and
+/// then advances the container by compare-and-swap, so concurrent writers and check-and-set behave exactly once.</para>
+/// <para>Deleting a secret's metadata ends the container's generation; a later write starts a new generation.</para>
+/// </remarks>
+public sealed partial class KvService : IDisposable
+{
+    private const int DefaultMaxVersions = 10;
+    private const int MaxGenerations = 10000;
+    private const int MaxCasAttempts = 32;
+    private const int QueryPageSize = 500;
+
+    private readonly INamespaceRegistry registry;
+    private readonly TimeProvider time;
+    private readonly ILogger<KvService> logger;
+    private readonly NamespaceKeyring keyring;
+    private readonly PlaintextCache? plaintextCache;
+
+    /// <summary>Initializes a new instance of the <see cref="KvService"/> class.</summary>
+    /// <param name="registry">The namespace registry.</param>
+    /// <param name="time">The time provider.</param>
+    /// <param name="logger">The logger. Secret data is never logged.</param>
+    /// <param name="plaintextCache">The optional plaintext cache, or <see langword="null"/>.</param>
+    public KvService(INamespaceRegistry registry, TimeProvider time, ILogger<KvService> logger, PlaintextCache? plaintextCache = null)
+    {
+        this.registry = registry;
+        this.time = time;
+        this.logger = logger;
+        this.plaintextCache = plaintextCache;
+        keyring = new NamespaceKeyring(time, logger);
+    }
+
+    /// <summary>Reads a version of a secret.</summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path within the mount.</param>
+    /// <param name="version">The version, or <see langword="null"/>/0 for the latest.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The version, with data unless deleted or destroyed; <see langword="null"/> if the secret or version does not exist.</returns>
+    public async Task<KvReadResult?> ReadAsync(GatewayPrincipal principal, KvMount mount, string path, int? version, CancellationToken cancellationToken)
+    {
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Read, cancellationToken).ConfigureAwait(false);
+        (KvContainer? container, _, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
+        if (container is null || container.CurrentVersion == 0)
+        {
+            return null;
+        }
+
+        int wanted = version is null or 0 ? container.CurrentVersion : version.Value;
+        KvStoredVersion? stored = container.Versions.FirstOrDefault(v => v.Version == wanted);
+        if (stored is null)
+        {
+            return null;
+        }
+
+        KvVersionMetadata meta = Meta(stored);
+        if (stored.Destroyed || stored.DeletionTime is not null)
+        {
+            return new KvReadResult(meta, null, container.CustomMetadata);
+        }
+
+        KeyMaterial data = await ReadMaterialAsync(ctx, container, stored, cancellationToken).ConfigureAwait(false);
+        LogRead(principal.Id, mount.Path, wanted);
+        return new KvReadResult(meta, data, container.CustomMetadata);
+    }
+
+    /// <summary>Writes a new version of a secret.</summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="data">The secret data: the client's JSON object, stored byte for byte.</param>
+    /// <param name="cas">The check-and-set value: 0 = only if the secret does not exist; n = only if the current version is n.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The new version's metadata.</returns>
+    public async Task<KvVersionMetadata> WriteAsync(
+        GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int? cas, CancellationToken cancellationToken)
+    {
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Create, cancellationToken).ConfigureAwait(false);
+        if (data.IsEmpty)
+        {
+            throw Invalid("No data provided.");
+        }
+
+        for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
+        {
+            (KvContainer? container, ETag tag, int nextGeneration) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
+            int current = container?.CurrentVersion ?? 0;
+            CheckWriteAllowed(mount, container, cas);
+
+            DateTimeOffset now = time.GetUtcNow();
+            int newVersion = current + 1;
+            KvStoredVersion stored = await StoreVersionAsync(ctx, newVersion, data, now, cancellationToken).ConfigureAwait(false);
+
+            KvContainer updated;
+            if (container is null)
+            {
+                updated = new KvContainer
+                {
+                    Revision = 1,
+                    Mount = mount.Path,
+                    Path = ctx.Path,
+                    Generation = nextGeneration,
+                    CurrentVersion = newVersion,
+                    Created = now,
+                    Updated = now,
+                    Versions = [stored],
+                };
+            }
+            else
+            {
+                List<KvStoredVersion> versions = [.. container.Versions, stored];
+                updated = container with { Revision = container.Revision + 1, CurrentVersion = newVersion, Updated = now, Versions = versions };
+            }
+
+            (updated, List<KvStoredVersion> trimmed) = Trim(updated, mount);
+            MetaKey key = ContainerKey(ctx, updated.Generation);
+            MetaDocument doc = Document(ctx, key, updated);
+            ETag? result = container is null
+                ? await ctx.Ns.Metadata.TryInsertAsync(key, doc, cancellationToken).ConfigureAwait(false)
+                : await ctx.Ns.Metadata.TryReplaceAsync(key, doc, tag, cancellationToken).ConfigureAwait(false);
+            if (result is null)
+            {
+                // Another writer won; discard our record and retry against the new state.
+                await PurgeQuietlyAsync(ctx, stored.RecordId, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            foreach (KvStoredVersion old in trimmed)
+            {
+                await PurgeQuietlyAsync(ctx, old.RecordId, cancellationToken).ConfigureAwait(false);
+            }
+
+            LogWritten(principal.Id, mount.Path, newVersion);
+            return Meta(stored);
+        }
+
+        throw new GatewayException(GatewayError.Conflict, "Too many concurrent writes to this secret; retry the request.");
+    }
+
+    /// <summary>Returns the metadata of a secret, or <see langword="null"/> if it does not exist.</summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The metadata.</returns>
+    public async Task<KvSecretMetadata?> GetMetadataAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
+    {
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ReadMetadata, cancellationToken).ConfigureAwait(false);
+        (KvContainer? container, _, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
+        if (container is null)
+        {
+            return null;
+        }
+
+        // As Vault: 0 until versions have been pruned (max_versions), then the oldest version still kept.
+        int oldest = container.Versions.Count == 0 || container.Versions[0].Version <= 1 ? 0 : container.Versions[0].Version;
+        return new KvSecretMetadata
+        {
+            Path = container.Path,
+            CurrentVersion = container.CurrentVersion,
+            OldestVersion = oldest,
+            MaxVersions = container.MaxVersions,
+            CasRequired = container.CasRequired,
+            Created = container.Created,
+            Updated = container.Updated,
+            CustomMetadata = container.CustomMetadata,
+            Versions = [.. container.Versions.Select(Meta)],
+        };
+    }
+
+    /// <summary>
+    /// Soft-deletes versions (Vault <c>DELETE data/</c> for the latest version, <c>delete/</c> for listed versions).
+    /// The data stays recoverable with <see cref="UndeleteAsync"/>.
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="versions">The versions, or empty for the latest.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public Task SoftDeleteAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
+        => UpdateVersionsAsync(principal, mount, path, versions, GatewayPermissions.Lifecycle, (_, v, now) => v.Destroyed || v.DeletionTime is not null ? v : v with { DeletionTime = now }, cancellationToken);
+
+    /// <summary>Restores soft-deleted versions (Vault <c>undelete/</c>).</summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="versions">The versions.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public Task UndeleteAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
+        => UpdateVersionsAsync(principal, mount, path, versions, GatewayPermissions.Lifecycle, (_, v, _) => v.Destroyed ? v : v with { DeletionTime = null }, cancellationToken);
+
+    /// <summary>
+    /// Destroys versions permanently (Vault <c>destroy/</c>). Requires the Destroy permission and a namespace that allows
+    /// destruction. The material records are tagged as destroyed and scheduled for backend deletion.
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="versions">The versions.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public async Task DestroyAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(versions);
+        if (versions.Count == 0)
+        {
+            throw Invalid("No versions provided.");
+        }
+
+        (List<KvStoredVersion> destroyed, Context ctx, MetaKey key) = await UpdateVersionsAsync(
+            principal, mount, path, versions, GatewayPermissions.Destroy, DestroyVersion, cancellationToken, requireAllowDestroy: true).ConfigureAwait(false);
+        if (destroyed.Count > 0)
+        {
+            await RetireNowAsync(ctx, key, destroyed, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Deletes a secret's metadata and all its versions (Vault <c>DELETE metadata/</c>). Requires the Destroy permission
+    /// and a namespace that allows destruction. A later write creates a fresh secret (new generation).
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public async Task DeleteMetadataAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
+    {
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Destroy, cancellationToken).ConfigureAwait(false);
+        RequireAllowDestroy(ctx);
+        for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
+        {
+            (KvContainer? container, ETag tag, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
+            if (container is null)
+            {
+                return; // Vault answers 204 for a missing secret
+            }
+
+            KvContainer deleted = container with
+            {
+                Revision = container.Revision + 1,
+                MetadataDeleted = true,
+                Updated = time.GetUtcNow(),
+                Versions = [.. container.Versions.Select(v => DestroyVersion(ctx.Ns.Options.DestroyPolicy, v, time.GetUtcNow()))],
+            };
+            MetaKey key = ContainerKey(ctx, container.Generation);
+            if (await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, deleted), tag, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                await RetireNowAsync(ctx, key, container.Versions.Where(v => !v.Destroyed), cancellationToken).ConfigureAwait(false);
+                LogMetadataDeleted(principal.Id, mount.Path);
+                return;
+            }
+        }
+
+        throw new GatewayException(GatewayError.Conflict, "Too many concurrent changes to this secret; retry the request.");
+    }
+
+    /// <summary>Updates a secret's settings (Vault <c>POST metadata/</c>).</summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="maxVersions">The new maximum number of versions, if given.</param>
+    /// <param name="casRequired">The new check-and-set requirement, if given.</param>
+    /// <param name="customMetadata">The new custom metadata, if given.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public async Task UpdateMetadataAsync(
+        GatewayPrincipal principal, KvMount mount, string path, int? maxVersions, bool? casRequired, IReadOnlyDictionary<string, string>? customMetadata, CancellationToken cancellationToken)
+    {
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ModifyAttributes, cancellationToken).ConfigureAwait(false);
+        if (maxVersions is < 0)
+        {
+            throw Invalid("max_versions must not be negative.");
+        }
+
+        if (customMetadata is { Count: > 64 } || customMetadata?.Any(p => p.Key.Length > 128 || p.Value.Length > 512) == true)
+        {
+            throw Invalid("custom_metadata is too large (at most 64 keys, 128-character keys, 512-character values).");
+        }
+
+        for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
+        {
+            (KvContainer? container, ETag tag, int nextGeneration) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
+            DateTimeOffset now = time.GetUtcNow();
+            KvContainer updated = (container ?? new KvContainer { Mount = mount.Path, Path = ctx.Path, Generation = nextGeneration, Created = now }) with
+            {
+                Revision = (container?.Revision ?? 0) + 1,
+                Updated = now,
+                MaxVersions = maxVersions ?? container?.MaxVersions ?? 0,
+                CasRequired = casRequired ?? container?.CasRequired ?? false,
+                CustomMetadata = customMetadata ?? container?.CustomMetadata,
+            };
+            MetaKey key = ContainerKey(ctx, updated.Generation);
+            ETag? result = container is null
+                ? await ctx.Ns.Metadata.TryInsertAsync(key, Document(ctx, key, updated), cancellationToken).ConfigureAwait(false)
+                : await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, updated), tag, cancellationToken).ConfigureAwait(false);
+            if (result is not null)
+            {
+                return;
+            }
+        }
+
+        throw new GatewayException(GatewayError.Conflict, "Too many concurrent changes to this secret; retry the request.");
+    }
+
+    /// <summary>
+    /// Lists the direct children of a folder: secret names, and sub-folder names ending with "/". Ordered ordinally.
+    /// Secrets whose metadata was deleted are not listed; soft-deleted secrets are (as in Vault).
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="folder">The folder path within the mount ("" for the root), without trailing slash.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The keys.</returns>
+    public async Task<IReadOnlyList<string>> ListAsync(GatewayPrincipal principal, KvMount mount, string folder, CancellationToken cancellationToken)
+    {
+        Context ctx = await OpenAsync(principal, mount, folder, GatewayPermissions.Locate, cancellationToken, allowEmptyPath: true).ConfigureAwait(false);
+        string prefix = ctx.Path.Length == 0 ? string.Empty : ctx.Path + "/";
+        SortedSet<string> keys = new(StringComparer.Ordinal);
+        Dictionary<string, string> filter = new(StringComparer.Ordinal) { ["kvanc." + FolderHash(ctx, ctx.Path)] = "1" };
+        string? after = null;
+        while (true)
+        {
+            int count = 0;
+            await foreach (MetaEntry entry in ctx.Ns.Metadata.QueryAsync(
+                new MetaPartition(ctx.Ns.Id), new MetaFilter(MetadataLayout.KvPrefix, filter), new MetaPage(after, QueryPageSize), cancellationToken).ConfigureAwait(false))
+            {
+                count++;
+                after = entry.Key.Key;
+                KvContainer container = SignedDocuments.Verify<KvContainer>(ctx.Keys, entry.Key, entry.Document.Body);
+                if (container.MetadataDeleted || !string.Equals(container.Mount, mount.Path, StringComparison.Ordinal)
+                    || !container.Path.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string rest = container.Path[prefix.Length..];
+                int slash = rest.IndexOf('/', StringComparison.Ordinal);
+                keys.Add(slash < 0 ? rest : rest[..(slash + 1)]);
+            }
+
+            if (count < QueryPageSize)
+            {
+                break;
+            }
+        }
+
+        return [.. keys];
+    }
+
+    /// <inheritdoc/>
+    public void Dispose() => keyring.Dispose();
+
+    /// <summary>Validates and normalizes a KV path: segments separated by '/', no empty, '.' or '..' segments, no control characters.</summary>
+    /// <param name="path">The path.</param>
+    /// <param name="allowEmpty">Whether the empty path (mount root) is allowed.</param>
+    /// <returns>The normalized path.</returns>
+    public static string NormalizePath(string path, bool allowEmpty = false)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        string trimmed = path.Trim('/');
+        if (trimmed.Length == 0)
+        {
+            return allowEmpty ? string.Empty : throw Invalid("The secret path is empty.");
+        }
+
+        if (trimmed.Length > 1024)
+        {
+            throw Invalid("The secret path is too long.");
+        }
+
+        foreach (string segment in trimmed.Split('/'))
+        {
+            if (segment.Length == 0 || segment is "." or "..")
+            {
+                throw Invalid("The secret path contains an empty or relative segment.");
+            }
+        }
+
+        if (trimmed.Any(char.IsControl))
+        {
+            throw Invalid("The secret path contains control characters.");
+        }
+
+        return trimmed;
+    }
+
+    private static GatewayException Invalid(string message) => new(GatewayError.InvalidRequest, message);
+
+    private static KvVersionMetadata Meta(KvStoredVersion v) => new(v.Version, v.Created, v.DeletionTime, v.Destroyed);
+
+    private static MetaKey ContainerKey(Context ctx, int generation) => MetadataLayout.KvContainerKey(ctx.Ns.Id, ctx.PathHash, generation);
+
+    private static string FolderHash(Context ctx, string folder) => MetadataLayout.KvFolderHash(ctx.Keys, ctx.Mount.Path, folder);
+
+    private static void CheckWriteAllowed(KvMount mount, KvContainer? container, int? cas)
+    {
+        int current = container?.CurrentVersion ?? 0;
+        bool casRequired = mount.CasRequired || container?.CasRequired == true;
+        if (casRequired && cas is null)
+        {
+            throw Invalid("check-and-set parameter required for this call");
+        }
+
+        if (cas is not null && cas.Value != current)
+        {
+            throw Invalid("check-and-set parameter did not match the current version");
+        }
+
+        if (mount.WritePolicy == KvWritePolicy.WriteOnce && container is not null && current >= 1
+            && container.Versions.FirstOrDefault(v => v.Version == current) is { Destroyed: false })
+        {
+            // The secret already has a live (possibly soft-deleted) latest version. Database keys must never change.
+            throw Invalid("check-and-set parameter did not match the current version");
+        }
+    }
+
+    private static (KvContainer Container, List<KvStoredVersion> Trimmed) Trim(KvContainer container, KvMount mount)
+    {
+        int max = DefaultMaxVersions;
+        if (container.MaxVersions > 0)
+        {
+            max = container.MaxVersions;
+        }
+        else if (mount.MaxVersions > 0)
+        {
+            max = mount.MaxVersions;
+        }
+
+        if (container.Versions.Count <= max)
+        {
+            return (container, []);
+        }
+
+        List<KvStoredVersion> trimmed = [.. container.Versions.Take(container.Versions.Count - max)];
+        return (container with { Versions = [.. container.Versions.Skip(container.Versions.Count - max)] }, trimmed);
+    }
+
+    private static MetaDocument Document(Context ctx, MetaKey key, KvContainer container) => MetadataLayout.KvDocument(ctx.Keys, key, container);
+
+    private static void RequireAllowDestroy(Context ctx)
+    {
+        if (!ctx.Ns.Options.AllowDestroy)
+        {
+            throw new GatewayException(GatewayError.PermissionDenied, "Destruction is disabled for this namespace.");
+        }
+    }
+
+    private static byte[] MaterialMac(NamespaceKeys keys, string uid, ReadOnlySpan<byte> data) => MetadataLayout.MaterialMac(keys, uid, data);
+
+    private async Task<(List<KvStoredVersion> Changed, Context Ctx, MetaKey Key)> UpdateVersionsAsync(
+        GatewayPrincipal principal,
+        KvMount mount,
+        string path,
+        IReadOnlyCollection<int> versions,
+        GatewayPermissions permission,
+        Func<DestroyPolicy, KvStoredVersion, DateTimeOffset, KvStoredVersion> change,
+        CancellationToken cancellationToken,
+        bool requireAllowDestroy = false)
+    {
+        ArgumentNullException.ThrowIfNull(versions);
+        Context ctx = await OpenAsync(principal, mount, path, permission, cancellationToken).ConfigureAwait(false);
+        if (requireAllowDestroy)
+        {
+            RequireAllowDestroy(ctx);
+        }
+
+        for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
+        {
+            (KvContainer? container, ETag tag, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
+            if (container is null || container.CurrentVersion == 0)
+            {
+                return ([], ctx, default);
+            }
+
+            HashSet<int> wanted = versions.Count == 0 ? [container.CurrentVersion] : [.. versions];
+            DateTimeOffset now = time.GetUtcNow();
+            List<KvStoredVersion> changed = [];
+            List<KvStoredVersion> all = [];
+            foreach (KvStoredVersion v in container.Versions)
+            {
+                KvStoredVersion next = wanted.Contains(v.Version) ? change(ctx.Ns.Options.DestroyPolicy, v, now) : v;
+                if (!ReferenceEquals(next, v) && next != v)
+                {
+                    changed.Add(next);
+                }
+
+                all.Add(next);
+            }
+
+            MetaKey key = ContainerKey(ctx, container.Generation);
+            if (changed.Count == 0)
+            {
+                return ([], ctx, key);
+            }
+
+            KvContainer updated = container with { Revision = container.Revision + 1, Updated = now, Versions = all };
+            if (await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, updated), tag, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                return (changed, ctx, key);
+            }
+        }
+
+        throw new GatewayException(GatewayError.Conflict, "Too many concurrent changes to this secret; retry the request.");
+    }
+
+    private async Task<Context> OpenAsync(
+        GatewayPrincipal principal, KvMount mount, string path, GatewayPermissions permission, CancellationToken ct, bool allowEmptyPath = false)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        ArgumentNullException.ThrowIfNull(mount);
+        principal.Demand(permission);
+        if (principal.Namespace != mount.Namespace)
+        {
+            throw new GatewayException(GatewayError.PermissionDenied, "permission denied");
+        }
+
+        string normalized = NormalizePath(path, allowEmptyPath);
+        GatewayNamespace ns = registry.GetNamespace(mount.Namespace);
+        NamespaceKeys keys = await keyring.GetAsync(ns, ct).ConfigureAwait(false);
+        return new Context(ns, keys, mount, normalized, MetadataLayout.KvPathHash(keys, mount.Path, normalized));
+    }
+
+    private static async Task<(KvContainer? Container, ETag Tag, int NextGeneration)> LoadLiveAsync(Context ctx, CancellationToken ct)
+    {
+        KvContainer? live = null;
+        ETag liveTag = default;
+        int g = 1;
+        for (; g <= MaxGenerations; g++)
+        {
+            MetaKey key = ContainerKey(ctx, g);
+            MetaEntry? entry = await ctx.Ns.Metadata.GetAsync(key, ct).ConfigureAwait(false);
+            if (entry is null)
+            {
+                break;
+            }
+
+            KvContainer container = SignedDocuments.Verify<KvContainer>(ctx.Keys, key, entry.Document.Body);
+            if (!string.Equals(container.Path, ctx.Path, StringComparison.Ordinal) || container.Generation != g)
+            {
+                throw new GatewayException(GatewayError.IntegrityFailure, "A secret's metadata does not match its key.");
+            }
+
+            (live, liveTag) = container.MetadataDeleted ? (null, default(ETag)) : (container, entry.ETag);
+        }
+
+        return (live, liveTag, g);
+    }
+
+    private static async Task<KvStoredVersion> StoreVersionAsync(Context ctx, int version, ReadOnlyMemory<byte> data, DateTimeOffset now, CancellationToken ct)
+    {
+        ObjectId uid = ObjectId.New();
+        MaterialRecordId recordId = MaterialRecordId.New();
+        EnvelopeHeader header = new(ctx.Ns.Id.Value, uid.Value, recordId.Value, ManagedObjectKind.KvSecretVersion, string.Empty, data.Length);
+        SealedDescriptor descriptor = new() { Created = now, InitialState = ObjectState.Active, KvMount = ctx.Mount.Path, KvPath = ctx.Path, KvVersion = version };
+        ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, data, ctx.Ns.Protector, ct).ConfigureAwait(false);
+        if (record.Payload.Length > ctx.Ns.Material.Capabilities.MaxRecordSize)
+        {
+            throw new GatewayException(GatewayError.TooLarge, "The secret is too large for the configured backend.");
+        }
+
+        await ctx.Ns.Material.PutAsync(new MaterialPartition(ctx.Ns.Id), recordId, record, ct).ConfigureAwait(false);
+        return new KvStoredVersion
+        {
+            Version = version,
+            Uid = uid.Value,
+            RecordId = recordId.Value,
+            MaterialMac = Convert.ToBase64String(MaterialMac(ctx.Keys, uid.Value, data.Span)),
+            Length = data.Length,
+            Created = now,
+        };
+    }
+
+    private async Task<KeyMaterial> ReadMaterialAsync(Context ctx, KvContainer container, KvStoredVersion stored, CancellationToken ct)
+    {
+        if (!MaterialRecordId.TryParse(stored.RecordId, out MaterialRecordId recordId))
+        {
+            throw new GatewayException(GatewayError.IntegrityFailure, "A secret's metadata is inconsistent.");
+        }
+
+        // The cached copy is checked against the (freshly read) metadata's MAC like a decrypted one.
+        if (plaintextCache?.TryGet(ctx.Ns.Id, recordId.Value) is { } cached)
+        {
+            if (CryptographicOperations.FixedTimeEquals(MaterialMac(ctx.Keys, stored.Uid, cached.Span), Convert.FromBase64String(stored.MaterialMac)))
+            {
+                return cached;
+            }
+
+            cached.Dispose();
+            plaintextCache.Remove(ctx.Ns.Id, recordId.Value);
+        }
+
+        ProtectedRecord record = await ctx.Ns.Material.GetAsync(new MaterialPartition(ctx.Ns.Id), recordId, ct).ConfigureAwait(false)
+            ?? throw new GatewayException(GatewayError.IntegrityFailure, "A secret version's material record is missing or has been destroyed.");
+        EnvelopeHeader expected = new(ctx.Ns.Id.Value, stored.Uid, stored.RecordId, ManagedObjectKind.KvSecretVersion, string.Empty, stored.Length);
+        (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ctx.Ns.Protector, ct).ConfigureAwait(false);
+        if (!CryptographicOperations.FixedTimeEquals(MaterialMac(ctx.Keys, stored.Uid, material.Span), Convert.FromBase64String(stored.MaterialMac))
+            || descriptor.KvVersion != stored.Version || !string.Equals(descriptor.KvPath, container.Path, StringComparison.Ordinal))
+        {
+            material.Dispose();
+            throw new GatewayException(GatewayError.IntegrityFailure, "A secret version failed integrity verification.");
+        }
+
+        plaintextCache?.Put(ctx.Ns.Id, recordId.Value, material.Span);
+        return material;
+    }
+
+    // Destroys a version: its data is refused at once; its material is deleted when the namespace's destroy policy says.
+    private static KvStoredVersion DestroyVersion(DestroyPolicy policy, KvStoredVersion v, DateTimeOffset now)
+    {
+        if (v.Destroyed)
+        {
+            return v;
+        }
+
+        DateTimeOffset due = policy.Mode == DestroyMode.Grace ? now.AddDays(policy.Days) : now;
+        return v with { Destroyed = true, MaterialDeletionDate = due };
+    }
+
+    // Retires just-destroyed versions at once: zero cached plaintext, then tag (and, if due, delete) the material.
+    // Whatever fails here stays pending in the container and is retried by RetireDestroyedMaterialAsync.
+    private async Task RetireNowAsync(Context ctx, MetaKey key, IEnumerable<KvStoredVersion> destroyed, CancellationToken ct)
+    {
+        foreach (KvStoredVersion v in destroyed)
+        {
+            if (MaterialRecordId.TryParse(v.RecordId, out MaterialRecordId id))
+            {
+                plaintextCache?.Remove(ctx.Ns.Id, id.Value); // zero a cached copy now rather than at expiry
+            }
+        }
+
+        try
+        {
+            MetaEntry? entry = await ctx.Ns.Metadata.GetAsync(key, ct).ConfigureAwait(false);
+            if (entry is not null)
+            {
+                KvContainer container = SignedDocuments.Verify<KvContainer>(ctx.Keys, entry.Key, entry.Document.Body);
+                await AdvanceRetirementAsync(ctx.Ns, ctx.Keys, key, container, entry.ETag, ct).ConfigureAwait(false);
+            }
+        }
+        catch (StorageUnavailableException ex)
+        {
+            LogRetireFailed(ctx.Mount.Path, ex.GetType().Name); // the destroy is committed; the reconciler retries the rest
+        }
+    }
+
+    /// <summary>
+    /// Tags the material of destroyed KV versions as destroyed and requests backend deletion when the namespace's destroy
+    /// policy says so, including versions whose retirement failed earlier. Idempotent; safe to run from several instances.
+    /// </summary>
+    /// <param name="namespaceId">The namespace.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The number of versions whose material state advanced.</returns>
+    public async Task<int> RetireDestroyedMaterialAsync(NamespaceId namespaceId, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = registry.GetNamespace(namespaceId);
+        NamespaceKeys keys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, string> filter = new(StringComparer.Ordinal) { ["kvretire"] = "1" };
+        List<MetaEntry> pending = [];
+        string? after = null;
+        while (true)
+        {
+            int count = 0;
+            await foreach (MetaEntry entry in ns.Metadata.QueryAsync(
+                new MetaPartition(ns.Id), new MetaFilter(MetadataLayout.KvPrefix, filter), new MetaPage(after, QueryPageSize), cancellationToken).ConfigureAwait(false))
+            {
+                count++;
+                after = entry.Key.Key;
+                pending.Add(entry);
+            }
+
+            if (count < QueryPageSize)
+            {
+                break;
+            }
+        }
+
+        int advanced = 0;
+        foreach (MetaEntry entry in pending)
+        {
+            KvContainer container = SignedDocuments.Verify<KvContainer>(keys, entry.Key, entry.Document.Body);
+            advanced += await AdvanceRetirementAsync(ns, keys, entry.Key, container, entry.ETag, cancellationToken).ConfigureAwait(false);
+        }
+
+        return advanced;
+    }
+
+    // Moves the material of each destroyed version one step further: tag it, then (when due) request deletion. Returns
+    // the number of versions that advanced and were saved; a lost compare-and-swap leaves them for the next run.
+    private async Task<int> AdvanceRetirementAsync(GatewayNamespace ns, NamespaceKeys keys, MetaKey key, KvContainer container, ETag tag, CancellationToken ct)
+    {
+        DateTimeOffset now = time.GetUtcNow();
+        DestroyPolicy policy = ns.Options.DestroyPolicy;
+        MaterialPartition partition = new(ns.Id);
+        int advanced = 0;
+        List<KvStoredVersion> versions = new(container.Versions.Count);
+        foreach (KvStoredVersion v in container.Versions)
+        {
+            KvStoredVersion next = v;
+            if (v.RetirementPending)
+            {
+                try
+                {
+                    next = await AdvanceVersionAsync(ns, partition, policy, v, now, ct).ConfigureAwait(false);
+                }
+                catch (StorageUnavailableException ex)
+                {
+                    LogRetireFailed(container.Mount, ex.GetType().Name);
+                }
+            }
+
+            if (next != v)
+            {
+                advanced++;
+            }
+
+            versions.Add(next);
+        }
+
+        if (advanced == 0)
+        {
+            return 0;
+        }
+
+        KvContainer updated = container with { Revision = container.Revision + 1, Versions = versions };
+        return await ns.Metadata.TryReplaceAsync(key, MetadataLayout.KvDocument(keys, key, updated), tag, ct).ConfigureAwait(false) is null ? 0 : advanced;
+    }
+
+    private static async Task<KvStoredVersion> AdvanceVersionAsync(
+        GatewayNamespace ns, MaterialPartition partition, DestroyPolicy policy, KvStoredVersion v, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!MaterialRecordId.TryParse(v.RecordId, out MaterialRecordId id))
+        {
+            return v with { MaterialDestroyTagged = true, MaterialDeletionRequested = true }; // no record to retire
+        }
+
+        KvStoredVersion next = v;
+        try
+        {
+            if (!next.MaterialDestroyTagged)
+            {
+                await ns.Material.MarkDestroyedAsync(partition, id, ct).ConfigureAwait(false);
+                next = next with { MaterialDestroyTagged = true };
+            }
+
+            if ((next.MaterialDeletionDate ?? now) <= now)
+            {
+                DeletionMode mode = policy.Mode == DestroyMode.Purge ? DeletionMode.Purge : DeletionMode.Window(policy.BackendRecoveryDays);
+                await ns.Material.ScheduleDeletionAsync(partition, id, mode, ct).ConfigureAwait(false);
+                next = next with { MaterialDeletionRequested = true };
+            }
+        }
+        catch (StorageConflictException)
+        {
+            next = next with { MaterialDestroyTagged = true, MaterialDeletionRequested = true }; // already gone
+        }
+
+        return next;
+    }
+
+    private async Task PurgeQuietlyAsync(Context ctx, string recordId, CancellationToken ct)
+    {
+        if (!MaterialRecordId.TryParse(recordId, out MaterialRecordId id))
+        {
+            return;
+        }
+
+        plaintextCache?.Remove(ctx.Ns.Id, id.Value);
+        try
+        {
+            await ctx.Ns.Material.ScheduleDeletionAsync(new MaterialPartition(ctx.Ns.Id), id, DeletionMode.Purge, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is StorageConflictException or StorageUnavailableException)
+        {
+            LogRetireFailed(ctx.Mount.Path, ex.GetType().Name);
+        }
+    }
+
+    [LoggerMessage(EventId = 1101, Level = LogLevel.Information, Message = "KV read {Mount} version {Version} by {Principal}")]
+    private partial void LogRead(string principal, string mount, int version);
+
+    [LoggerMessage(EventId = 1102, Level = LogLevel.Information, Message = "KV write {Mount} version {Version} by {Principal}")]
+    private partial void LogWritten(string principal, string mount, int version);
+
+    [LoggerMessage(EventId = 1103, Level = LogLevel.Warning, Message = "KV metadata deleted in {Mount} by {Principal}")]
+    private partial void LogMetadataDeleted(string principal, string mount);
+
+    [LoggerMessage(EventId = 1104, Level = LogLevel.Warning, Message = "KV material cleanup in {Mount} deferred: {Reason}")]
+    private partial void LogRetireFailed(string mount, string reason);
+
+    private sealed record Context(GatewayNamespace Ns, NamespaceKeys Keys, KvMount Mount, string Path, string PathHash);
+}

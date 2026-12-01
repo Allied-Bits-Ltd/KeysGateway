@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Vault</RootNamespace>
+    <Description>HashiCorp-Vault-compatible KV v2 API for KeysGateway, as ASP.NET Core endpoints (app.MapVaultApi()).</Description>
+    <PackageTags>keys-gateway;vault;kv-v2;aspnetcore;key-management</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Core\KeysGateway.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Vault.Tests" />
+  </ItemGroup>
+</Project>

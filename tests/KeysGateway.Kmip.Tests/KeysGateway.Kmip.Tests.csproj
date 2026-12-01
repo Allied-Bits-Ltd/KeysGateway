@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\KeysGateway.Kmip\KeysGateway.Kmip.csproj" />
+    <ProjectReference Include="..\KeysGateway.TestUtilities\KeysGateway.TestUtilities.csproj" />
+    <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="TestData\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

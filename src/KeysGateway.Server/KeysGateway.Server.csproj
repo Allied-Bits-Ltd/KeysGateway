@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Server</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Description>KeysGateway demo/production host: KMIP listener and Vault-compatible API in one process.</Description>
+    <UserSecretsId>keysgateway-server</UserSecretsId>
+    <!-- Host application: configuration classes must be public with List<T> properties for binding; the console
+         commands write synchronously; TLS versions are pinned deliberately (TLS 1.2 and 1.3 only); string == is ordinal. -->
+    <NoWarn>$(NoWarn);CA1515;CA1002;CA1056;CA1849;S6966;CA5398;MA0006;S3358</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Core\KeysGateway.Core.csproj" />
+    <ProjectReference Include="..\KeysGateway.Kmip\KeysGateway.Kmip.csproj" />
+    <ProjectReference Include="..\KeysGateway.Vault\KeysGateway.Vault.csproj" />
+    <ProjectReference Include="..\KeysGateway.Storage.Sqlite\KeysGateway.Storage.Sqlite.csproj" />
+    <ProjectReference Include="..\KeysGateway.Backends.Aws\KeysGateway.Backends.Aws.csproj" />
+    <ProjectReference Include="..\KeysGateway.Backends.Azure\KeysGateway.Backends.Azure.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Server.Tests" />
+  </ItemGroup>
+</Project>

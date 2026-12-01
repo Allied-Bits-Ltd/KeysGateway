@@ -1,0 +1,540 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+
+using Amazon;
+using Amazon.Runtime;
+using Amazon.SecretsManager;
+using Amazon.SecretsManager.Model;
+
+using KeysGateway.Health;
+using KeysGateway.Storage;
+
+namespace KeysGateway.Backends.Aws;
+
+/// <summary>
+/// An <see cref="IMaterialStore"/> over AWS Secrets Manager. Each material record is one secret named
+/// <c>{Prefix}/{namespace}/{recordId}</c>, created once with <c>CreateSecret</c> and never updated.
+/// </summary>
+/// <remarks>
+/// <para><b>Stored format.</b> The secret's <c>SecretBinary</c> is one format-version byte followed by the record
+/// payload. <c>GetSecretValue</c> does not return tags, so the version travels with the value; it is also written to the
+/// <c>kg:format</c> tag for operators. The largest accepted payload is therefore 65,535 bytes (the Secrets Manager value
+/// limit, 65,536, minus the version byte). A secret without a binary value is returned with format version 0, which the
+/// envelope reader rejects (fail closed).</para>
+/// <para><b>Idempotent create.</b> <c>ClientRequestToken</c> is derived deterministically from the secret name, so a
+/// retried <c>PutAsync</c> with the same bytes succeeds. If the name already exists, the stored value is read back:
+/// identical bytes mean a retry of the same put (success); different bytes, or a secret scheduled for deletion (which
+/// keeps the name reserved), raise <see cref="StorageConflictException"/>.</para>
+/// <para><b>Deletion.</b> Recoverable windows are clamped to the Secrets Manager range of 7 to 30 days. While a secret
+/// is scheduled for deletion it is unreadable, so <see cref="GetAsync"/> returns <see langword="null"/>.
+/// <c>ForceDeleteWithoutRecovery</c> does not report missing secrets, so a purge of a missing record still returns a
+/// date.</para>
+/// <para><b>Destroyed records.</b> <see cref="MarkDestroyedAsync"/> sets the <c>kg:destroyed</c> tag (for listing and
+/// rebuild) and attaches the <see cref="DestroyedStage"/> staging label to the record's only version, which
+/// <c>GetSecretValue</c> returns; <see cref="GetAsync"/> then refuses the record. This needs
+/// <c>secretsmanager:TagResource</c> and <c>secretsmanager:UpdateSecretVersionStage</c>.</para>
+/// <para><b>Failures.</b> Throttling, service errors, network failures, timeouts and access-denied responses raise
+/// <see cref="StorageUnavailableException"/> with a message that names only the operation and the AWS error code.
+/// Every call is bounded by <see cref="AwsSecretsManagerStoreOptions.OperationTimeout"/>.</para>
+/// <para><b>Consistency.</b> Secrets Manager is eventually consistent and <c>ListSecrets</c> may lag by up to five
+/// minutes; <see cref="ListAsync"/> is used only by the offline metadata-rebuild tool.</para>
+/// </remarks>
+public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHealthCheck, IDisposable
+{
+    /// <summary>The largest record payload accepted, in bytes (the 64 KiB value limit minus the format byte).</summary>
+    public const int MaxRecordSize = 65536 - 1;
+
+    /// <summary>The shortest recoverable deletion window Secrets Manager supports, in days.</summary>
+    public const int MinDeletionWindowDays = 7;
+
+    /// <summary>The longest recoverable deletion window Secrets Manager supports, in days.</summary>
+    public const int MaxDeletionWindowDays = 30;
+
+    /// <summary>The tag key that holds the namespace.</summary>
+    public const string NamespaceTag = "kg:ns";
+
+    /// <summary>The tag key that holds the record format version.</summary>
+    public const string FormatTag = "kg:format";
+
+    /// <summary>The tag key set to "true" by <see cref="MarkDestroyedAsync"/>.</summary>
+    public const string DestroyedTag = "kg:destroyed";
+
+    /// <summary>
+    /// The staging label added to a destroyed record's version. Unlike tags, staging labels come back with
+    /// GetSecretValue, so a read refuses destroyed material without an extra call.
+    /// </summary>
+    public const string DestroyedStage = "KG_DESTROYED";
+
+    private const string Service = "AWS Secrets Manager";
+    private const int MaxPrefixLength = 256;
+    private const int SdkRequestTimeoutSeconds = 3;
+
+    private static readonly MaterialStoreCapabilities StoreCapabilities = new(
+        "aws-secrets-manager",
+        MaxRecordSize,
+        MinDeletionWindowDays,
+        MaxDeletionWindowDays,
+        SupportsPurge: true,
+        IsDurableReplicated: true);
+
+    private readonly AwsSecretsManagerStoreOptions options;
+    private readonly IAmazonSecretsManager client;
+    private readonly bool ownsClient;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AwsSecretsManagerMaterialStore"/> class with credentials from the
+    /// AWS SDK default chain.
+    /// </summary>
+    /// <param name="options">The options.</param>
+    public AwsSecretsManagerMaterialStore(AwsSecretsManagerStoreOptions options)
+        : this(options, CreateClient(options ?? throw new ArgumentNullException(nameof(options)), credentials: null), ownsClient: true)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="AwsSecretsManagerMaterialStore"/> class with explicit credentials.</summary>
+    /// <param name="options">The options.</param>
+    /// <param name="credentials">The credentials, for example from a custom provider.</param>
+    public AwsSecretsManagerMaterialStore(AwsSecretsManagerStoreOptions options, AWSCredentials credentials)
+        : this(options, CreateClient(options ?? throw new ArgumentNullException(nameof(options)), credentials ?? throw new ArgumentNullException(nameof(credentials))), ownsClient: true)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AwsSecretsManagerMaterialStore"/> class over an existing client,
+    /// which the store does not dispose. Used for tests and custom endpoints.
+    /// </summary>
+    /// <param name="options">The options. <see cref="AwsSecretsManagerStoreOptions.Region"/> is informational here.</param>
+    /// <param name="client">The Secrets Manager client.</param>
+    public AwsSecretsManagerMaterialStore(AwsSecretsManagerStoreOptions options, IAmazonSecretsManager client)
+        : this(options, client, ownsClient: false)
+    {
+    }
+
+    private AwsSecretsManagerMaterialStore(AwsSecretsManagerStoreOptions options, IAmazonSecretsManager client, bool ownsClient)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        Validate(options);
+        this.options = options;
+        this.client = client;
+        this.ownsClient = ownsClient;
+    }
+
+    /// <summary>Validates a secret name prefix.</summary>
+    /// <param name="prefix">The prefix.</param>
+    /// <returns><see langword="true"/> if the prefix is usable.</returns>
+    public static bool IsValidPrefix(string? prefix)
+    {
+        if (string.IsNullOrEmpty(prefix) || prefix.Length > MaxPrefixLength || prefix[0] == '/' || prefix[^1] == '/'
+            || prefix.Contains("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (char c in prefix)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('/' or '_' or '+' or '=' or '.' or '@' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc/>
+    public MaterialStoreCapabilities Capabilities => StoreCapabilities;
+
+    /// <inheritdoc/>
+    public async Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        if (record.FormatVersion is < 1 or > byte.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(record), record.FormatVersion, "The record format version must be between 1 and 255.");
+        }
+
+        if (record.Payload.Length > MaxRecordSize)
+        {
+            throw new ArgumentException("The record exceeds the maximum record size.", nameof(record));
+        }
+
+        string name = SecretName(partition, id);
+        byte[] stored = Encode(record);
+        bool exists;
+        using (MemoryStream binary = new(stored, writable: false))
+        {
+            CreateSecretRequest request = new()
+            {
+                Name = name,
+                SecretBinary = binary,
+                ClientRequestToken = RequestToken(name),
+                Description = "KeysGateway protected material record (ciphertext only).",
+                KmsKeyId = options.KmsKeyId,
+                Tags =
+                [
+                    new Tag { Key = NamespaceTag, Value = partition.Namespace.Value },
+                    new Tag { Key = FormatTag, Value = record.FormatVersion.ToString(CultureInfo.InvariantCulture) },
+                ],
+            };
+
+            try
+            {
+                await CallAsync("CreateSecret", t => client.CreateSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
+                exists = false;
+            }
+            catch (ResourceExistsException)
+            {
+                exists = true;
+            }
+            catch (InvalidRequestException ex)
+            {
+                // The name is held by a secret scheduled for deletion (or the request is otherwise refused).
+                throw new StorageConflictException("A material record with this identifier exists and is scheduled for deletion.", ex);
+            }
+            catch (ResourceNotFoundException ex)
+            {
+                throw new StorageUnavailableException($"{Service} could not find a resource needed by CreateSecret. Check the configured KmsKeyId.", ex);
+            }
+        }
+
+        if (!exists)
+        {
+            return;
+        }
+
+        // The name exists: either a retry of this put whose first response was lost, or a genuine conflict.
+        byte[]? existing = await ReadStoredAsync(name, cancellationToken).ConfigureAwait(false);
+        if (existing is null)
+        {
+            throw new StorageConflictException("A material record with this identifier exists but cannot be read (it may be scheduled for deletion).");
+        }
+
+        if (!CryptographicOperations.FixedTimeEquals(existing, stored))
+        {
+            throw new StorageConflictException("A material record with this identifier already exists.");
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+    {
+        byte[]? stored = await ReadStoredAsync(SecretName(partition, id), cancellationToken).ConfigureAwait(false);
+        return stored is null ? null : Decode(stored);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// A window shorter than 7 days is raised to 7 and a longer one than 30 is lowered to 30 (Secrets Manager limits).
+    /// Scheduling a record that is already scheduled returns <see langword="null"/> (date unknown) and leaves the
+    /// existing schedule in place.
+    /// </remarks>
+    public async Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+    {
+        DeleteSecretRequest request = mode.Kind switch
+        {
+            DeletionKind.Window => new DeleteSecretRequest
+            {
+                RecoveryWindowInDays = Math.Clamp(mode.WindowDays, MinDeletionWindowDays, MaxDeletionWindowDays),
+            },
+            DeletionKind.Purge => new DeleteSecretRequest { ForceDeleteWithoutRecovery = true },
+            _ => throw new ArgumentException("Invalid deletion mode.", nameof(mode)),
+        };
+        request.SecretId = SecretName(partition, id);
+
+        try
+        {
+            DeleteSecretResponse response = await CallAsync("DeleteSecret", t => client.DeleteSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
+            return AwsErrors.ToUtc(response.DeletionDate);
+        }
+        catch (ResourceNotFoundException)
+        {
+            return null;
+        }
+        catch (InvalidRequestException ex)
+        {
+            if (mode.Kind == DeletionKind.Window)
+            {
+                return null; // already scheduled for deletion
+            }
+
+            throw new StorageConflictException("The material record is scheduled for deletion and cannot be purged in its current state.", ex);
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+    {
+        RestoreSecretRequest request = new() { SecretId = SecretName(partition, id) };
+        try
+        {
+            await CallAsync("RestoreSecret", t => client.RestoreSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
+        {
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+    {
+        TagResourceRequest request = new()
+        {
+            SecretId = SecretName(partition, id),
+            Tags = [new Tag { Key = DestroyedTag, Value = "true" }],
+        };
+
+        try
+        {
+            await CallAsync("TagResource", t => client.TagResourceAsync(request, t), cancellationToken).ConfigureAwait(false);
+
+            // Records are written once, so the current version is the only one.
+            GetSecretValueResponse current = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = request.SecretId }, t), cancellationToken).ConfigureAwait(false);
+            if (current.SecretBinary is { } binary)
+            {
+                ZeroBuffer(binary);
+            }
+
+            if (current.VersionStages?.Contains(DestroyedStage, StringComparer.Ordinal) != true)
+            {
+                UpdateSecretVersionStageRequest stage = new() { SecretId = request.SecretId, VersionStage = DestroyedStage, MoveToVersionId = current.VersionId };
+                await CallAsync("UpdateSecretVersionStage", t => client.UpdateSecretVersionStageAsync(stage, t), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (ResourceNotFoundException)
+        {
+            // Nothing to tag: the record does not exist (any more).
+        }
+        catch (InvalidRequestException ex)
+        {
+            throw new StorageConflictException("The material record is scheduled for deletion and cannot be tagged.", ex);
+        }
+    }
+
+    /// <inheritdoc/>
+    public async IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        string prefix = NamespacePrefix(partition);
+        string? next = null;
+        do
+        {
+            ListSecretsRequest request = new()
+            {
+                Filters = [new Filter { Key = FilterNameStringType.Name, Values = [prefix] }],
+                IncludePlannedDeletion = true,
+                MaxResults = 100,
+                NextToken = next,
+            };
+            ListSecretsResponse response = await CallAsync("ListSecrets", t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
+            foreach (SecretListEntry entry in response.SecretList ?? [])
+            {
+                // The name filter is a prefix match; re-check it and skip anything that is not one of our records.
+                if (entry.Name is null || !entry.Name.StartsWith(prefix, StringComparison.Ordinal)
+                    || !MaterialRecordId.TryParse(entry.Name[prefix.Length..], out MaterialRecordId recordId))
+                {
+                    continue;
+                }
+
+                bool destroyed = entry.Tags?.Exists(tag => string.Equals(tag.Key, DestroyedTag, StringComparison.Ordinal)
+                    && string.Equals(tag.Value, "true", StringComparison.Ordinal)) == true;
+                yield return new MaterialRecordInfo(recordId, AwsErrors.ToUtc(entry.CreatedDate), destroyed, entry.DeletedDate is not null);
+            }
+
+            next = string.IsNullOrEmpty(response.NextToken) ? null : response.NextToken;
+        }
+        while (next is not null);
+    }
+
+    /// <inheritdoc/>
+    public async Task<BackendHealth> CheckHealthAsync(CancellationToken cancellationToken)
+    {
+        string component = $"aws-secrets-manager:{options.Region}/{options.Prefix}";
+        ListSecretsRequest request = new()
+        {
+            Filters = [new Filter { Key = FilterNameStringType.Name, Values = [options.Prefix + "/"] }],
+            MaxResults = 1,
+        };
+
+        try
+        {
+            await CallAsync("ListSecrets", t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
+            return new BackendHealth(BackendHealthStatus.Healthy, component, []);
+        }
+        catch (StorageUnavailableException ex)
+        {
+            return new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
+        }
+        catch (AmazonServiceException ex)
+        {
+            return new BackendHealth(BackendHealthStatus.Degraded, component, [AwsErrors.Describe(Service, "ListSecrets", ex)]);
+        }
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (ownsClient)
+        {
+            client.Dispose();
+        }
+    }
+
+    private static void Validate(AwsSecretsManagerStoreOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (string.IsNullOrWhiteSpace(options.Region))
+        {
+            throw new ArgumentException("The AWS Region is required.", nameof(options));
+        }
+
+        if (!IsValidPrefix(options.Prefix))
+        {
+            throw new ArgumentException(
+                "The secret name prefix must be 1 to 256 characters of ASCII letters, digits and '/_+=.@-', and must not start or end with '/' or contain '//'.",
+                nameof(options));
+        }
+
+        if (options.OperationTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentException("The operation timeout must be positive.", nameof(options));
+        }
+
+        if (options.MaxErrorRetry < 0)
+        {
+            throw new ArgumentException("The retry count must not be negative.", nameof(options));
+        }
+    }
+
+    private static AmazonSecretsManagerClient CreateClient(AwsSecretsManagerStoreOptions options, AWSCredentials? credentials)
+    {
+        Validate(options);
+        AmazonSecretsManagerConfig config = new()
+        {
+            RegionEndpoint = RegionEndpoint.GetBySystemName(options.Region),
+            Timeout = TimeSpan.FromSeconds(Math.Min(SdkRequestTimeoutSeconds, options.OperationTimeout.TotalSeconds)),
+            MaxErrorRetry = options.MaxErrorRetry,
+        };
+        return credentials is null ? new AmazonSecretsManagerClient(config) : new AmazonSecretsManagerClient(credentials, config);
+    }
+
+    private static byte[] Encode(ProtectedRecord record)
+    {
+        byte[] stored = new byte[1 + record.Payload.Length];
+        stored[0] = (byte)record.FormatVersion;
+        record.Payload.Span.CopyTo(stored.AsSpan(1));
+        return stored;
+    }
+
+    private static ProtectedRecord Decode(byte[] stored)
+        => stored.Length == 0 ? new ProtectedRecord(0, ReadOnlyMemory<byte>.Empty) : new ProtectedRecord(stored[0], stored.AsMemory(1));
+
+    /// <summary>Derives the idempotency token from the secret name, so a retried create carries the same token.</summary>
+    private static string RequestToken(string name)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(Encoding.UTF8.GetBytes("keysgateway/sm-create/1\n" + name), hash);
+        return new Guid(hash[..16]).ToString("D");
+    }
+
+    private static void ZeroBuffer(MemoryStream stream)
+    {
+        if (stream.TryGetBuffer(out ArraySegment<byte> segment) && segment.Array is not null)
+        {
+            CryptographicOperations.ZeroMemory(segment.Array);
+        }
+    }
+
+    private static StorageUnavailableException Translate(string operation, AmazonServiceException ex)
+    {
+        string message = ex is DecryptionFailureException or EncryptionFailureException
+            ? $"{Service} could not use its KMS key for {operation}. Check the secret encryption key and its permissions."
+            : AwsErrors.Describe(Service, operation, ex);
+        return new StorageUnavailableException(message, ex);
+    }
+
+    private string NamespacePrefix(MaterialPartition partition)
+    {
+        if (partition.Namespace.IsDefault)
+        {
+            throw new ArgumentException("The partition is uninitialized.", nameof(partition));
+        }
+
+        return options.Prefix + "/" + partition.Namespace.Value + "/";
+    }
+
+    private string SecretName(MaterialPartition partition, MaterialRecordId id)
+    {
+        if (id.IsDefault)
+        {
+            throw new ArgumentException("The record identifier is uninitialized.", nameof(id));
+        }
+
+        return NamespacePrefix(partition) + id.Value;
+    }
+
+    /// <summary>
+    /// Reads the stored bytes (format byte and payload); <see langword="null"/> if missing, scheduled for deletion, or
+    /// destroyed (<see cref="DestroyedStage"/>).
+    /// </summary>
+    private async Task<byte[]?> ReadStoredAsync(string name, CancellationToken cancellationToken)
+    {
+        GetSecretValueRequest request = new() { SecretId = name };
+        GetSecretValueResponse response;
+        try
+        {
+            response = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(request, t), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
+        {
+            // InvalidRequestException: the secret is scheduled for deletion and its value cannot be retrieved.
+            return null;
+        }
+
+        if (response.VersionStages?.Contains(DestroyedStage, StringComparer.Ordinal) == true)
+        {
+            if (response.SecretBinary is { } destroyed)
+            {
+                ZeroBuffer(destroyed);
+            }
+
+            return null;
+        }
+
+        if (response.SecretBinary is not { } binary)
+        {
+            return [];
+        }
+
+        try
+        {
+            return binary.ToArray();
+        }
+        finally
+        {
+            ZeroBuffer(binary);
+        }
+    }
+
+    /// <summary>
+    /// Runs a call under the operation deadline and maps transient, throttling and authorization failures to
+    /// <see cref="StorageUnavailableException"/>. Resource-state exceptions are left for the caller.
+    /// </summary>
+    private async Task<T> CallAsync<T>(string operation, Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await AwsErrors.WithDeadlineAsync(Service, operation, options.OperationTimeout, call, cancellationToken).ConfigureAwait(false);
+        }
+        catch (AmazonServiceException ex) when (ex is not (ResourceNotFoundException or ResourceExistsException or InvalidRequestException))
+        {
+            throw Translate(operation, ex);
+        }
+        catch (Exception ex) when (AwsErrors.IsTransport(ex))
+        {
+            throw new StorageUnavailableException($"{Service} could not be reached for {operation}.", ex);
+        }
+    }
+}

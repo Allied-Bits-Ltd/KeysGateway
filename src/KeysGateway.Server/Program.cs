@@ -1,0 +1,263 @@
+using System.Net;
+using System.Security.Cryptography;
+
+using KeysGateway.Core.Diagnostics;
+using KeysGateway.Core.Kv;
+using KeysGateway.Core.Objects;
+using KeysGateway.Kmip.Hosting;
+using KeysGateway.Kmip.Server;
+using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Server;
+using KeysGateway.Server.Configuration;
+using KeysGateway.Server.Health;
+using KeysGateway.Server.Reload;
+using KeysGateway.Vault;
+
+using Microsoft.AspNetCore.Connections.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+// Command line:
+//   KeysGateway.Server                 run the gateway
+//   KeysGateway.Server token create    create a Vault token; prints the token (show once) and its configuration hash
+//   KeysGateway.Server pepper create   create a random token pepper (base64) for KEYSGATEWAY_TOKEN_PEPPER
+//   KeysGateway.Server kmip-credential create <username>   create a password for a KMIP client rule credential
+//   KeysGateway.Server admin <backup|check|rebuild-metadata> ...   offline administration (admin help)
+if (args.Length >= 1 && args[0] == "admin")
+{
+    // Host options (--contentRoot, --environment, --Section:Key overrides) configure the host; the rest is the command.
+    List<string> hostArgs = [];
+    List<string> adminArgs = [];
+    int next = 1;
+    while (next < args.Length)
+    {
+        string arg = args[next++];
+        bool hostOption = arg.StartsWith("--", StringComparison.Ordinal)
+            && (arg.Contains(':', StringComparison.Ordinal) || arg is "--contentRoot" or "--environment" or "--applicationName");
+        (hostOption ? hostArgs : adminArgs).Add(arg);
+        if (hostOption && next < args.Length)
+        {
+            hostArgs.Add(args[next++]);
+        }
+    }
+
+    HostApplicationBuilder adminHost = Host.CreateApplicationBuilder(hostArgs.ToArray());
+    adminHost.Logging.ClearProviders();
+    adminHost.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
+    using IHost host = adminHost.Build();
+    GatewayConfiguration adminConfig = new();
+    adminHost.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(adminConfig);
+    using CancellationTokenSource cancel = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cancel.Cancel();
+    };
+    return await KeysGateway.Server.Admin.AdminCommands.RunAsync(
+        adminArgs, adminConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error, host.Services.GetRequiredService<ILoggerFactory>(), cancel.Token).ConfigureAwait(false);
+}
+
+if (CredentialCommands.TryRun(args, Environment.GetEnvironmentVariable, Console.Out, Console.Error) is { } credentialExit)
+{
+    return credentialExit;
+}
+
+WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
+GatewayConfiguration config = new();
+builder.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(config);
+
+GatewayRuntime runtime;
+try
+{
+    runtime = await GatewayComposer.BuildAsync(config, Environment.GetEnvironmentVariable, CancellationToken.None).ConfigureAwait(false);
+}
+catch (GatewayConfigurationException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 1;
+}
+
+// Under systemd (Type=notify) or the Windows service manager these integrate start-up, shutdown and logging;
+// elsewhere they do nothing.
+builder.Host.UseSystemd();
+builder.Host.UseWindowsService(o => o.ServiceName = "KeysGateway");
+
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton(config);
+builder.Services.AddSingleton<INamespaceRegistry>(runtime.Registry);
+builder.Services.AddSingleton(runtime.Registry);
+builder.Services.AddSingleton(sp => new RequestAudit(sp.GetRequiredService<ILoggerFactory>()));
+if (runtime.RateLimiter is not null)
+{
+    builder.Services.AddSingleton(runtime.RateLimiter);
+}
+
+builder.Services.AddSingleton<ManagedObjectService>(sp => new ManagedObjectService(runtime.Registry, TimeProvider.System, sp.GetRequiredService<ILogger<ManagedObjectService>>(), runtime.PlaintextCache));
+builder.Services.AddSingleton<KvService>(sp => new KvService(runtime.Registry, TimeProvider.System, sp.GetRequiredService<ILogger<KvService>>(), runtime.PlaintextCache));
+builder.Services.AddHostedService<ReconcilerService>();
+builder.Services.AddSingleton(runtime.Backups);
+builder.Services.AddHostedService<SqliteMaterialBackupService>();
+
+if (runtime.Kmip is not null)
+{
+    builder.Services.AddSingleton(runtime.Kmip);
+    builder.Services.AddSingleton(TtlvReaderOptions.Default);
+    builder.Services.AddSingleton<KmipEngine>(sp => new KmipEngine(
+        KmipHandlers.Create(sp.GetRequiredService<ManagedObjectService>()),
+        sp.GetRequiredService<TtlvReaderOptions>(),
+        TimeProvider.System,
+        sp.GetRequiredService<ILogger<KmipEngine>>(),
+        sp.GetRequiredService<RequestAudit>(),
+        runtime.RateLimiter)
+    {
+        MaxBatchItems = runtime.Kmip.MaxBatchItems,
+        MaxResponseSize = runtime.Kmip.MaxResponseSize,
+    });
+    builder.Services.AddSingleton<KmipTlsListener>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<KmipTlsListener>());
+}
+
+CertificateHolder? vaultCertificate = runtime.VaultCertificate is null ? null : new CertificateHolder(runtime.VaultCertificate);
+bool healthEndpoint = config.Health.Enabled && (runtime.Vault is not null || !string.IsNullOrEmpty(config.Health.Url));
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.AddServerHeader = false;
+    if (runtime.Vault is not null)
+    {
+        Uri url = new(config.Vault.Url);
+        IPAddress address = EndpointAddress.Parse(url.Host)!; // validated by the composer
+        kestrel.Listen(address, url.Port, listen =>
+        {
+            listen.Protocols = vaultCertificate is null ? HttpProtocols.Http1 : HttpProtocols.Http1AndHttp2; // HTTP/2 needs TLS (ALPN)
+            if (vaultCertificate is not null)
+            {
+                listen.UseHttps(https =>
+                {
+                    // Read for every handshake, so a reloaded certificate applies to new connections at once.
+                    https.ServerCertificateSelector = (_, _) => vaultCertificate.Current;
+                    https.SslProtocols = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13;
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        https.OnAuthenticate = (_, ssl) =>
+                        {
+                            if (!OperatingSystem.IsWindows() && !OperatingSystem.IsAndroid())
+                            {
+                                ssl.CipherSuitesPolicy = ModernCipherSuites.Policy;
+                            }
+                        };
+                    }
+                });
+
+                if (ModernCipherSuites.NeedsPostHandshakeCheck)
+                {
+                    // Windows applies the OS cipher policy during the handshake; enforce the modern cipher-suite policy afterwards.
+                    listen.Use(next => async connection =>
+                    {
+                        ITlsHandshakeFeature? tls = connection.Features.Get<ITlsHandshakeFeature>();
+                        if (tls?.NegotiatedCipherSuite is { } suite && !ModernCipherSuites.IsAllowed(suite))
+                        {
+                            GatewayMetrics.TlsRejected("vault", "cipher");
+                            connection.Abort();
+                            return;
+                        }
+
+                        await next(connection).ConfigureAwait(false);
+                    });
+                }
+            }
+        });
+    }
+
+    if (config.Health.Enabled && !string.IsNullOrEmpty(config.Health.Url))
+    {
+        Uri health = new(config.Health.Url);
+        IPAddress address = EndpointAddress.Parse(health.Host)!; // validated by the composer
+        kestrel.Listen(address, health.Port, listen => listen.Protocols = HttpProtocols.Http1);
+    }
+});
+
+if (runtime.Vault is null && !(config.Health.Enabled && !string.IsNullOrEmpty(config.Health.Url)))
+{
+    builder.Services.AddSingleton<Microsoft.AspNetCore.Hosting.Server.IServer, NoHttpServer>(); // KMIP only: no HTTP port at all
+}
+
+if (runtime.Vault is not null)
+{
+    builder.Services.AddSingleton(runtime.Vault);
+    builder.Services.AddSingleton(new VaultTokenAuthenticator(runtime.Vault));
+    builder.Services.AddSingleton<VaultRequestHandler>();
+}
+
+if (healthEndpoint)
+{
+    builder.Services.AddSingleton(sp => new ReadinessMonitor(runtime.Registry, config.Health.Interval, TimeProvider.System, sp.GetRequiredService<ILogger<ReadinessMonitor>>()));
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<ReadinessMonitor>());
+}
+
+builder.Services.AddHostedService(sp => new ConfigurationReloader(
+    builder.Configuration,
+    config,
+    Environment.GetEnvironmentVariable,
+    [.. runtime.Registry.Namespaces.Select(n => n.Id)],
+    sp.GetService<KmipTlsListener>(),
+    sp.GetService<VaultTokenAuthenticator>(),
+    vaultCertificate,
+    TimeSpan.FromSeconds(30),
+    sp.GetRequiredService<ILogger<ConfigurationReloader>>()));
+
+WebApplication app = builder.Build();
+foreach (string warning in runtime.Warnings)
+{
+#pragma warning disable CA1848, CA2254 // Start-up warnings are rare, pre-formatted and contain no secrets.
+    app.Logger.LogWarning("{Warning}", warning);
+#pragma warning restore CA1848, CA2254
+}
+
+if (config.Health.Enabled && !string.IsNullOrEmpty(config.Health.Url))
+{
+    // The plain-HTTP probe listener serves the health endpoints only, never the Vault API.
+    int healthPort = new Uri(config.Health.Url).Port;
+    app.Use(async (context, next) =>
+    {
+        if (context.Connection.LocalPort == healthPort && !context.Request.Path.StartsWithSegments("/health", StringComparison.Ordinal))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        await next(context).ConfigureAwait(false);
+    });
+}
+
+if (config.Health.Enabled && !healthEndpoint)
+{
+#pragma warning disable CA1848 // A single start-up message.
+    app.Logger.LogWarning("The health endpoints are not served: the Vault API is disabled and Health:Url is not set.");
+#pragma warning restore CA1848
+}
+
+if (healthEndpoint)
+{
+    // Statuses only: no secrets, no configuration details. Liveness answers as long as the process serves requests.
+    app.MapGet("/health/live", (HttpContext context) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Json(new { status = "Healthy" });
+    });
+    app.MapGet("/health/ready", (HttpContext context, ReadinessMonitor monitor) => monitor.WriteReadyAsync(context));
+}
+
+if (runtime.Vault is not null)
+{
+    app.MapVaultApi();
+}
+
+app.Lifetime.ApplicationStopped.Register(() =>
+{
+    foreach (IDisposable d in runtime.Disposables)
+    {
+        d.Dispose();
+    }
+});
+
+await app.RunAsync().ConfigureAwait(false);
+return 0;

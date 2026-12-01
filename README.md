@@ -1,0 +1,126 @@
+# KeysGateway
+
+KeysGateway is a key-management gateway. It gives databases and applications a **KMIP server** and a
+**HashiCorp-Vault-compatible KV v2 API**, and keeps the keys in cloud key-management services:
+
+- **AWS:** KMS wraps the keys; Secrets Manager stores them.
+- **Azure:** Key Vault keys wrap them; Key Vault secrets store them.
+- **Local:** SQLite stores. With a cloud KEK they suit small single-host setups; with the development key protector
+  they are for development only (Production mode refuses it).
+
+Its first target client is [Percona pg_tde](https://docs.percona.com/pg-tde/) (Transparent Data Encryption for
+PostgreSQL), which can use either protocol.
+
+KeysGateway is written in C# for .NET 10. Apart from the official AWS and Azure SDKs and the standard .NET and
+ASP.NET Core libraries, it uses no third-party libraries.
+
+## How it works
+
+```
+ pg_tde / KMIP clients ──mTLS──►  KMIP server ─┐
+                                               ├─► core service ─┬─► metadata store (SQLite)
+ Vault clients ─────────HTTPS──►  Vault API  ──┘   (namespaces,  ├─► material store (Secrets Manager, Key Vault, SQLite)
+                                                    envelopes,   └─► key protector (KMS, Key Vault keys)
+                                                    MACs)
+```
+
+- Every key is encrypted under its own data-encryption key, which the namespace's key protector (the KEK in the cloud)
+  wraps. Plaintext keys exist only in the gateway's memory.
+- Metadata (names, states, attributes) is kept apart from the key material and signed with keys derived from a
+  per-namespace root key, so a store that is tampered with is detected.
+- Clients authenticate with client certificates (KMIP) or tokens (Vault). Rules map each one to a namespace and
+  its permissions.
+
+See [Concepts](docs/guide/concepts.md) for the full picture.
+
+## Status
+
+Version 1.0.0, not yet released.
+
+| Area | State |
+|---|---|
+| KMIP 1.0–1.4 and 2.0 over TTLV, mutual TLS | Implemented; OASIS test vectors and a whole-engine fuzzer |
+| Vault KV v2 API and the `sys` calls clients make | Implemented |
+| pg_tde 2.2.2 and 2.3.0 | End-to-end tested: KMIP and Vault providers, WAL encryption, rotation, standby, outage |
+| Vault clients | Tested with hvac, VaultSharp and the `vault` and `bao` CLIs, and compared with OpenBao and HashiCorp Vault |
+| Other KMIP clients | Tested with PyKMIP and the SecureBlackbox KMIP client (KMIP 1.2–1.4) |
+| AWS and Azure backends | Tested against SDK fakes; **not yet tested against live accounts** |
+| Container image | Smoke-tested with pg_tde |
+
+What is not supported is listed in [Limitations](docs/guide/limitations.md).
+
+## Quick start (development)
+
+You need the .NET 10 SDK.
+
+```powershell
+dotnet build -c Release
+```
+
+1. Create a token pepper, and a Vault token for the pepper:
+
+   ```powershell
+   $env:KEYSGATEWAY_TOKEN_PEPPER = (src/KeysGateway.Server/bin/Release/net10.0/KeysGateway.Server pepper create)
+   src/KeysGateway.Server/bin/Release/net10.0/KeysGateway.Server token create
+   ```
+
+   `token create` prints the token, which you give to the client, and its hash, which goes into the configuration.
+
+2. Write an `appsettings.json` from [`appsettings.example.json`](src/KeysGateway.Server/appsettings.example.json) or
+   the development example in [Configuration](docs/guide/configuration.md). You need a server certificate and key for
+   the KMIP and Vault endpoints, and a client CA for KMIP.
+3. Start the server from the directory that holds `appsettings.json`, in the same shell, so the server sees
+   `KEYSGATEWAY_TOKEN_PEPPER`. In production, store the pepper in a secret store, not in a file next to the
+   configuration.
+
+   ```powershell
+   src/KeysGateway.Server/bin/Release/net10.0/KeysGateway.Server
+   ```
+
+4. Point pg_tde or a Vault client at it. See [Clients](docs/guide/clients.md).
+
+For production deployments (service, container, cloud permissions), see [Deployment](docs/guide/deployment.md) and
+the [security checklist](docs/guide/security.md).
+
+## Documentation
+
+The [user guide](docs/guide/README.md):
+
+- [Concepts](docs/guide/concepts.md)
+- [Deployment](docs/guide/deployment.md)
+- [Configuration reference](docs/guide/configuration.md)
+- [Security](docs/guide/security.md)
+- [Clients](docs/guide/clients.md)
+- [Operations](docs/guide/operations.md)
+- [Command-line reference](docs/guide/cli.md)
+- [Troubleshooting](docs/guide/troubleshooting.md)
+- [Limitations](docs/guide/limitations.md)
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/KeysGateway.Abstractions` | Domain model and backend contracts |
+| `src/KeysGateway.Core` | Object and KV services, envelope protection, metadata integrity, namespaces |
+| `src/KeysGateway.Kmip` | TTLV codec, KMIP engine and handlers, TLS listener |
+| `src/KeysGateway.Vault` | Vault-compatible KV v2 API (ASP.NET Core endpoints) |
+| `src/KeysGateway.Storage.Sql`, `src/KeysGateway.Storage.Sqlite` | Metadata stores; SQLite material store |
+| `src/KeysGateway.Backends.Aws`, `src/KeysGateway.Backends.Azure` | Cloud material stores and key protectors |
+| `src/KeysGateway.Server` | The server: configuration, hosting, health, admin CLI, container image |
+| `tests/` | Unit, contract and integration tests |
+| `interop/` | End-to-end and interop scripts (pg_tde, Vault clients, container smoke test) |
+| `tools/specgen` | Generator of the KMIP tables from the OASIS specifications |
+
+Build and test:
+
+```powershell
+dotnet build
+dotnet test --solution KeysGateway.slnx
+```
+
+## License
+
+KeysGateway is source-available, **not** open source. It is licensed under the PolyForm Noncommercial License 1.0.0
+or the PolyForm Free Trial License 1.0.0, or under a commercial license from Allied Bits Ltd., which any commercial
+deployment needs. See [LICENSE.md](LICENSE.md). Third-party components are listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Contributions require a CLA; see [CONTRIBUTING.md](CONTRIBUTING.md).

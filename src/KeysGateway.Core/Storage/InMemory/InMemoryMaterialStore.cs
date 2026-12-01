@@ -1,0 +1,223 @@
+using System.Runtime.CompilerServices;
+using KeysGateway.Storage;
+
+namespace KeysGateway.Core.Storage.InMemory;
+
+/// <summary>
+/// A thread-safe, non-durable <see cref="IMaterialStore"/> for tests and development.
+/// </summary>
+/// <remarks>
+/// Records are created once and never overwritten. A recoverable deletion hides the record until the window ends
+/// (after which it is gone) or the deletion is cancelled. Payload buffers are copied on the way in and on the way out.
+/// </remarks>
+public sealed class InMemoryMaterialStore : IMaterialStore
+{
+    /// <summary>The largest record payload accepted, in bytes.</summary>
+    public const int MaxRecordSize = 64 * 1024;
+
+    /// <summary>The longest recoverable deletion window, in days.</summary>
+    public const int MaxDeletionWindowDays = 30;
+
+    private static readonly MaterialStoreCapabilities StoreCapabilities = new(
+        "in-memory",
+        MaxRecordSize,
+        MinDeletionWindowDays: 0,
+        MaxDeletionWindowDays,
+        SupportsPurge: true,
+        IsDurableReplicated: false);
+
+    private readonly Lock sync = new();
+    private readonly Dictionary<(string Namespace, string Id), StoredRecord> records = new();
+    private readonly TimeProvider timeProvider;
+
+    /// <summary>Initializes a new instance of the <see cref="InMemoryMaterialStore"/> class.</summary>
+    public InMemoryMaterialStore()
+        : this(TimeProvider.System)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="InMemoryMaterialStore"/> class.</summary>
+    /// <param name="timeProvider">The clock used for creation and deletion dates.</param>
+    public InMemoryMaterialStore(TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        this.timeProvider = timeProvider;
+    }
+
+    /// <inheritdoc/>
+    public MaterialStoreCapabilities Capabilities => StoreCapabilities;
+
+    /// <inheritdoc/>
+    public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        if (record.Payload.Length > MaxRecordSize)
+        {
+            throw new ArgumentException("The record exceeds the maximum record size.", nameof(record));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        (string, string) key = Key(partition, id);
+        StoredRecord stored = new(record.FormatVersion, record.Payload.ToArray(), timeProvider.GetUtcNow());
+        lock (sync)
+        {
+            if (TryGetLive(key, out _) || !records.TryAdd(key, stored))
+            {
+                throw new StorageConflictException("A material record with this identifier already exists.");
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc/>
+    public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (sync)
+        {
+            if (!TryGetLive(Key(partition, id), out StoredRecord? stored) || stored.DeletionDate is not null || stored.IsDestroyed)
+            {
+                return Task.FromResult<ProtectedRecord?>(null);
+            }
+
+            return Task.FromResult<ProtectedRecord?>(new ProtectedRecord(stored.FormatVersion, (byte[])stored.Payload.Clone()));
+        }
+    }
+
+    /// <inheritdoc/>
+    public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+    {
+        switch (mode.Kind)
+        {
+            case DeletionKind.Purge:
+                break;
+            case DeletionKind.Window when mode.WindowDays is >= 0 and <= MaxDeletionWindowDays:
+                break;
+            case DeletionKind.Window:
+                throw new ArgumentOutOfRangeException(nameof(mode), mode.WindowDays, "The deletion window is outside the supported range.");
+            default:
+                throw new ArgumentException("Invalid deletion mode.", nameof(mode));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        (string, string) key = Key(partition, id);
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        lock (sync)
+        {
+            if (!TryGetLive(key, out StoredRecord? stored))
+            {
+                return Task.FromResult<DateTimeOffset?>(null);
+            }
+
+            if (mode.Kind == DeletionKind.Purge)
+            {
+                records.Remove(key);
+                return Task.FromResult<DateTimeOffset?>(now);
+            }
+
+            DateTimeOffset deletionDate = stored.DeletionDate ?? now.AddDays(mode.WindowDays);
+            records[key] = stored with { DeletionDate = deletionDate };
+            return Task.FromResult<DateTimeOffset?>(deletionDate);
+        }
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        (string, string) key = Key(partition, id);
+        lock (sync)
+        {
+            if (!TryGetLive(key, out StoredRecord? stored) || stored.DeletionDate is null)
+            {
+                return Task.FromResult(false);
+            }
+
+            records[key] = stored with { DeletionDate = null };
+            return Task.FromResult(true);
+        }
+    }
+
+    /// <inheritdoc/>
+    public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        (string, string) key = Key(partition, id);
+        lock (sync)
+        {
+            if (TryGetLive(key, out StoredRecord? stored))
+            {
+                records[key] = stored with { IsDestroyed = true };
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc/>
+    public async IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        string ns = Namespace(partition);
+        cancellationToken.ThrowIfCancellationRequested();
+        List<MaterialRecordInfo> listed = new();
+        lock (sync)
+        {
+            foreach ((string Namespace, string Id) key in records.Keys.Where(k => string.Equals(k.Namespace, ns, StringComparison.Ordinal)).ToList())
+            {
+                if (TryGetLive(key, out StoredRecord? stored))
+                {
+                    _ = MaterialRecordId.TryParse(key.Id, out MaterialRecordId recordId);
+                    listed.Add(new MaterialRecordInfo(recordId, stored.CreatedOn, stored.IsDestroyed, stored.DeletionDate is not null));
+                }
+            }
+        }
+
+        listed.Sort((a, b) => string.CompareOrdinal(a.Id.Value, b.Id.Value));
+        foreach (MaterialRecordInfo info in listed)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return info;
+        }
+
+        await Task.CompletedTask.ConfigureAwait(false);
+    }
+
+    private static string Namespace(MaterialPartition partition)
+        => partition.Namespace.IsDefault ? throw new ArgumentException("The partition is uninitialized.", nameof(partition)) : partition.Namespace.Value;
+
+    private static (string Namespace, string Id) Key(MaterialPartition partition, MaterialRecordId id)
+    {
+        if (id.IsDefault)
+        {
+            throw new ArgumentException("The record identifier is uninitialized.", nameof(id));
+        }
+
+        return (Namespace(partition), id.Value);
+    }
+
+    /// <summary>Finds a record, removing it if its deletion window has ended. Must be called under the lock.</summary>
+    private bool TryGetLive((string Namespace, string Id) key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out StoredRecord? stored)
+    {
+        if (!records.TryGetValue(key, out stored))
+        {
+            return false;
+        }
+
+        if (stored.DeletionDate is { } deletionDate && deletionDate <= timeProvider.GetUtcNow())
+        {
+            records.Remove(key);
+            stored = null;
+            return false;
+        }
+
+        return true;
+    }
+
+    private sealed record StoredRecord(int FormatVersion, byte[] Payload, DateTimeOffset CreatedOn)
+    {
+        public DateTimeOffset? DeletionDate { get; init; }
+
+        public bool IsDestroyed { get; init; }
+    }
+}

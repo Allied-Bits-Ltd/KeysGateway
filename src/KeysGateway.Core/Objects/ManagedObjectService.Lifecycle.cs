@@ -1,0 +1,475 @@
+using System.Security.Cryptography;
+
+using KeysGateway.Core.Protection;
+using KeysGateway.Core.Security;
+using KeysGateway.Protection;
+using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
+
+// Private helpers are ordered by the flow they implement rather than by static/instance.
+#pragma warning disable SA1204
+
+namespace KeysGateway.Core.Objects;
+
+/// <content>
+/// Lifecycle operations: Create, Activate, Revoke, Destroy, attribute updates and destroyed-material reconciliation
+/// according to the namespace's destroy policy. Every change is a compare-and-swap on the metadata document, and state transitions are validated
+/// inside the CAS loop, so a racing Activate can never resurrect a Destroyed object.
+/// </content>
+public sealed partial class ManagedObjectService
+{
+    private const int MaxCasAttempts = 8;
+
+    /// <summary>Generates a new symmetric key (KMIP Create).</summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="request">The request.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The new object's metadata.</returns>
+    public async Task<ManagedObject> CreateAsync(GatewayPrincipal principal, CreateKeyRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        ArgumentNullException.ThrowIfNull(request);
+        principal.Demand(GatewayPermissions.Create);
+        if (!string.Equals(request.Algorithm, "AES", StringComparison.Ordinal))
+        {
+            throw new GatewayException(GatewayError.NotSupported, "Only AES keys can be generated.");
+        }
+
+        if (request.LengthBits is not (128 or 192 or 256))
+        {
+            throw new GatewayException(GatewayError.InvalidRequest, "AES keys are 128, 192 or 256 bits long.");
+        }
+
+        byte[] buffer = RandomNumberGenerator.GetBytes(request.LengthBits / 8);
+        try
+        {
+            using KeyMaterial material = KeyMaterial.CopyFrom(buffer);
+            return await RegisterAsync(
+                principal,
+                new RegisterRequest
+                {
+                    Kind = ManagedObjectKind.SymmetricKey,
+                    Material = material,
+                    Algorithm = request.Algorithm,
+                    LengthBits = request.LengthBits,
+                    UsageMask = request.UsageMask,
+                    Names = request.Names,
+                    Groups = request.Groups,
+                    ActivationDate = request.ActivationDate,
+                    ProtocolAttributes = request.ProtocolAttributes,
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(buffer);
+        }
+    }
+
+    /// <summary>Activates a Pre-Active object (KMIP Activate).</summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="id">The object identifier.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The updated metadata.</returns>
+    public Task<ManagedObject> ActivateAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        principal.Demand(GatewayPermissions.Lifecycle);
+        static ManagedObject Activate(ManagedObject obj, DateTimeOffset now) => obj.State switch
+        {
+            ObjectState.PreActive => obj with { State = ObjectState.Active, ActivationDate = now },
+            ObjectState.Destroyed or ObjectState.DestroyedCompromised => throw new GatewayException(GatewayError.ObjectDestroyed, "The object has been destroyed."),
+            _ => throw new GatewayException(GatewayError.WrongState, "Only a Pre-Active object can be activated."),
+        };
+
+        return ChangeAsync(principal, id, "activate", Activate, cancellationToken);
+    }
+
+    /// <summary>Revokes an object (KMIP Revoke).</summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="id">The object identifier.</param>
+    /// <param name="revocation">The revocation.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The updated metadata.</returns>
+    /// <remarks>
+    /// A compromise moves Pre-Active, Active and Deactivated objects to Compromised and Destroyed objects to Destroyed
+    /// Compromised. Any other reason moves an Active object to Deactivated; other states are refused.
+    /// </remarks>
+    public Task<ManagedObject> RevokeAsync(GatewayPrincipal principal, string id, RevocationRequest revocation, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        ArgumentNullException.ThrowIfNull(revocation);
+        principal.Demand(GatewayPermissions.Lifecycle);
+        if (revocation.Message is { Length: > 1024 })
+        {
+            throw new GatewayException(GatewayError.InvalidRequest, "The revocation message is too long.");
+        }
+
+        ManagedObject Revoke(ManagedObject obj, DateTimeOffset now)
+        {
+            ManagedObject revoked = obj with { RevocationReasonCode = revocation.ReasonCode, RevocationMessage = revocation.Message };
+            if (revocation.Compromise)
+            {
+                ObjectState next = obj.State switch
+                {
+                    ObjectState.PreActive or ObjectState.Active or ObjectState.Deactivated => ObjectState.Compromised,
+                    ObjectState.Destroyed => ObjectState.DestroyedCompromised,
+                    _ => throw new GatewayException(GatewayError.WrongState, "The object is already compromised."),
+                };
+                return revoked with
+                {
+                    State = next,
+                    CompromiseDate = now,
+                    CompromiseOccurrenceDate = revocation.CompromiseOccurrenceDate ?? obj.Created,
+                };
+            }
+
+            return obj.State switch
+            {
+                ObjectState.Active => revoked with { State = ObjectState.Deactivated, DeactivationDate = now },
+                ObjectState.Destroyed or ObjectState.DestroyedCompromised => throw new GatewayException(GatewayError.ObjectDestroyed, "The object has been destroyed."),
+                _ => throw new GatewayException(GatewayError.WrongState, "Only an Active object can be revoked for a reason other than compromise."),
+            };
+        }
+
+        return ChangeAsync(principal, id, "revoke", Revoke, cancellationToken);
+    }
+
+    /// <summary>
+    /// Destroys an object (KMIP Destroy). Material access is refused at once; the material record is tagged as destroyed
+    /// and handed to the backend for deletion according to the namespace's <see cref="DestroyPolicy"/>.
+    /// </summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="id">The object identifier.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The updated metadata (a tombstone).</returns>
+    /// <exception cref="GatewayException">
+    /// <see cref="GatewayError.PermissionDenied"/> without the Destroy permission or when the namespace does not allow
+    /// destruction; <see cref="GatewayError.WrongState"/> for an Active object.
+    /// </exception>
+    public async Task<ManagedObject> DestroyAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        principal.Demand(GatewayPermissions.Destroy);
+        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        if (!ns.Options.AllowDestroy)
+        {
+            throw new GatewayException(GatewayError.PermissionDenied, "Destruction is not allowed in this namespace.");
+        }
+
+        DestroyPolicy policy = ns.Options.DestroyPolicy;
+        ManagedObject Destroy(ManagedObject obj, DateTimeOffset now) => obj.State switch
+        {
+            ObjectState.PreActive or ObjectState.Deactivated => Tombstone(obj, ObjectState.Destroyed, now, policy),
+            ObjectState.Compromised => Tombstone(obj, ObjectState.DestroyedCompromised, now, policy),
+            ObjectState.Active => throw new GatewayException(GatewayError.WrongState, "An Active object cannot be destroyed; revoke it first."),
+            _ => throw new GatewayException(GatewayError.ObjectDestroyed, "The object has already been destroyed."),
+        };
+
+        ManagedObject destroyed = await ChangeAsync(principal, id, "destroy", Destroy, cancellationToken).ConfigureAwait(false);
+        if (destroyed.MaterialRecordId is { } cachedRecord)
+        {
+            plaintextCache?.Remove(ns.Id, cachedRecord); // zero a cached copy now rather than at expiry
+        }
+
+        // Tag (and, if due, delete) the material now; the reconciler retries whatever fails here.
+        NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            (ManagedObject? current, ETag tag) = await ReadObjectAsync(ns, nsKeys, destroyed.Uid, cancellationToken).ConfigureAwait(false);
+            if (current is not null)
+            {
+                destroyed = await AdvanceDestroyedAsync(ns, nsKeys, current, tag, time.GetUtcNow(), cancellationToken).ConfigureAwait(false) ?? current;
+            }
+        }
+        catch (StorageUnavailableException)
+        {
+            LogMaterialRetirementDeferred(ns.Id.Value, destroyed.Uid);
+        }
+
+        return destroyed;
+    }
+
+    /// <summary>
+    /// Changes client-modifiable attributes of an object. <paramref name="change"/> may run more than once (on a
+    /// concurrent modification) and must be free of side effects. New names are claimed in the name index.
+    /// </summary>
+    /// <param name="principal">The authenticated principal.</param>
+    /// <param name="id">The object identifier.</param>
+    /// <param name="change">Returns the changed object. Only names, groups, protocol attributes and (with the Lifecycle permission) the Activation and Deactivation Dates may differ; the state follows the dates.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The updated metadata.</returns>
+    public async Task<ManagedObject> UpdateAttributesAsync(
+        GatewayPrincipal principal, string id, Func<ManagedObject, ManagedObject> change, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(principal);
+        ArgumentNullException.ThrowIfNull(change);
+        principal.Demand(GatewayPermissions.ModifyAttributes);
+        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+
+        for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
+        {
+            (ManagedObject? obj, ETag tag) = await ReadObjectAsync(ns, nsKeys, id, cancellationToken).ConfigureAwait(false);
+            if (obj is not { Status: ObjectStatus.Committed })
+            {
+                throw new GatewayException(GatewayError.ObjectNotFound, "The object does not exist.");
+            }
+
+            if (obj.State is ObjectState.Destroyed or ObjectState.DestroyedCompromised)
+            {
+                throw new GatewayException(GatewayError.ObjectDestroyed, "The attributes of a destroyed object cannot be changed.");
+            }
+
+            DateTimeOffset now = time.GetUtcNow();
+            obj = obj.WithEffectiveState(now);
+            ManagedObject changed = change(obj);
+            if (changed.State != obj.State)
+            {
+                throw new InvalidOperationException("An attribute change cannot set the state directly.");
+            }
+
+            if (changed.ActivationDate != obj.ActivationDate || changed.DeactivationDate != obj.DeactivationDate)
+            {
+                CheckDateChange(principal, obj, changed);
+                changed = changed.WithEffectiveState(now);
+            }
+
+            if (!string.Equals(changed.Uid, obj.Uid, StringComparison.Ordinal) || changed.Kind != obj.Kind
+                || changed.Status != obj.Status || !string.Equals(changed.MaterialRecordId, obj.MaterialRecordId, StringComparison.Ordinal)
+                || !string.Equals(changed.MaterialMac, obj.MaterialMac, StringComparison.Ordinal)
+                || !string.Equals(changed.Algorithm, obj.Algorithm, StringComparison.Ordinal) || changed.LengthBits != obj.LengthBits
+                || changed.UsageMask != obj.UsageMask)
+            {
+                throw new InvalidOperationException("An attribute change may only modify names, groups and protocol attributes.");
+            }
+
+            ValidateNames(ns, changed);
+            List<int> generations = [];
+            for (int i = 0; i < changed.Names.Count; i++)
+            {
+                int existing = IndexOf(obj.Names, changed.Names[i]);
+                generations.Add(existing >= 0 && existing < obj.NameGenerations.Count
+                    ? obj.NameGenerations[existing]
+                    : await ClaimNameAsync(ns, nsKeys, changed.Names[i], obj.Uid, now, cancellationToken).ConfigureAwait(false));
+            }
+
+            ManagedObject updated = changed with { Revision = obj.Revision + 1, LastChange = now, NameGenerations = generations };
+            MetaKey key = ObjectKey(ns, obj.Uid);
+            if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, updated), tag, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                LogChanged(principal.Id, ns.Id.Value, obj.Uid, "update attributes");
+                return updated;
+            }
+        }
+
+        throw new GatewayException(GatewayError.Conflict, "The object is being modified concurrently; retry the request.");
+    }
+
+    /// <summary>
+    /// Tags the material of destroyed objects as destroyed and requests backend deletion when the destroy policy says
+    /// so. Idempotent; safe to run from several instances.
+    /// </summary>
+    /// <param name="namespaceId">The namespace.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The number of objects whose material state advanced.</returns>
+    public async Task<int> RetireDestroyedMaterialAsync(NamespaceId namespaceId, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = registry.GetNamespace(namespaceId);
+        NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+        DateTimeOffset now = time.GetUtcNow();
+        List<MetaEntry> pending = [];
+        foreach (ObjectState state in (ObjectState[])[ObjectState.Destroyed, ObjectState.DestroyedCompromised])
+        {
+            string? after = null;
+            while (true)
+            {
+                int count = 0;
+                await foreach (MetaEntry entry in ns.Metadata.QueryAsync(
+                    new MetaPartition(ns.Id),
+                    new MetaFilter(MetadataLayout.ObjectPrefix, new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["status"] = nameof(ObjectStatus.Committed),
+                        ["state"] = state.ToString(),
+                        ["retired"] = "0",
+                    }),
+                    new MetaPage(after, QueryPageSize),
+                    cancellationToken).ConfigureAwait(false))
+                {
+                    count++;
+                    after = entry.Key.Key;
+                    pending.Add(entry);
+                }
+
+                if (count < QueryPageSize)
+                {
+                    break;
+                }
+            }
+        }
+
+        int advanced = 0;
+        foreach (MetaEntry entry in pending)
+        {
+            ManagedObject obj = SignedDocuments.Verify<ManagedObject>(nsKeys, entry.Key, entry.Document.Body);
+            try
+            {
+                if (await AdvanceDestroyedAsync(ns, nsKeys, obj, entry.ETag, now, cancellationToken).ConfigureAwait(false) is not null)
+                {
+                    advanced++;
+                }
+            }
+            catch (StorageUnavailableException)
+            {
+                LogMaterialRetirementDeferred(ns.Id.Value, obj.Uid);
+            }
+        }
+
+        return advanced;
+    }
+
+    private static ManagedObject Tombstone(ManagedObject obj, ObjectState state, DateTimeOffset now, DestroyPolicy policy) => obj with
+    {
+        State = state,
+        DestroyDate = now,
+        MaterialDeletionDate = policy.Mode == DestroyMode.Grace ? now.AddDays(policy.Days) : now,
+    };
+
+    /// <summary>
+    /// Moves the material of a destroyed object one step further: tag it, then (when due) request deletion.
+    /// Returns the new metadata, or <see langword="null"/> if nothing changed.
+    /// </summary>
+    private static async Task<ManagedObject?> AdvanceDestroyedAsync(
+        GatewayNamespace ns, NamespaceKeys nsKeys, ManagedObject obj, ETag tag, DateTimeOffset now, CancellationToken ct)
+    {
+        if (obj.State is not (ObjectState.Destroyed or ObjectState.DestroyedCompromised) || obj.MaterialDeletionRequested
+            || !MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId))
+        {
+            return null;
+        }
+
+        MaterialPartition partition = new(ns.Id);
+        ManagedObject next = obj;
+        if (!obj.MaterialDestroyTagged)
+        {
+            await ns.Material.MarkDestroyedAsync(partition, recordId, ct).ConfigureAwait(false);
+            next = next with { MaterialDestroyTagged = true };
+        }
+
+        if (obj.MaterialDeletionDate is { } due && due <= now)
+        {
+            DestroyPolicy policy = ns.Options.DestroyPolicy;
+            DeletionMode mode = policy.Mode == DestroyMode.Purge ? DeletionMode.Purge : DeletionMode.Window(policy.BackendRecoveryDays);
+            DateTimeOffset? recoverable;
+            try
+            {
+                recoverable = await ns.Material.ScheduleDeletionAsync(partition, recordId, mode, ct).ConfigureAwait(false);
+            }
+            catch (StorageConflictException)
+            {
+                recoverable = null; // already gone
+            }
+
+            next = next with { MaterialDeletionRequested = true, MaterialRecoverableUntil = recoverable };
+        }
+
+        if (ReferenceEquals(next, obj))
+        {
+            return null;
+        }
+
+        next = next with { Revision = obj.Revision + 1 };
+        MetaKey key = ObjectKey(ns, obj.Uid);
+        return await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, next), tag, ct).ConfigureAwait(false) is null ? null : next;
+    }
+
+    private async Task<ManagedObject> ChangeAsync(
+        GatewayPrincipal principal, string id, string action, Func<ManagedObject, DateTimeOffset, ManagedObject> transition, CancellationToken ct)
+    {
+        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        NamespaceKeys nsKeys = await keyring.GetAsync(ns, ct).ConfigureAwait(false);
+        for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
+        {
+            (ManagedObject? obj, ETag tag) = await ReadObjectAsync(ns, nsKeys, id, ct).ConfigureAwait(false);
+            if (obj is not { Status: ObjectStatus.Committed })
+            {
+                throw new GatewayException(GatewayError.ObjectNotFound, "The object does not exist.");
+            }
+
+            DateTimeOffset now = time.GetUtcNow();
+            ManagedObject changed = transition(obj.WithEffectiveState(now), now) with { Revision = obj.Revision + 1, LastChange = now };
+            MetaKey key = ObjectKey(ns, obj.Uid);
+            if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, changed), tag, ct).ConfigureAwait(false) is not null)
+            {
+                LogChanged(principal.Id, ns.Id.Value, obj.Uid, action);
+                return changed;
+            }
+        }
+
+        throw new GatewayException(GatewayError.Conflict, "The object is being modified concurrently; retry the request.");
+    }
+
+    /// <summary>
+    /// Activation and Deactivation Dates may change only while they can still take effect (KMIP 1.4 §3.24, §3.27):
+    /// the Activation Date while Pre-Active, the Deactivation Date while Pre-Active or Active. Changing them is a
+    /// lifecycle action and needs the Lifecycle permission.
+    /// </summary>
+    private static void CheckDateChange(GatewayPrincipal principal, ManagedObject current, ManagedObject changed)
+    {
+        principal.Demand(GatewayPermissions.Lifecycle);
+        if (changed.ActivationDate != current.ActivationDate && current.State != ObjectState.PreActive)
+        {
+            throw new GatewayException(GatewayError.WrongState, "The Activation Date can only change while the object is Pre-Active.");
+        }
+
+        if (changed.DeactivationDate != current.DeactivationDate && current.State is not (ObjectState.PreActive or ObjectState.Active))
+        {
+            throw new GatewayException(GatewayError.WrongState, "The Deactivation Date can only change while the object is Pre-Active or Active.");
+        }
+
+        // A Deactivation Date earlier than the Activation Date is allowed: it deactivates at once. Some clients
+        // (for example SecureBlackbox's KMIPClient when removing a key) set "now minus one minute" on a key that may have
+        // been activated seconds earlier.
+    }
+
+    private static void ValidateNames(GatewayNamespace ns, ManagedObject obj)
+    {
+        if (obj.Names.Count > ns.Options.MaxNamesPerObject)
+        {
+            throw new GatewayException(GatewayError.InvalidRequest, "Too many names.");
+        }
+
+        if (obj.Names.Distinct(StringComparer.Ordinal).Count() != obj.Names.Count)
+        {
+            throw new GatewayException(GatewayError.DuplicateName, "The object already has this name.");
+        }
+
+        foreach (string name in obj.Names.Concat(obj.Groups))
+        {
+            if (name.Length == 0 || name.Length > ns.Options.MaxNameLength)
+            {
+                throw new GatewayException(GatewayError.InvalidRequest, "A name or group is empty or too long.");
+            }
+        }
+    }
+
+    private static int IndexOf(IReadOnlyList<string> list, string value)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i], value, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    [LoggerMessage(EventId = 1003, Level = LogLevel.Information, Message = "Object {ObjectId} in namespace {Namespace}: {Action} by {Principal}")]
+    private partial void LogChanged(string principal, string @namespace, string objectId, string action);
+
+    [LoggerMessage(EventId = 1004, Level = LogLevel.Warning, Message = "Retiring the material of destroyed object {ObjectId} in namespace {Namespace} is deferred: backend unavailable")]
+    private partial void LogMaterialRetirementDeferred(string @namespace, string objectId);
+}

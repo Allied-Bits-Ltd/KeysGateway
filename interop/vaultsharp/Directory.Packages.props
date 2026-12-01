@@ -1,0 +1,7 @@
+<Project>
+  <!-- Isolates this test tool from the gateway's central package list: VaultSharp is a test-only client, never a
+       gateway dependency. -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+</Project>

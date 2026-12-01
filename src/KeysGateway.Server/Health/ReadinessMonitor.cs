@@ -1,0 +1,145 @@
+using System.Text.Json;
+
+using KeysGateway.Core.Diagnostics;
+using KeysGateway.Core.Objects;
+using KeysGateway.Health;
+
+namespace KeysGateway.Server.Health;
+
+/// <summary>
+/// Runs the readiness checks on a fixed interval and keeps the last result for <c>/health/ready</c>, so a
+/// probe never triggers cloud calls of its own. Checks: every namespace's metadata store answers and its root key
+/// unwraps with the KEK; every backend component (material stores, protectors) is reachable.
+/// </summary>
+/// <remarks>
+/// The endpoint reports only check names and statuses. Problem details (which may name keys or vaults) go to the log,
+/// when a check changes state.
+/// </remarks>
+internal sealed partial class ReadinessMonitor : BackgroundService
+{
+    private readonly NamespaceRegistry registry;
+    private readonly TimeSpan interval;
+    private readonly TimeProvider time;
+    private readonly ILogger<ReadinessMonitor> logger;
+    private readonly Dictionary<string, bool> previous = new(StringComparer.Ordinal);
+    private volatile ReadinessReport report = new("Unknown", null, []);
+
+    public ReadinessMonitor(NamespaceRegistry registry, TimeSpan interval, TimeProvider time, ILogger<ReadinessMonitor> logger)
+    {
+        this.registry = registry;
+        this.interval = interval;
+        this.time = time;
+        this.logger = logger;
+    }
+
+    /// <summary>Gets the last result.</summary>
+    public ReadinessReport Report => report;
+
+    /// <summary>Runs every check once and publishes the result.</summary>
+    /// <param name="ct">A cancellation token.</param>
+    /// <returns>The new report.</returns>
+    public async Task<ReadinessReport> CheckNowAsync(CancellationToken ct)
+    {
+        List<ReadinessCheck> checks = [];
+        foreach (GatewayNamespace ns in registry.Namespaces.OrderBy(n => n.Id.Value, StringComparer.Ordinal))
+        {
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            (bool ready, string detail) = await WithTimeoutAsync(() => NamespaceHealth.CheckAsync(ns, timeout.Token), ct).ConfigureAwait(false);
+            checks.Add(Track($"namespace-{checks.Count + 1}", "namespace:" + ns.Id.Value, ready ? "Healthy" : "Unhealthy", detail));
+        }
+
+        int backends = 0;
+        IEnumerable<IBackendHealthCheck> components = registry.Namespaces.SelectMany(n => new object[] { n.Material, n.Protector }).Distinct().OfType<IBackendHealthCheck>();
+        foreach (IBackendHealthCheck component in components)
+        {
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            BackendHealth health;
+            try
+            {
+                health = await component.CheckHealthAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                health = new BackendHealth(BackendHealthStatus.Degraded, component.GetType().Name, ["the health check timed out"]);
+            }
+
+            // Unsafe (for example a KEK that may be deleted) is reported but still serves; Degraded means unreachable.
+            string status = health.Status switch
+            {
+                BackendHealthStatus.Healthy => "Healthy",
+                BackendHealthStatus.Unsafe => "Unsafe",
+                _ => "Unhealthy",
+            };
+            checks.Add(Track($"backend-{++backends}", "backend:" + health.Component, status, string.Join("; ", health.Problems)));
+        }
+
+        ReadinessReport next = new(checks.TrueForAll(c => c.Status != "Unhealthy") ? "Healthy" : "Unhealthy", time.GetUtcNow(), checks);
+        report = next;
+        return next;
+    }
+
+    /// <summary>Writes the last report as JSON: 200 when ready, 503 otherwise (also before the first check completes).</summary>
+    /// <param name="context">The HTTP context.</param>
+    /// <returns>A task.</returns>
+    public Task WriteReadyAsync(HttpContext context)
+    {
+        ReadinessReport current = report;
+        context.Response.StatusCode = current.Status == "Healthy" ? 200 : 503;
+        context.Response.Headers.CacheControl = "no-store";
+        return context.Response.WriteAsJsonAsync(current, JsonOptions, context.RequestAborted);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using PeriodicTimer timer = new(interval, time);
+        do
+        {
+            await CheckNowAsync(stoppingToken).ConfigureAwait(false);
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+    }
+
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private static async Task<(bool Ready, string Detail)> WithTimeoutAsync(Func<Task<(bool Ready, string Detail)>> check, CancellationToken ct)
+    {
+        try
+        {
+            return await check().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return (false, "the check timed out");
+        }
+    }
+
+    // The published check carries an opaque name and Healthy/Unhealthy only (backend names,
+    // key identifiers, paths and "Unsafe" are configuration details); the log keeps the real name and the details.
+    private ReadinessCheck Track(string publicName, string realName, string status, string detail)
+    {
+        bool healthy = status != "Unhealthy";
+        if (!previous.TryGetValue(realName, out bool was) || was != healthy)
+        {
+            if (healthy)
+            {
+                LogHealthy(publicName, realName, status, detail);
+            }
+            else
+            {
+                LogUnhealthy(publicName, realName, detail);
+            }
+
+            previous[realName] = healthy;
+        }
+
+        return new ReadinessCheck(publicName, healthy ? "Healthy" : "Unhealthy");
+    }
+
+    [LoggerMessage(EventId = 5201, Level = LogLevel.Information, Message = "Readiness check {Check} ({Component}): {Status} ({Detail})")]
+    private partial void LogHealthy(string check, string component, string status, string detail);
+
+    [LoggerMessage(EventId = 5202, Level = LogLevel.Error, Message = "Readiness check {Check} ({Component}) failed: {Detail}")]
+    private partial void LogUnhealthy(string check, string component, string detail);
+}

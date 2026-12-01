@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Backends.Aws</RootNamespace>
+    <Description>KeysGateway AWS backends: Secrets Manager material store and KMS key protector over the official AWS SDKs.</Description>
+    <PackageTags>keys-gateway;aws;kms;secrets-manager;key-management</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Abstractions\KeysGateway.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.KeyManagementService" />
+    <PackageReference Include="AWSSDK.SecretsManager" />
+    <PackageReference Include="AWSSDK.SecurityToken" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Backends.Aws.Tests" />
+  </ItemGroup>
+</Project>

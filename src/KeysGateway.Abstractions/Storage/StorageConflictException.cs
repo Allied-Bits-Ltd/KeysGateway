@@ -1,0 +1,28 @@
+namespace KeysGateway.Storage;
+
+/// <summary>
+/// Thrown when a store operation conflicts with existing data, for example when a record identifier already exists.
+/// </summary>
+public sealed class StorageConflictException : Exception
+{
+    /// <summary>Initializes a new instance of the <see cref="StorageConflictException"/> class.</summary>
+    public StorageConflictException()
+        : base("The storage operation conflicts with existing data.")
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="StorageConflictException"/> class.</summary>
+    /// <param name="message">The message. It must not contain secrets.</param>
+    public StorageConflictException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="StorageConflictException"/> class.</summary>
+    /// <param name="message">The message. It must not contain secrets.</param>
+    /// <param name="innerException">The underlying exception.</param>
+    public StorageConflictException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}

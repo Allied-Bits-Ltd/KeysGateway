@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Core</RootNamespace>
+    <Description>KeysGateway common service layer: managed-object service, envelope protection, metadata integrity, namespaces and authorization.</Description>
+    <PackageTags>keys-gateway;kmip;vault;key-management;envelope-encryption</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Abstractions\KeysGateway.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <PackageReference Include="System.Threading.RateLimiting" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Core.Tests" />
+  </ItemGroup>
+</Project>

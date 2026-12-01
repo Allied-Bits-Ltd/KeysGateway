@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway</RootNamespace>
+    <Description>KeysGateway domain model and backend contracts (material stores, metadata stores, key protectors).</Description>
+    <PackageTags>keys-gateway;kmip;vault;key-management;kms;contracts</PackageTags>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Core.Tests" />
+  </ItemGroup>
+</Project>

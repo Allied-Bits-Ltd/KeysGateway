@@ -1,0 +1,14 @@
+# VaultSharp interoperability tool
+
+A console program that runs the KV v2 interop scenario (see `interop/vault-clients/README.md`) with VaultSharp
+1.17.5.1. It is a test tool only: it is not part of the gateway solution, and its own `Directory.Build.props` and
+`Directory.Packages.props` keep it out of the repository's build settings and central package list.
+
+With `--cacert`, the server certificate must chain to that CA (custom trust store, no system roots) and match the host
+name. Validation is not skipped.
+
+```powershell
+dotnet build interop\vaultsharp\VaultSharpInterop.csproj -o interop\vaultsharp\bin
+$env:KG_VAULT_TOKEN = "<token>"; $env:KG_VAULT_SCOPED_TOKEN = "<token limited to the tde mount>"
+interop\vaultsharp\bin\VaultSharpInterop.exe --addr https://<host>:8200 --cacert <ca.pem> --target gateway
+```

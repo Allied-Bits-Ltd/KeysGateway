@@ -1,0 +1,211 @@
+# Limitations
+
+This page lists what KeysGateway 1.0 does not support, and what has not been verified. KeysGateway implements a subset
+of KMIP and of the Vault API. It makes no KMIP conformance or profile claim. Unsupported requests get a proper protocol
+error; they never get a fabricated success.
+
+For background, see [concepts.md](concepts.md). For accepted security risks, see
+[security.md](security.md#accepted-risks).
+
+## Not verified against live cloud services
+
+The AWS and Azure backends have been tested only offline, against fakes that subclass the real SDK clients. No test has
+run against real AWS KMS, Secrets Manager or Azure Key Vault. The opt-in live integration tests exist but have not been
+run. In particular, these points still need a live check:
+
+- the whole pg_tde end-to-end suite with AWS or Azure backends (it ran with the SQLite material store and the
+  development protector);
+- tagging, deletion windows and purge on the real services;
+- two Azure error shapes: the 403 for a disabled secret is recognised by its message text, and the refusal of a purge
+  under purge protection is assumed to be a 403;
+- AWS and Azure behaviour under throttling and outages.
+
+**Azure KEK rotation.** For RSA keys the Azure SDK caches the public key per client. After you rotate the KEK, new wraps
+keep using the old key version until the gateway restarts. Unwrapping old and new records is not affected.
+
+## KMIP
+
+### Versions
+
+| Version | Status |
+|---|---|
+| 1.0, 1.1, 1.2, 1.3, 1.4 | supported |
+| 2.0 | supported |
+| 2.1 | not supported. A request with version 2.1 (or a higher 2.x minor) is answered as KMIP 2.0, the highest supported minor of the same major version |
+| 3.0 and later majors | not supported; refused with an error |
+
+A KMIP 2.x request that contains 1.x structures (Template-Attribute, Attribute, Attribute Name and Index), or a 1.x
+request with 2.x structures (Attributes, Attribute Reference, New or Current Attribute, Protection Storage Masks), is
+refused with Invalid Field.
+
+### Operations
+
+| Implemented | Not implemented (Operation Not Supported) |
+|---|---|
+| Create (symmetric keys only), Register, Locate, Get, Get Attributes, Get Attribute List, Add Attribute, Modify Attribute, Delete Attribute, Set Attribute (2.0 only), Activate, Revoke, Destroy, Query, Discover Versions | every other operation, including Adjust Attribute, Check, Re-key, Create Key Pair, Derive Key, Certify, Encrypt, Decrypt, Sign, Signature Verify, MAC, MAC Verify, Get Usage Allocation, Obtain Lease, Archive, Recover, Poll, Cancel, Export, Import |
+
+### Message features
+
+- **Batches:** ordered, with Stop (default) or Continue. Undo is refused. At most 64 batch items per request; larger
+  requests get Invalid Message.
+- **Asynchronous requests** and server-to-client operations are not supported.
+- **Critical message extensions** are refused.
+- **Header credentials:** only Username and Password, and only for client rules that require one. Other credential types
+  are refused.
+- **Response size:** at most 4 MiB per response, and the client's Maximum Response Size is honoured. Larger responses get
+  Response Too Large.
+- **Request size:** at most 1 MiB per message.
+
+### Objects, formats and attributes
+
+- **Object types:** Symmetric Key, Secret Data and Opaque Object. Not supported: public and private keys, certificates,
+  split keys, PGP keys and templates.
+- **Create** generates AES keys of 128, 192 or 256 bits only.
+- **Key formats:** symmetric keys in Raw or Transparent Symmetric Key format; Secret Data in Opaque format; Opaque
+  Objects have no key format. Key wrapping and key compression on Get are not supported. The only Key Wrap Type is As
+  Registered.
+- **Material is immutable.** There is no Re-key or other operation that changes an object's bytes.
+- **Changeable attributes:** Name, Object Group, Contact Information, Description, Comment, Application Specific
+  Information, Alternative Name, Link, Object Group Member, and vendor attributes (`x-`, `y-`). The Activation Date can be
+  changed while Pre-Active and the Deactivation Date while Pre-Active or Active (needs `ModifyAttributes` and
+  `Lifecycle`). Every other attribute is read-only or refused with Feature Not Supported.
+- **Reserved attributes:** clients cannot set attributes whose names start with `x-kg-`.
+- **Limits per object:** 16 names of at most 1,024 characters each; 128 protocol attributes of at most 4 KiB each.
+- **Locate** filters on Name, Object Type, Object Group, State, Cryptographic Algorithm and Cryptographic Length only.
+  Filtering on Object Group Member, dates or any other attribute is refused. At most 1,000 results per request.
+- **Query** reports operations, object types and server information. Query functions for features the gateway does not
+  have (profiles, capabilities, attestation, RNGs, extensions and others) return no items.
+
+### Interoperability not run
+
+- **SecureBlackbox with KMIP 2.0.** The SecureBlackbox client sends 1.x payloads under protocol version 2.0 and does not
+  read 2.0 responses, so only KMIP 1.2 to 1.4 were run with it.
+- **kmipclient built from source.** The pg_tde runs used the real client inside the pg_tde binaries, but kmipclient was
+  not built and tested on its own.
+- **MySQL and MongoDB** have not been tested end to end over KMIP or Vault.
+
+## Vault API coverage
+
+Only the following is implemented. Everything else gets a Vault-style error.
+
+| Area | Implemented |
+|---|---|
+| KV v2 data | `GET data/<path>` (with `?version=N`), `POST`/`PUT data/<path>` (with `options.cas`), `PATCH data/<path>` (`application/merge-patch+json` only), `DELETE data/<path>` |
+| KV v2 metadata | `GET metadata/<path>`, `LIST` (method or `?list=true`), `POST`/`PUT metadata/<path>`, `DELETE metadata/<path>` |
+| KV v2 versions | `POST delete/<path>`, `undelete/<path>`, `destroy/<path>` |
+| KV v2 config | `GET config` only |
+| System | `GET sys/mounts`, `GET sys/mounts/<path>`, `GET sys/internal/ui/mounts[/<path>]`, `GET auth/token/lookup-self` |
+| Unauthenticated | `sys/health`, `sys/seal-status`, `sys/leader` |
+
+Not implemented:
+
+- **Auth methods** other than the static gateway tokens: no AppRole, certificate, Kubernetes, userpass or other methods.
+  Tokens cannot be created, renewed or revoked through the API; they live in the configuration.
+- **Policies, leases, response wrapping, transit, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
+- **Mount management:** mounts come from the configuration (`Vault:Mounts`); they cannot be enabled, tuned or disabled
+  through the API.
+- **`delete_version_after`** is reported as `0s` and not applied.
+- **Actor attribution** (`created_by`, `deleted_by`, `last_updated_by` in metadata) is not reported.
+- **Per-token KV path-prefix constraints** are not implemented; a token's scope is a list of mounts.
+- **HTTPS client certificates** on the Vault endpoint are not supported.
+- **HA and replication** information: `sys/leader` reports that the gateway is not an HA cluster; replication modes are
+  reported as disabled.
+- **Request bodies** are limited to 1 MiB. A secret must also fit the material store's record size (65,535 bytes on
+  Secrets Manager and 18 KiB on Key Vault, including envelope overhead).
+
+One known status difference from HashiCorp Vault: malformed JSON gets 400 (as OpenBao does), where Vault answers 500.
+
+## Destroy and deletion
+
+- **Versions removed by `max_versions`** are purged at once, without a backend recovery window.
+- **Backend windows** are fixed by the backend: Secrets Manager 7 to 30 days; Key Vault uses the vault's soft-delete
+  retention (7 to 90 days). With `Grace` or `Immediate`, destroyed material is recoverable by cloud administrators until
+  the window ends.
+- **The reconciler** does not delete unreferenced material records in general; `admin check` reports them as warnings. It
+  has no lease and runs in every instance; its work is idempotent.
+
+## Storage
+
+- **Metadata store:** SQLite only (plus `InMemory` for development). There is no PostgreSQL metadata store yet, and no
+  DynamoDB or Azure Table Storage store.
+- **Topology:** the SQLite metadata store lives on one host's local disk. Several processes on the same host can share
+  the file, but across hosts the deployment is active-passive. Multi-writer high availability is not available.
+- **Network file systems** (NFS, SMB and similar) are not supported for SQLite. Detection is best effort.
+- **Protection mode:** only envelope encryption. Store-native and remote-crypto protection modes are not
+  implemented. There is no remote-crypto access to non-exportable cloud keys.
+- **SQLite material store** is a single copy of every key. Losing the file and its backups loses the keys, and
+  `admin rebuild-metadata` cannot help, because it rebuilds metadata from the material store. It needs
+  `AcknowledgeSingleCopy: true` and, in Production mode, a `BackupDirectory`.
+- **No S3 or Azure Blob Storage** material store.
+- **No export or import.** There is no gateway-level encrypted export for migrating between stores, for example from
+  SQLite to a future PostgreSQL store.
+- **No KEK re-wrap job.** Records keep the KEK version they were wrapped with. AWS automatic rotation and Azure key
+  versions keep old records readable; there is no tool to re-wrap them under a new key.
+- **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names and KV versions as they were created.
+  Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata, `max_versions`) are lost.
+
+## Security residuals
+
+These are summarized here; details are in [security.md](security.md#accepted-risks).
+
+- Rollback of non-destroy changes in the metadata store is not detected.
+- Caches are per instance: another instance can serve a copy cached before a Destroy until restart or eviction
+  (ciphertext cache) or for at most 5 minutes (plaintext cache).
+- Without `RootKeyCheck`, an Azure RSA KEK allows root-key substitution by someone with store-write access and the public
+  key.
+- The KMIP client of pg_tde 2.3.0 does not verify the server certificate.
+
+## Fixed limits
+
+These values are not configurable in 1.0:
+
+| Limit | Value |
+|---|---|
+| KMIP batch items per request | 64 |
+| KMIP response size | 4 MiB |
+| KMIP request size | 1 MiB |
+| KMIP handshakes in progress | 64 in total, 8 per source address |
+| KMIP handshake timeout | 10 seconds |
+| KMIP idle timeout | 120 seconds |
+| KMIP message read timeout | 30 seconds |
+| Vault request body | 1 MiB |
+| Locate results per request | 1,000 |
+| Names per object | 16, each at most 1,024 characters |
+| Provisional registration timeout | 15 minutes |
+| Plaintext cache TTL | at most 5 minutes |
+| Certificate and CA file polling for reload | 30 seconds |
+
+## pg_tde coverage
+
+pg_tde 2.2.2 (official Percona image) and 2.3.0 (built from the tagged source) passed 73 of 73 end-to-end checks with the
+development backends. Not exercised:
+
+- pg_tde 2.3.0 from an official Percona build (none was published at the time of testing);
+- a standby during a gateway outage, failover and promotion, and `pg_tde_rewind`;
+- any run against real AWS or Azure backends.
+
+## Platform notes
+
+- **Windows:** SChannel applies the operating system's cipher policy during the handshake. The gateway drops connections
+  whose negotiated suite is outside its policy after the handshake, so a misconfigured OS shows up as dropped
+  connections rather than failed handshakes. TLS 1.3 needs Windows Server 2022 or Windows 11.
+- **Linux:** the cipher-suite policy is enforced during the handshake, on both the KMIP and Vault endpoints.
+- **File permissions:** owner-only modes (0600 and 0700) are set on Linux and macOS only. On Windows, files inherit their
+  directory's ACL.
+- **Service managers:** systemd (`Type=notify`) and the Windows service manager are supported; outside them the
+  integration does nothing.
+
+## Container image
+
+- The runtime image has no shell, so there is no Docker `HEALTHCHECK`. Probe `/health/live` and `/health/ready` from the
+  orchestrator.
+- The smoke test passed with a read-only root file system and `--cap-drop ALL`. `--security-opt no-new-privileges` has
+  not been tested: the Docker installation used for testing refused `exec` for every image under that option.
+- The image was smoke-tested on one Docker host only.
+
+## Licensing
+
+KeysGateway is source-available, not open source. It is offered under the PolyForm Noncommercial License 1.0.0, the
+PolyForm Free Trial License 1.0.0 (evaluation for less than 32 consecutive days), or a commercial license from Allied Bits
+Ltd., which is required for any other use, in particular commercial deployment. See `LICENSE.md`. Third-party components
+are listed in `THIRD-PARTY-NOTICES.md`.

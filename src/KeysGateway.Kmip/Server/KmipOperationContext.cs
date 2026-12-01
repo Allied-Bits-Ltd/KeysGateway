@@ -1,0 +1,55 @@
+using System.Globalization;
+
+using KeysGateway.Core;
+using KeysGateway.Core.Security;
+using KeysGateway.Kmip.Protocol;
+
+namespace KeysGateway.Kmip.Server;
+
+/// <summary>
+/// State shared by the batch items of one request message.
+/// </summary>
+public sealed class KmipOperationContext
+{
+    /// <summary>Initializes a new instance of the <see cref="KmipOperationContext"/> class.</summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="version">The negotiated version.</param>
+    public KmipOperationContext(GatewayPrincipal principal, KmipVersion version)
+    {
+        Principal = principal;
+        Version = version;
+    }
+
+    /// <summary>Gets the principal.</summary>
+    public GatewayPrincipal Principal { get; }
+
+    /// <summary>Gets the negotiated version.</summary>
+    public KmipVersion Version { get; }
+
+    /// <summary>Gets the operations the engine supports (for Query).</summary>
+    public IReadOnlyCollection<KmipOperation> SupportedOperations { get; init; } = [];
+
+    /// <summary>Gets or sets the ID Placeholder: the Unique Identifier produced by the previous batch item.</summary>
+    public string? IdPlaceholder { get; set; }
+
+    /// <summary>
+    /// Returns the Unique Identifier of a request payload, or the ID Placeholder if the payload omits it.
+    /// </summary>
+    /// <param name="payload">The request payload.</param>
+    /// <returns>The identifier.</returns>
+    public string ResolveUniqueIdentifier(Ttlv.TtlvItem? payload)
+    {
+        Ttlv.TtlvItem? uid = payload?.Find(KmipTag.UniqueIdentifier);
+        if (uid is not null)
+        {
+            if (uid.Type != Ttlv.TtlvType.TextString)
+            {
+                throw KmipException.NotSupported("Only text Unique Identifiers are supported.");
+            }
+
+            return uid.TextValue;
+        }
+
+        return IdPlaceholder ?? throw KmipException.InvalidField("The Unique Identifier is missing and no ID Placeholder is set.");
+    }
+}

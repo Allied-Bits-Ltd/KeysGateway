@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Storage.Sql</RootNamespace>
+    <Description>KeysGateway provider-neutral SQL metadata store over plain ADO.NET (System.Data.Common).</Description>
+    <PackageTags>keys-gateway;metadata;sql;adonet</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Abstractions\KeysGateway.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Storage.Tests" />
+  </ItemGroup>
+</Project>

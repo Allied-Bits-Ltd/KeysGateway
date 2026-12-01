@@ -1,0 +1,196 @@
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+
+using KeysGateway.Server.Configuration;
+using KeysGateway.TestUtilities;
+
+namespace KeysGateway.Server.Tests;
+
+public sealed class GatewayComposerTests : IDisposable
+{
+    private readonly string dir = Path.Combine(Path.GetTempPath(), "kg-cfg-" + Guid.NewGuid().ToString("N"));
+    private readonly TestPki pki = TestPki.Create();
+    private readonly Dictionary<string, string> env = new(StringComparer.Ordinal) { ["KEYSGATEWAY_TOKEN_PEPPER"] = Convert.ToBase64String(new byte[32]) };
+
+    public GatewayComposerTests()
+    {
+        using X509Certificate2 server = pki.IssueServer(["localhost"], [IPAddress.Loopback]);
+        pki.ExportPem(dir, new Dictionary<string, X509Certificate2> { ["server"] = server });
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Development_configuration_with_in_memory_components_builds()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
+        Assert.NotNull(runtime.Kmip);
+        Assert.Single(runtime.Kmip.ClientRules);
+        Assert.Single(runtime.Vault!.Mounts);
+        Assert.Null(runtime.VaultCertificate);
+        Dispose(runtime);
+    }
+
+    [Fact]
+    public async Task Production_refuses_development_components_and_plain_http()
+    {
+        GatewayConfiguration config = Config("Production", "http://127.0.0.1:8200");
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.Contains("InMemory store is for development only", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("Development protector", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("plain HTTP", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Mode_defaults_to_production()
+    {
+        Assert.True(new GatewayConfiguration().IsProduction);
+        GatewayConfiguration config = Config("anything-else", "http://127.0.0.1:8200");
+        await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+    }
+
+    [Fact]
+    public async Task Missing_pepper_unknown_namespace_bad_hash_and_bad_permission_are_all_reported()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.Tokens[0].TokenHash = "not-a-hash";
+        config.Vault.Mounts.Add(new MountConfiguration { Path = "x", Namespace = "missing" });
+        config.Kmip.ClientRules[0].Permissions.Add("Everything");
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(
+            () => GatewayComposer.BuildAsync(config, _ => null, Ct));
+        Assert.Contains(ex.Errors, e => e.Contains("token pepper", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("TokenHash must be 64", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("unknown namespace 'missing'", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("unknown permission 'Everything'", StringComparison.Ordinal));
+        Assert.DoesNotContain(ex.Message, e => char.IsControl(e) && e is not '\r' and not '\n');
+    }
+
+    [Fact]
+    public async Task Destroy_policy_is_parsed_and_validated()
+    {
+        GatewayConfiguration good = Config("Development", "http://127.0.0.1:0");
+        good.Namespaces["pg-a"].DestroyPolicy = new DestroyPolicyConfiguration { Mode = "Immediate", BackendRecoveryDays = 14 };
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(good, env.GetValueOrDefault, Ct);
+        Assert.Equal(
+            new KeysGateway.Core.Objects.DestroyPolicy(KeysGateway.Core.Objects.DestroyMode.Immediate, 0, 14),
+            runtime.Registry.GetNamespace(KeysGateway.NamespaceId.Parse("pg-a")).Options.DestroyPolicy);
+        Dispose(runtime);
+
+        GatewayConfiguration bad = Config("Development", "http://127.0.0.1:0");
+        bad.Namespaces["pg-a"].DestroyPolicy = new DestroyPolicyConfiguration { Mode = "Shred", Days = -1 };
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(bad, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.Contains("DestroyPolicy: Days must be", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Kmip_rule_credentials_need_a_pepper_and_both_fields()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Kmip.ClientRules[0].CredentialUsername = "sbb";
+        config.Kmip.CredentialPepperEnvironmentVariable = "KG_TEST_NO_SUCH_PEPPER";
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.Contains("client-rule credentials need a base64 pepper", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("needs both CredentialUsername and CredentialPasswordHash", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Kmip_requires_certificates_and_client_cas()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Kmip.CertificatePath = null;
+        config.Kmip.TrustedClientCaPaths.Clear();
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.StartsWith("Kmip: CertificatePath", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("at least one client CA", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Https_vault_loads_its_certificate()
+    {
+        GatewayConfiguration config = Config("Development", "https://127.0.0.1:0");
+        config.Vault.CertificatePath = Path.Combine(dir, "server.pem");
+        config.Vault.CertificateKeyPath = Path.Combine(dir, "server.key");
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
+        Assert.True(runtime.VaultCertificate!.HasPrivateKey);
+        Dispose(runtime);
+    }
+
+    [Fact]
+    public async Task Production_with_aws_backend_builds_without_development_components()
+    {
+        GatewayConfiguration config = Config("Production", "https://127.0.0.1:0");
+        config.MetadataStores["meta"] = new MetadataStoreConfiguration { Type = "Sqlite", Path = Path.Combine(dir, "meta.db") };
+        config.Backends["dev"] = new BackendConfiguration
+        {
+            Store = new MaterialStoreConfiguration { Type = "AwsSecretsManager", Region = "eu-west-1" },
+            Protector = new ProtectorConfiguration { Type = "AwsKms", Region = "eu-west-1", KeyId = "alias/placeholder-kek" },
+        };
+        config.Vault.CertificatePath = Path.Combine(dir, "server.pem");
+        config.Vault.CertificateKeyPath = Path.Combine(dir, "server.key");
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false);
+        Assert.Contains("Created a new, empty SQLite database", Assert.Single(runtime.Warnings), StringComparison.Ordinal); // a fresh file in Production is flagged
+        Dispose(runtime);
+    }
+
+    [Fact]
+    public async Task Production_refuses_development_azure_credentials_and_bad_uris()
+    {
+        GatewayConfiguration config = Config("Production", "https://127.0.0.1:0");
+        config.Backends["dev"] = new BackendConfiguration
+        {
+            Store = new MaterialStoreConfiguration { Type = "AzureKeyVaultSecrets", VaultUri = "http://not-https.example" },
+            Protector = new ProtectorConfiguration { Type = "AzureKeyVaultKey", KeyId = "https://placeholder.vault.azure.net/keys/kek" },
+            AzureCredential = new AzureCredentialConfiguration { Kind = "AzureCli" },
+        };
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(
+            () => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false));
+        Assert.Contains(ex.Errors, e => e.Contains("VaultUri must be an https URI", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("'AzureCli' is for development only", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Missing_cloud_settings_are_reported()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Backends["dev"] = new BackendConfiguration
+        {
+            Store = new MaterialStoreConfiguration { Type = "AwsSecretsManager" },
+            Protector = new ProtectorConfiguration { Type = "AwsKms", Region = "eu-west-1" },
+        };
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(
+            () => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false));
+        Assert.Contains(ex.Errors, e => e.Contains("Store: Region is required", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("Region and KeyId are required", StringComparison.Ordinal));
+    }
+
+    public void Dispose()
+    {
+        pki.Dispose();
+        Directory.Delete(dir, recursive: true);
+    }
+
+    private static void Dispose(GatewayRuntime runtime)
+    {
+        foreach (IDisposable d in runtime.Disposables)
+        {
+            d.Dispose();
+        }
+    }
+
+    private GatewayConfiguration Config(string mode, string vaultUrl)
+    {
+        GatewayConfiguration config = new() { Mode = mode };
+        config.MetadataStores["meta"] = new MetadataStoreConfiguration { Type = "InMemory" };
+        config.Backends["dev"] = new BackendConfiguration();
+        config.Namespaces["pg-a"] = new NamespaceConfiguration { Backend = "dev", MetadataStore = "meta" };
+        config.Kmip.CertificatePath = Path.Combine(dir, "server.pem");
+        config.Kmip.CertificateKeyPath = Path.Combine(dir, "server.key");
+        config.Kmip.TrustedClientCaPaths.Add(Path.Combine(dir, "ca.pem"));
+        config.Kmip.ClientRules.Add(new ClientRuleConfiguration { Name = "pg", Namespace = "pg-a", SubjectCommonName = "pg-tde-1" });
+        config.Vault.Url = vaultUrl;
+        config.Vault.Mounts.Add(new MountConfiguration { Path = "tde", Namespace = "pg-a" });
+        config.Vault.Tokens.Add(new TokenConfiguration { Name = "pg", Namespace = "pg-a", TokenHash = new string('a', 64) });
+        return config;
+    }
+}

@@ -1,0 +1,3 @@
+<Project>
+  <!-- Isolates this test tool from the repository's Directory.Build.props: it is not part of the gateway. -->
+</Project>

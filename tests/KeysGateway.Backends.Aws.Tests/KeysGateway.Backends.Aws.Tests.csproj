@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\KeysGateway.Backends.Aws\KeysGateway.Backends.Aws.csproj" />
+    <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
+  </ItemGroup>
+</Project>

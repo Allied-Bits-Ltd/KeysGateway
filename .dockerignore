@@ -1,0 +1,19 @@
+# Only the solution-wide files and src/ are needed to build the server image.
+**/bin/
+**/obj/
+**/.vs/
+**/*.user
+**/appsettings.json
+**/appsettings.*.json
+!src/KeysGateway.Server/appsettings.example.json
+**/*.db
+**/*.db-*
+**/*.pem
+**/*.key
+**/*.pfx
+.git/
+TestResults/
+tests/
+interop/
+tools/
+docs/

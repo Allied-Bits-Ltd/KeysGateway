@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Storage.Sqlite</RootNamespace>
+    <Description>KeysGateway SQLite metadata store (single host, local disk).</Description>
+    <PackageTags>keys-gateway;metadata;sqlite</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Storage.Sql\KeysGateway.Storage.Sql.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Storage.Tests" />
+  </ItemGroup>
+</Project>

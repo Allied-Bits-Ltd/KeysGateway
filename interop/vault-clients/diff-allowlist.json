@@ -1,0 +1,49 @@
+{
+  "comment": "Accepted differences between the gateway's Vault API and a reference server (response_diff.py). request and path are fnmatch patterns. An entry with \"reference\" applies only to that server (openbao = OpenBao 2.7.3, vault = HashiCorp Vault 2.2.2); without it, to both. Status codes must match unless an entry for \"status\" says why not.",
+  "accepted": [
+    { "request": "health", "path": "cluster_id", "reason": "The gateway is not a Vault cluster; it has no cluster id." },
+    { "request": "health", "path": "cluster_name", "reason": "The gateway is not a Vault cluster; it has no cluster name." },
+    { "request": "health", "path": "performance_standby", "reference": "openbao", "reason": "HashiCorp Vault reports performance_standby (verified against Vault 2.2.2); OpenBao dropped it. Always false." },
+    { "request": "health", "path": "clock_skew_ms", "reference": "vault", "reason": "Vault cluster clock-skew metric; no cluster." },
+    { "request": "health", "path": "echo_duration_ms", "reference": "vault", "reason": "Vault cluster echo metric; no cluster." },
+    { "request": "health", "path": "replication_primary_canary_age_ms", "reference": "vault", "reason": "Vault replication metric; no replication." },
+    { "request": "health", "path": "enterprise", "reference": "vault", "reason": "Vault edition flag; the gateway is not a Vault edition." },
+
+    { "request": "seal_status", "path": "cluster_id", "reason": "No cluster." },
+    { "request": "seal_status", "path": "cluster_name", "reason": "No cluster." },
+    { "request": "seal_status", "path": "storage_type", "reason": "Storage is configured per namespace; there is no single Vault storage backend to report." },
+    { "request": "seal_status", "path": "build_date", "reference": "vault", "reason": "Vault build metadata." },
+    { "request": "seal_status", "path": "commit_date", "reference": "openbao", "reason": "OpenBao build metadata." },
+
+    { "request": "leader", "path": "*", "reference": "openbao", "reason": "OpenBao's non-HA sys/leader returns only ha_enabled; the gateway returns HashiCorp Vault's non-HA field set (verified against Vault 2.2.2)." },
+
+    { "request": "lookup_self", "path": "data.id", "reason": "Vault echoes the token itself; the gateway stores only a peppered hash and never returns a token." },
+    { "request": "lookup_self", "path": "data.accessor", "reason": "No token store and no accessors: tokens are configured, not issued." },
+    { "request": "lookup_self", "path": "data.entity_id", "reason": "No identity store." },
+    { "request": "lookup_self", "path": "data.path", "reason": "Tokens are configured, not created through an auth path." },
+    { "request": "lookup_self", "path": "data.creation_time", "reason": "Tokens are configured, not issued; there is no creation time." },
+    { "request": "lookup_self", "path": "data.issue_time", "reason": "Tokens are configured, not issued; there is no issue time." },
+
+    { "request": "*mount*", "path": "data.deprecation_status", "reason": "Plugin catalogue metadata; the gateway has no plugins." },
+    { "request": "*mount*", "path": "data.plugin_version", "reason": "Plugin catalogue metadata; the gateway has no plugins." },
+    { "request": "*mount*", "path": "data.running_plugin_version", "reason": "Plugin catalogue metadata; the gateway has no plugins." },
+    { "request": "*mount*", "path": "data.running_sha256", "reason": "Plugin catalogue metadata; the gateway has no plugins." },
+    { "request": "*mount*", "path": "data.uuid", "reason": "Mount UUIDs belong to Vault's mount table; mounts are configured here." },
+    { "request": "mount_info", "path": "deprecation_status", "reason": "Top-level copy of data.deprecation_status." },
+    { "request": "mount_info", "path": "plugin_version", "reason": "Top-level copy of data.plugin_version." },
+    { "request": "mount_info", "path": "running_plugin_version", "reason": "Top-level copy of data.running_plugin_version." },
+    { "request": "mount_info", "path": "running_sha256", "reason": "Top-level copy of data.running_sha256." },
+    { "request": "mount_info", "path": "uuid", "reason": "Top-level copy of data.uuid." },
+
+    { "request": "*", "path": "mount_type", "reference": "openbao", "reason": "HashiCorp Vault adds mount_type to responses (verified against Vault 2.2.2: kv, token, system, or empty); OpenBao does not. Kept for Vault clients." },
+
+    { "request": "metadata*", "path": "data.last_updated_by", "reference": "vault", "reason": "Vault's actor attribution (who changed the secret) is not implemented; the gateway's log records the principal for KV reads, writes and metadata deletion." },
+    { "request": "metadata*", "path": "data.versions.*.created_by", "reference": "vault", "reason": "Vault's actor attribution per version is not implemented (see last_updated_by)." },
+    { "request": "metadata*", "path": "data.versions.*.deleted_by", "reference": "vault", "reason": "Vault's actor attribution per version is not implemented (see last_updated_by)." },
+    { "request": "metadata*", "path": "data.current_metadata_version", "reference": "openbao", "reason": "OpenBao-only extension (metadata CAS); not in HashiCorp Vault's KV v2 API." },
+    { "request": "metadata*", "path": "data.metadata_cas_required", "reference": "openbao", "reason": "OpenBao-only extension (metadata CAS)." },
+    { "request": "config", "path": "data.metadata_cas_required", "reference": "openbao", "reason": "OpenBao-only extension (metadata CAS)." },
+
+    { "request": "malformed_json", "path": "status", "reference": "vault", "reason": "Vault 2.2.2 answers malformed JSON with 500; OpenBao and the gateway answer 400, which is the correct client-error status." }
+  ]
+}

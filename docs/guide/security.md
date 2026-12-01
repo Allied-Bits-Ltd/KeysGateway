@@ -1,0 +1,250 @@
+# Security
+
+This page describes the security model of KeysGateway: what each component can see, which threats are handled, which
+risks are accepted, and how to harden a production deployment. Read [concepts.md](concepts.md) first for the terms used
+here. Setting names are in the form used in `appsettings.json` under the `KeysGateway` section; see
+[configuration.md](configuration.md).
+
+This page is based on the gateway's threat model, the security review done before release 1.0, and the code.
+
+## Protected assets
+
+- client key material and KV secret values;
+- data keys (DEKs) and the namespace root keys;
+- access to the key-encryption key (KEK) and the cloud credentials that grant it;
+- the gateway's TLS private keys;
+- Vault tokens, KMIP header credentials and the pepper that keys their hashes;
+- metadata: names and paths can reveal database topology;
+- the audit trail.
+
+## Trust boundaries
+
+1. **Clients to gateway:** the network. KMIP uses mutual TLS; the Vault API uses HTTPS and a token.
+2. **Gateway to cloud:** the AWS and Azure SDKs over TLS, with workload identity.
+3. **Gateway host:** process memory, configuration files, logs, dumps.
+4. **Administrators:** the configuration and the cloud IAM or RBAC settings.
+
+## What each component can see
+
+| Component | Sees | Does not see |
+|---|---|---|
+| Gateway process | plaintext key material while serving a request (clients need raw keys); the namespace root keys and derived keys in memory; with the plaintext cache on, decrypted material for up to `Cache:PlaintextTtl` | nothing is hidden from a compromised gateway process |
+| Metadata store (SQLite) | names, KV mount and paths, attributes, states and dates in clear inside each document; the wrapped root key; keyed MACs of the material; record identifiers | key material; DEKs; the unwrapped root key. Storage keys use keyed hashes, so a listing does not confirm guessed names |
+| Material store (Secrets Manager, Key Vault secrets, SQLite material) | one record per object or KV version: a cleartext header (namespace, object and record identifiers, kind, algorithm, length), the wrapped DEK and the AES-GCM ciphertext; store-side names and tags such as `kg:ns` | key material; names given at creation (they are inside the encrypted descriptor) |
+| KEK (AWS KMS key or Azure Key Vault key) | wrap and unwrap requests for 32-byte DEKs and root keys, with their context | the material records |
+| Configuration | token hashes, credential hashes, client rules, `RootKeyCheck` values, paths to certificates and keys | tokens, passwords and the pepper (the pepper comes from an environment variable) |
+
+Reading plaintext needs read access to the material store **and** unwrap rights on the KEK. Every KMS `Decrypt` and Key
+Vault `UnwrapKey` call is visible in the cloud provider's own audit log (CloudTrail, Azure Monitor).
+
+For Azure keys with RSA-OAEP-256, the SDK wraps locally with the public key; unwrap always runs in the vault.
+
+## Threat model summary
+
+| Threat | Mitigation | Status |
+|---|---|---|
+| Malformed or malicious TTLV (huge lengths, deep nesting, slow senders) | strict, bounded parser; size checked from the header before allocation (1 MiB); depth and item limits; 64 batch items; 30-second message timeout; whole-engine fuzz tests (1,000,000 inputs before release 1.0) | mitigated; parser bugs remain possible |
+| Handshake floods on the KMIP port | at most 64 handshakes in progress and 8 per source address; a connection slot is taken only after the handshake | mitigated |
+| Malformed JSON, path traversal in Vault paths | raw request target parsed and decoded once; `.` and `..` refused with 400; body size limit 1 MiB; wrong-shape JSON gets 400 | mitigated |
+| Access or enumeration across tenants | namespace-partitioned storage; default-deny permissions; Locate and LIST scoped to one namespace; `X-Vault-Namespace` selects only within a token's own mounts | mitigated; misconfigured rules remain an operator risk (validated at start-up) |
+| Certificate rule confusion | CN rules compare only the CN attribute; blank criteria are refused; an unmatched certificate gets one denial and the connection closes | mitigated |
+| Token theft | HTTPS only in Production; 256-bit random tokens; only peppered HMAC hashes stored; scope per mount; rotation without restart | partly; a token file on the database host is readable by the database user |
+| Gateway compromise | least-privilege cloud roles; envelope encryption, so every unwrap is audited by the cloud; no plaintext persisted; plaintext cache off by default | **accepted (inherent):** clients need raw keys, so a compromised gateway sees keys in transit |
+| Cloud administrator abuse | store rights and KEK rights are separate; customer-managed KEK | partly; an administrator with both rights can decrypt |
+| Accidental destruction | `AllowDestroy` false by default; `Destroy` permission; grace period and backend recovery window; audit | mitigated |
+| Destroy reported while material still exists | explicit `DestroyPolicy`; deletion date exposed as `x-kg-material-deletion-date` | accepted by design: material is recoverable by privileged administrators until the backend window ends, unless `Purge` is used |
+| Duplicate or overwritten keys | create-if-absent name index entries with generations; immutable material verified by HMAC; `WriteOnce` mounts | mitigated |
+| Tampering with metadata by someone with store-write rights only | MACs under `K_meta` on every document and index entry, fail-closed; keyed name hashes; decisions only on verified documents; AWS unwrap pinned to the configured key ARN plus `AllowedKeyArns`; Azure unwrap pinned to the configured key; root-key check value | mitigated, with the residual risks below |
+| Concurrent modification | compare-and-swap on metadata; state transitions checked inside the CAS loop | mitigated; SQLite allows one active host only |
+| Loss of the metadata store | backups; sealed descriptors and `admin rebuild-metadata` | partly; changes made after creation are lost on rebuild |
+| KEK deletion or disablement | start-up and readiness checks; Azure purge protection required in Production | partly; cloud account administrators can still delete the key |
+| Information disclosure in errors and logs | fixed error messages; integrity and backend failures return a generic error; logs never contain material, tokens or credentials | mitigated (checked by tests and searches of real logs) |
+| Man in the middle against pg_tde's KMIP client | valid, hostname-correct server certificates; network segmentation | **open upstream:** the KMIP client of pg_tde 2.3.0 does not verify the server certificate (upstream change kmipclient#56 pending). A MITM could capture keys |
+
+## Accepted risks
+
+These risks are accepted for release 1.0.
+
+**Rollback of signed documents.** Someone who can write to the metadata store can put back an older,
+correctly signed version of a document. Destroy is covered: every material store refuses a record tagged destroyed, so
+metadata rolled back to before a Destroy cannot reach the material. Not detected:
+
+- rolling back other changes, for example a Revoke, attribute or name changes, or a KV soft delete;
+- another gateway instance serving a copy it cached before a Destroy: until it restarts or evicts the record (ciphertext
+  cache), or for at most 5 minutes (plaintext cache).
+
+A signed per-namespace epoch outside the metadata store would close this. It is not implemented.
+
+**Root-key substitution when `RootKeyCheck` is not set.** The root-key document cannot carry a MAC. With an
+Azure RSA KEK, the public key is enough to wrap a root key of one's choosing. Someone with that public key and write
+access to the metadata store could then replace the root key and re-sign every document. The material itself stays
+protected by the KEK. Mitigations:
+
+- set `Namespaces:<id>:RootKeyCheck`; a mismatching or missing root-key document then stops the namespace;
+- on Azure, use A256KW, which needs the key's wrap right in the vault;
+- on AWS, a substituted root key must be wrapped by the pinned key, which needs `kms:Encrypt` on it.
+
+**Other accepted behaviour (low impact):**
+
+- Get on a Compromised key succeeds by default, so pg_tde can still decrypt existing data. Revocation stops new use.
+  `AllowGetWhenDeactivated: false` turns this off for a namespace.
+- Register with an Activation Date at or before now makes the new key Active without the `Lifecycle` permission. It
+  affects only the client's own new key.
+- Issuer rules compare the distinguished name only; certificates without an EKU extension are accepted; the first
+  matching rule wins.
+- Duplicate JSON keys in Vault bodies are accepted, and the last value wins, as in Vault.
+- There is no per-token KV path-prefix constraint; scope is per mount. The Object Group and name-prefix constraints are
+  not implemented either.
+- The AES-GCM additional data of a material record joins its fields with `|`. Every field has a fixed syntax that cannot
+  contain `|`.
+- Destroy with `AllowDestroy` removes a value from a `WriteOnce` mount. `WriteOnce` prevents overwriting, not
+  destruction.
+- The SQLite path guard does not resolve every symbolic link. The service account's file-system rights are the real
+  boundary.
+- `admin rebuild-metadata` has a short window in which a record destroyed after its tombstone was written, but before it
+  was tagged, can be recovered.
+
+## TLS
+
+| Rule | KMIP listener | Vault API |
+|---|---|---|
+| Protocol versions | TLS 1.2 and 1.3 | TLS 1.2 and 1.3 (plain HTTP only in Development mode) |
+| Cipher suites | TLS 1.3 AES-GCM and ChaCha20-Poly1305 suites; TLS 1.2 ECDHE with AES-GCM or ChaCha20-Poly1305 only | same |
+| Linux | the policy is enforced during the handshake | same |
+| Windows | SChannel uses the operating system's policy; a connection whose negotiated suite is outside the list is dropped after the handshake and counted in `keysgateway.tls.rejected` | same |
+| Server certificate | PEM files `Kmip:CertificatePath`, `Kmip:CertificateKeyPath` | PEM files `Vault:CertificatePath`, `Vault:CertificateKeyPath` |
+| Client certificate | required | not supported |
+| Certificate reload | without restart; files are polled every 30 seconds | same |
+
+TLS 1.3 on Windows needs Windows Server 2022 or Windows 11.
+
+**Client certificates (KMIP).**
+
+- The chain is built against the CAs in `Kmip:TrustedClientCaPaths` only (custom root trust). The operating system's
+  trust store is not used. At least one client CA is required.
+- The certificate must allow client authentication (EKU 1.3.6.1.5.5.7.3.2) when it has an EKU extension.
+- Expired, not-yet-valid, untrusted and wrong-EKU certificates are refused at the handshake.
+- `Kmip:RevocationMode` is `NoCheck` (default), `Online` or `Offline`. With `Online` the gateway may download CRLs or
+  OCSP responses named in the certificate; with the other modes it downloads nothing. With `Online` or `Offline`, a
+  certificate whose status cannot be determined is refused.
+- With `NoCheck`, you revoke a client by removing its rule, or by pinning rules to `CertificateSha256` or `SpkiSha256`.
+  After a reload, open connections re-match their rule from the next request. A connection also closes when its
+  certificate expires.
+- Header credentials (`CredentialUsername`, `CredentialPasswordHash`) add a second factor for clients that always send
+  one. A rule without a credential refuses header credentials with Feature Not Supported.
+
+## Tokens, credentials and the pepper
+
+- **Vault tokens** are `kgt.` followed by 43 base64url characters (256 random bits). `KeysGateway.Server token create`
+  prints the token once and the hash to configure. Only HMAC-SHA-256(pepper, token) is stored, in
+  `Vault:Tokens:<n>:TokenHash`. Every configured hash is compared in constant time.
+- **KMIP header credentials** are created with `KeysGateway.Server kmip-credential create <username>`. Only a peppered,
+  length-prefixed HMAC of username and password is stored.
+- **The pepper** is a random secret of at least 32 bytes, in base64, created with `KeysGateway.Server pepper create`. It
+  is read from an environment variable: `Vault:TokenPepperEnvironmentVariable` and
+  `Kmip:CredentialPepperEnvironmentVariable`, both `KEYSGATEWAY_TOKEN_PEPPER` by default. It is never in the
+  configuration file. Without it, a leaked configuration does not let anyone test token guesses offline.
+- **Rotation.** Add the new token hash, give the client the new token, then remove the old hash. The change applies
+  without a restart. A configuration that fails validation is refused as a whole, and the previous set stays active.
+
+See [cli.md](cli.md) for the commands.
+
+## Key pinning
+
+- **AWS KMS.** Unwrap accepts only the configured key, resolved to its ARN with `DescribeKey`, plus the full key ARNs in
+  `Backends:<n>:Protector:AllowedKeyArns`. Any other ARN named in a record is refused before KMS is called. Use
+  `AllowedKeyArns` only for a previous KEK during a migration.
+- **Azure Key Vault.** Unwrap accepts only versions of the configured key in the configured vault. A tampered record
+  cannot point the gateway's credential at another vault or key.
+- **Root key.** `Namespaces:<id>:RootKeyCheck` pins each namespace's root key (see above).
+
+## Production mode
+
+`Mode` is `Production` unless set to `Development`. Production mode refuses to start with:
+
+- the `InMemory` metadata or material store, or the `Development` protector;
+- plain-HTTP Vault endpoints;
+- a missing, short or invalid token pepper;
+- missing KMIP or Vault certificates, or no client CA;
+- client rules, mounts or tokens that point at unknown namespaces;
+- development Azure credential kinds (`AzureCli`, `Default`);
+- a `SqliteMaterial` store without `BackupDirectory`;
+- a backend whose start-up check reports it unsafe: for example a disabled, expired or wrongly typed KEK, a KMS key with
+  expiring imported material, or an Azure vault without purge protection.
+
+All problems are reported together. Cloud credentials come only from the SDK chains (AWS default chain including IRSA;
+Azure managed identity, workload identity or client certificate). There is no setting for static cloud keys or client
+secrets.
+
+## Logs, audit and metrics
+
+- **Hygiene.** Logs never contain key material, secret values, tokens, passwords or the pepper. Errors returned to
+  clients use fixed messages; exception text is not sent to clients. This was checked by tests and by searching the logs
+  of the real executable, the pg_tde end-to-end runs and the container smoke test.
+- **Audit events** go to the logging category `KeysGateway.Audit`, event 9001, at Information level. There is one per KMIP
+  batch item (denials included) and one per Vault request (not for the unauthenticated status probes). Each records
+  protocol, principal, remote address, namespace, operation, target (KMIP object identifier, or Vault mount and path),
+  outcome and the protocol-level result. KMIP names are not recorded as targets.
+- **Readiness** responses are opaque: `namespace-N` and `backend-N` with Healthy or Unhealthy. Details go to the log.
+- **Metrics** are on the .NET `Meter` named `KeysGateway`: `keysgateway.requests`, `keysgateway.request.duration`,
+  `keysgateway.kmip.connections.active`, `keysgateway.tls.rejected` and `keysgateway.ratelimit.rejected`. Tags never
+  contain names, identifiers or principals.
+
+## Memory
+
+Plaintext key material and envelope plaintext are held in pinned arrays and zeroed after use. KMIP request and response
+buffers and Vault request and response bodies are zeroed too. Copies made by the cloud SDKs, by `SslStream` and by
+string conversions (base64 in Vault JSON) cannot be fully controlled in managed code.
+
+## File permissions
+
+On Linux and macOS the gateway creates databases, backups and admin reports with mode 0600, and directories with mode
+0700. New files are created exclusively, which defeats symbolic-link planting. Admin reports never overwrite an existing
+file. On Windows, files inherit the ACL of their directory: put them in a directory only the service account can read.
+
+The SQLite databases must be on a local disk. Known network file systems are refused where they can be detected.
+
+## Rate limits
+
+`RateLimit:PermitsPerSecond` (default 50) and `RateLimit:Burst` (default 100) set a token bucket per KMIP client rule and
+per Vault token. Requests without a valid identity share a bucket per remote address. A KMIP batch takes one permit per
+item, and the limit is checked before the header credential, which also slows password guessing. Over the limit, KMIP
+answers General Failure and the Vault API answers 429 with `Retry-After: 1`. Health probes are not limited. 0 turns the
+limit off.
+
+## Hardening checklist
+
+Each item names the setting or behaviour it relies on.
+
+| # | Item | Setting or behaviour |
+|---|---|---|
+| 1 | Run in Production mode. | `Mode` unset or `Production` |
+| 2 | Pin every namespace's root key. Take the value from the start-up warning (event 1010) or `admin check`. | `Namespaces:<id>:RootKeyCheck` |
+| 3 | On Azure, wrap with A256KW instead of RSA-OAEP-256. This needs a key of type `oct` or `oct-HSM`; the start-up check refuses a mismatching key type. | `Backends:<n>:Protector:Algorithm: A256KW` |
+| 4 | Serve health probes on their own port, bound to a network only the orchestrator reaches. That port serves only `/health/*`. | `Health:Url` (port different from `Vault:Url`) |
+| 5 | Bind each endpoint to the intended interface. | `Kmip:Address`, `Vault:Url`, `Health:Url` |
+| 6 | Give the gateway's AWS role only the calls it makes: `kms:Encrypt`, `kms:Decrypt`, `kms:DescribeKey` on the KEK; `secretsmanager:CreateSecret`, `GetSecretValue`, `DeleteSecret`, `ListSecrets`, `TagResource` and `UpdateSecretVersionStage` on the record prefix. If you set `Store:KmsKeyId`, add what Secrets Manager needs for that key. | `Backends:<n>:Store`, `Backends:<n>:Protector` |
+| 7 | In the KMS key policy, deny `ScheduleKeyDeletion` and `DisableKey` to the gateway's roles. A disabled KEK fails the start-up and readiness checks. | KMS key policy; readiness check |
+| 8 | Keep `AllowedKeyArns` empty except during a KEK migration. | `Backends:<n>:Protector:AllowedKeyArns` |
+| 9 | Enable purge protection on the Azure KEK vault (required in Production). Use a production credential kind. | `Backends:<n>:AzureCredential:Kind` (`ManagedIdentity`, `WorkloadIdentity` or `ClientCertificate`) |
+| 10 | Grant clients only what they need. pg_tde needs `DatabaseClient`. Do not grant `Destroy` to database clients. | `Kmip:ClientRules:<n>:Permissions`, `Vault:Tokens:<n>:Permissions` |
+| 11 | Leave destruction off unless a client needs it; if on, choose the destroy policy on purpose. | `Namespaces:<id>:AllowDestroy`, `Namespaces:<id>:DestroyPolicy` |
+| 12 | Use `WriteOnce` for pg_tde mounts. | `Vault:Mounts:<n>:WritePolicy` |
+| 13 | Scope each Vault token to its own mounts, one token per client host. | `Vault:Tokens:<n>:Mounts` |
+| 14 | Use a dedicated CA for gateway clients, or pin rules to key fingerprints. Turn on revocation checking if the CA publishes CRLs or OCSP. | `Kmip:TrustedClientCaPaths`, `SpkiSha256` / `CertificateSha256`, `Kmip:RevocationMode` |
+| 15 | Give each client host its own certificate and rule (pg_tde standbys included). | `Kmip:ClientRules` |
+| 16 | Use server certificates whose names match the address clients use. | `Kmip:CertificatePath`, `Vault:CertificatePath` |
+| 17 | Keep the pepper in your secret store and pass it as an environment variable. | `KEYSGATEWAY_TOKEN_PEPPER` (or the variable named in `Vault:TokenPepperEnvironmentVariable`) |
+| 18 | Keep the rate limit on. | `RateLimit:PermitsPerSecond`, `RateLimit:Burst` |
+| 19 | Keep the plaintext cache off unless KEK latency or availability needs it. | `Cache:PlaintextTtl: 00:00:00` |
+| 20 | Keep the audit category at Information or lower, and ship it to a log store that the gateway's host cannot alter. | `Logging:LogLevel:KeysGateway.Audit` |
+| 21 | In a container, run with a read-only root file system and all capabilities dropped; mount the configuration read-only at `/etc/keysgateway` and data at `/var/lib/keysgateway`. The image runs as the non-root user `app` (UID 1654). This set-up passed the container smoke test; `no-new-privileges` has not been tested. | `docker run --read-only --cap-drop ALL`; see [deployment.md](deployment.md) |
+| 22 | Put SQLite databases on a local disk, in a directory only the service account can read (on Windows, set the directory ACL). | `MetadataStores:<n>:Path`, `Backends:<n>:Store:Path` |
+| 23 | Back up the metadata store, and the SQLite material store if used, to another disk. Test a restore before going live. | `admin backup`; `Backends:<n>:Store:BackupDirectory`, `BackupInterval`, `BackupRetention` |
+| 24 | Run the consistency check regularly; `--deep` also decrypts every live record. | `admin check --deep` |
+| 25 | Alert on readiness failures, TLS rejections and rate-limit rejections. | `/health/ready`; `keysgateway.tls.rejected`, `keysgateway.ratelimit.rejected` |
+
+Host recommendations that are not gateway settings: disable core dumps on gateway hosts, and use encrypted swap or no
+swap. Plaintext keys pass through process memory, more so with the plaintext cache on.
+
+See [deployment.md](deployment.md) and [operations.md](operations.md) for the procedures.

@@ -1,0 +1,49 @@
+<Project>
+  <PropertyGroup>
+    <Authors>Eugene Mayevski</Authors>
+    <Copyright>Allied Bits Ltd.</Copyright>
+    <Company>https://github.com/Allied-Bits-Ltd</Company>
+    <!-- Dual-licensed: PolyForm Noncommercial 1.0.0 or PolyForm Free Trial 1.0.0, or a commercial license.
+         The Free Trial license has no SPDX identifier, so the license file is packed instead of an expression. -->
+    <PackageLicenseFile>LICENSE.md</PackageLicenseFile>
+    <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
+    <!-- Each packable project has its own README.md, packed as the package readme. -->
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- Symbols go to a separate .snupkg; Source Link (built into the .NET SDK) records the commit and, once the
+         repository has a remote, its URL. -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0</FileVersion>
+    <AssemblyVersion>1.0.0</AssemblyVersion>
+  </PropertyGroup>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <PropertyGroup>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NeedsRoslynWorkspaces>false</NeedsRoslynWorkspaces>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisMode>AllEnabledByDefault</AnalysisMode>
+    <!-- for NetAnalyzers -->
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <!-- Analyzer package references live in Directory.Packages.props as GlobalPackageReference items
+       (central package management). -->
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE.md" Pack="true" PackagePath="" Visible="false" />
+    <None Include="$(MSBuildProjectDirectory)/README.md" Pack="true" PackagePath="" Visible="false" Condition="Exists('$(MSBuildProjectDirectory)/README.md')" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,269 @@
+using System.Runtime.CompilerServices;
+using System.Text;
+
+using KeysGateway.Core.Admin;
+using KeysGateway.Core.Kv;
+using KeysGateway.Core.Objects;
+using KeysGateway.Core.Security;
+using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace KeysGateway.Core.Tests;
+
+/// <summary>The offline consistency check and the metadata rebuild.</summary>
+public sealed class AdminTests
+{
+    private const GatewayPermissions All = GatewayPermissions.DatabaseClient | GatewayPermissions.Lifecycle | GatewayPermissions.Destroy | GatewayPermissions.ModifyAttributes;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task A_healthy_namespace_has_no_findings_and_deep_verifies_every_live_record()
+    {
+        using Env env = new();
+        await env.PopulateAsync();
+
+        ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: true, Ct);
+        Assert.Empty(report.Findings);
+        Assert.Equal(4, report.Objects["Committed"]);
+        Assert.Equal(2, report.KvContainers);
+        Assert.Equal(3, report.KvVersions);
+        Assert.Equal(6, report.MaterialVerified); // 3 live objects + 3 KV versions; the destroyed object is not live
+        Assert.Equal(0, report.RecoveredObjects);
+    }
+
+    [Fact]
+    public async Task An_empty_namespace_is_reported_as_such()
+    {
+        using Env env = new();
+        ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: false, Ct);
+        Assert.Equal("EMPTY", Assert.Single(report.Findings).Code);
+        Assert.Equal(0, report.Errors);
+    }
+
+    [Fact]
+    public async Task Tampered_documents_indexes_and_material_links_are_found()
+    {
+        using Env env = new();
+        ManagedObject a = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("a"), Ct);
+        ManagedObject b = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("b", 0x11), Ct);
+        ManagedObject c = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("c", 0x22), Ct);
+
+        // a: one flipped byte in the signed body.
+        MetaKey keyA = MetadataLayout.ObjectKey(env.Id, a.Uid);
+        MetaEntry entryA = (await env.Fixture.Metadata.GetAsync(keyA, Ct))!;
+        byte[] body = entryA.Document.Body.ToArray();
+        body[10] ^= 1;
+        await env.Fixture.Metadata.TryReplaceAsync(keyA, entryA.Document with { Body = body }, entryA.ETag, Ct);
+
+        // b: the stored index no longer matches the document.
+        MetaKey keyB = MetadataLayout.ObjectKey(env.Id, b.Uid);
+        MetaEntry entryB = (await env.Fixture.Metadata.GetAsync(keyB, Ct))!;
+        Dictionary<string, string> index = new(entryB.Document.Index, StringComparer.Ordinal) { ["state"] = "Active" };
+        await env.Fixture.Metadata.TryReplaceAsync(keyB, entryB.Document with { Index = index }, entryB.ETag, Ct);
+
+        // c: its material is scheduled for purge behind the metadata's back; plus one unreferenced record.
+        Assert.True(MaterialRecordId.TryParse(c.MaterialRecordId, out MaterialRecordId cRecord));
+        await env.Fixture.Material.ScheduleDeletionAsync(new MaterialPartition(env.Id), cRecord, DeletionMode.Purge, Ct);
+        await env.Fixture.Material.PutAsync(new MaterialPartition(env.Id), MaterialRecordId.New(), new ProtectedRecord(1, new byte[] { 1, 2, 3 }), Ct);
+
+        ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: false, Ct);
+        Assert.Contains(report.Findings, f => f is { Code: "DOCUMENT_INTEGRITY", Severity: FindingSeverity.Error } && f.Subject == keyA.Key);
+        Assert.Contains(report.Findings, f => f is { Code: "NAME_DANGLING" }); // a's name entry now points at an unreadable object
+        Assert.Contains(report.Findings, f => f is { Code: "INDEX_MISMATCH" } && f.Subject == keyB.Key);
+        Assert.Contains(report.Findings, f => f.Code is "MATERIAL_DELETED" or "MATERIAL_MISSING");
+        Assert.Contains(report.Findings, f => f is { Code: "MATERIAL_ORPHANED", Severity: FindingSeverity.Warning });
+        Assert.Equal(FindingSeverity.Error, report.Findings[0].Severity); // errors first
+    }
+
+    [Fact]
+    public async Task Deep_check_finds_material_that_does_not_match_its_metadata()
+    {
+        TamperingMaterialStore tampering = new(new InMemoryMaterialStore());
+        using Env env = new(material: tampering);
+        ManagedObject obj = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("k"), Ct);
+        tampering.Corrupt.Add(obj.MaterialRecordId!);
+
+        Assert.Empty((await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: false, Ct)).Findings);
+        ConsistencyReport deep = await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: true, Ct);
+        Assert.Equal("MATERIAL_INTEGRITY", Assert.Single(deep.Findings).Code);
+    }
+
+    [Fact]
+    public async Task Rebuild_restores_objects_names_and_kv_versions_but_never_destroyed_keys()
+    {
+        using Env env = new();
+        (ManagedObject named, ManagedObject destroyed) = await env.PopulateAsync();
+
+        // Lose the metadata store; rebuild into an empty one from the same material store and KEK.
+        InMemoryMetadataStore rebuiltStore = new();
+        GatewayNamespace target = env.Namespace with { Metadata = rebuiltStore };
+        MetadataRebuilder rebuilder = new(env.Fixture.Clock, NullLogger.Instance) { ListingPassDelay = TimeSpan.Zero };
+        RebuildReport report = await rebuilder.RebuildAsync(target, Ct);
+
+        Assert.Equal(2, report.ListingPasses);
+        Assert.Empty(report.FailedVerification);
+        Assert.Empty(report.Conflicts);
+        Assert.Equal(3, report.Objects.Count);
+        Assert.DoesNotContain(report.Objects, o => o.Uid == destroyed.Uid);
+        Assert.Single(report.SkippedDestroyed.Concat(report.SkippedPendingDeletion));
+        Assert.Equal(2, report.KvSecrets.Count);
+        Assert.Equal([1, 2], report.KvSecrets.Single(s => s.Path == "app/db").Versions);
+
+        // The rebuilt namespace works through the normal services: same identifiers, names and bytes.
+        NamespaceRegistry registry = new([target]);
+        using ManagedObjectService service = new(registry, env.Fixture.Clock, NullLogger<ManagedObjectService>.Instance);
+        LocateResult located = await service.LocateAsync(env.Admin, new LocateQuery { Name = "named" }, Ct);
+        Assert.Equal(named.Uid, Assert.Single(located.Ids).Value);
+        using (ManagedObjectWithMaterial got = await service.GetAsync(env.Admin, named.Uid, Ct))
+        {
+            Assert.True(got.Material.Span.SequenceEqual(Enumerable.Repeat((byte)0x5A, 32).ToArray()));
+            Assert.True(got.Metadata.Recovered);
+            Assert.Equal(ObjectState.PreActive, got.Metadata.State); // Activate happened after creation: not recoverable
+        }
+
+        await Assert.ThrowsAsync<GatewayException>(() => service.GetMetadataAsync(env.Admin, destroyed.Uid, Ct));
+
+        using KvService kv = new(registry, env.Fixture.Clock, NullLogger<KvService>.Instance);
+        using (KvReadResult? v1 = await kv.ReadAsync(env.Admin, env.Mount, "app/db", 1, Ct))
+        {
+            Assert.Equal("v1", Encoding.UTF8.GetString(v1!.Data!.Span));
+        }
+
+        using (KvReadResult? latest = await kv.ReadAsync(env.Admin, env.Mount, "app/db", null, Ct))
+        {
+            Assert.Equal("v2", Encoding.UTF8.GetString(latest!.Data!.Span));
+        }
+
+        Assert.Equal(["db"], await kv.ListAsync(env.Admin, env.Mount, "app", Ct));
+
+        // The rebuilt store passes the consistency check, and every object is flagged for review.
+        ConsistencyReport check = await MetadataConsistencyChecker.CheckAsync(target, deep: true, Ct);
+        Assert.Equal(0, check.Errors);
+        Assert.Equal(3, check.RecoveredObjects);
+    }
+
+    [Fact]
+    public async Task Rebuild_refuses_a_target_that_is_not_empty()
+    {
+        using Env env = new();
+        await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("x"), Ct);
+        MetadataRebuilder rebuilder = new(env.Fixture.Clock, NullLogger.Instance) { ListingPassDelay = TimeSpan.Zero };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => rebuilder.RebuildAsync(env.Namespace, Ct));
+    }
+
+    [Fact]
+    public async Task Rebuild_skips_tampered_records_and_gives_a_contested_name_to_the_newest_object()
+    {
+        TamperingMaterialStore tampering = new(new InMemoryMaterialStore());
+        using Env env = new(material: tampering);
+        ManagedObject old = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("shared", 0x01), Ct);
+        await env.Fixture.Service.UpdateAttributesAsync(env.Admin, old.Uid, o => o with { Names = [] }, Ct); // frees the name
+        env.Fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        ManagedObject newer = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("shared", 0x02), Ct);
+        ManagedObject broken = await env.Fixture.Service.RegisterAsync(env.Admin, ServiceFixture.AesKey("broken", 0x03), Ct);
+        tampering.Corrupt.Add(broken.MaterialRecordId!);
+
+        GatewayNamespace target = env.Namespace with { Metadata = new InMemoryMetadataStore() };
+        RebuildReport report = await new MetadataRebuilder(env.Fixture.Clock, NullLogger.Instance) { ListingPassDelay = TimeSpan.Zero }.RebuildAsync(target, Ct);
+
+        Assert.Equal(broken.MaterialRecordId, Assert.Single(report.FailedVerification).Subject);
+        Assert.Equal(old.Uid, Assert.Single(report.Conflicts).Subject);
+        Assert.Equal(["shared"], report.Objects.Single(o => o.Uid == newer.Uid).Names);
+        Assert.Empty(report.Objects.Single(o => o.Uid == old.Uid).Names);
+
+        using ManagedObjectService service = new(new NamespaceRegistry([target]), env.Fixture.Clock, NullLogger<ManagedObjectService>.Instance);
+        Assert.Equal(newer.Uid, Assert.Single((await service.LocateAsync(env.Admin, new LocateQuery { Name = "shared" }, Ct)).Ids).Value);
+    }
+
+    private sealed class Env : IDisposable
+    {
+        public Env(IMaterialStore? material = null)
+        {
+            Fixture = new ServiceFixture(new NamespaceOptions { AllowDestroy = true, DestroyPolicy = new DestroyPolicy(DestroyMode.Immediate, 0, 7) }, material: material);
+            Kv = new KvService(Fixture.Registry, Fixture.Clock, NullLogger<KvService>.Instance);
+            Mount = new KvMount("secret", Fixture.Namespace, KvWritePolicy.Versioned);
+            Admin = new GatewayPrincipal("admin", Fixture.Namespace, All, "test");
+        }
+
+        public ServiceFixture Fixture { get; }
+
+        public KvService Kv { get; }
+
+        public KvMount Mount { get; }
+
+        public GatewayPrincipal Admin { get; }
+
+        public NamespaceId Id => Fixture.Namespace;
+
+        public GatewayNamespace Namespace => Fixture.Registry.GetNamespace(Fixture.Namespace);
+
+        // 4 objects (one activated, one destroyed) and 2 KV secrets with 3 versions in all.
+        public async Task<(ManagedObject Named, ManagedObject Destroyed)> PopulateAsync()
+        {
+            ManagedObject named = await Fixture.Service.RegisterAsync(Admin, ServiceFixture.AesKey("named"), Ct);
+            await Fixture.Service.ActivateAsync(Admin, named.Uid, Ct);
+            await Fixture.Service.RegisterAsync(Admin, ServiceFixture.AesKey(null, 0x33) with { Groups = ["grp"] }, Ct);
+            await Fixture.Service.CreateAsync(Admin, new CreateKeyRequest { Algorithm = "AES", LengthBits = 128, Names = ["created"] }, Ct);
+
+            ManagedObject destroyed = await Fixture.Service.RegisterAsync(Admin, ServiceFixture.AesKey("doomed", 0x44), Ct);
+            await Fixture.Service.ActivateAsync(Admin, destroyed.Uid, Ct);
+            await Fixture.Service.RevokeAsync(Admin, destroyed.Uid, new RevocationRequest(false, 5, null, null), Ct);
+            await Fixture.Service.DestroyAsync(Admin, destroyed.Uid, Ct);
+
+            await Kv.WriteAsync(Admin, Mount, "app/db", Encoding.UTF8.GetBytes("v1"), null, Ct);
+            await Kv.WriteAsync(Admin, Mount, "app/db", Encoding.UTF8.GetBytes("v2"), null, Ct);
+            await Kv.WriteAsync(Admin, Mount, "other", Encoding.UTF8.GetBytes("x"), null, Ct);
+            return (named, destroyed);
+        }
+
+        public void Dispose()
+        {
+            Kv.Dispose();
+            Fixture.Dispose();
+        }
+    }
+
+    /// <summary>Flips the last byte of chosen records on read.</summary>
+    private sealed class TamperingMaterialStore(IMaterialStore inner) : IMaterialStore
+    {
+        public HashSet<string> Corrupt { get; } = new(StringComparer.Ordinal);
+
+        public MaterialStoreCapabilities Capabilities => inner.Capabilities;
+
+        public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+            => inner.PutAsync(partition, id, record, cancellationToken);
+
+        public async Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+        {
+            ProtectedRecord? record = await inner.GetAsync(partition, id, cancellationToken);
+            if (record is null || !Corrupt.Contains(id.Value))
+            {
+                return record;
+            }
+
+            byte[] payload = record.Payload.ToArray();
+            payload[^1] ^= 0xFF;
+            return record with { Payload = payload };
+        }
+
+        public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+            => inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+
+        public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.MarkDestroyedAsync(partition, id, cancellationToken);
+
+        public async IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await foreach (MaterialRecordInfo info in inner.ListAsync(partition, cancellationToken))
+            {
+                yield return info;
+            }
+        }
+    }
+}

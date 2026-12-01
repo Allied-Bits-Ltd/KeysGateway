@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
+    <ProjectReference Include="..\..\src\KeysGateway.Storage.Sql\KeysGateway.Storage.Sql.csproj" />
+    <ProjectReference Include="..\..\src\KeysGateway.Storage.Sqlite\KeysGateway.Storage.Sqlite.csproj" />
+  </ItemGroup>
+</Project>

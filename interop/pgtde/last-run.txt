@@ -1,0 +1,73 @@
+PASS  gateway starts (KMIP :5696, Vault :8200)
+PASS  container starts
+PASS  postgres ready
+PASS  create database kmipdb
+PASS  create extension
+PASS  add KMIP provider
+PASS  create principal key via KMIP Register
+PASS  set principal key (Locate + Get)
+PASS  create encrypted table
+PASS  table is encrypted
+PASS  data readable
+PASS  duplicate key name refused
+PASS  create database vaultdb
+PASS  create extension
+PASS  add Vault provider (sys/mounts + list validation)
+PASS  create principal key via KV write
+PASS  set principal key (KV read)
+PASS  create encrypted table
+PASS  data readable
+PASS  add global KMIP provider
+PASS  create and set server key
+PASS  enable WAL encryption
+PASS  restart postgres (fetches server key at startup)
+PASS  WAL encryption on
+PASS  kmipdb readable after restart
+PASS  vaultdb readable after restart
+PASS  rotate KMIP principal key
+PASS  rotate Vault principal key
+PASS  restart postgres after rotation
+PASS  kmipdb readable after rotation + restart
+PASS  vaultdb readable after rotation + restart
+PASS  create replication role
+PASS  allow replication connections
+PASS  reload primary configuration
+PASS  standby container starts
+PASS  copy the pg_tde directory to the standby
+PASS  pg_tde_basebackup -E (encrypted WAL streaming; checks the server key through the gateway)
+PASS  standby starts (fetches the server key with its own identity)
+PASS  standby is in recovery
+PASS  primary streams to the standby
+PASS  WAL encryption on (standby)
+PASS  kmipdb readable on standby (KMIP key via pg-tde-2)
+PASS  vaultdb readable on standby (Vault key via the standby token)
+PASS  table encrypted on standby
+PASS  new rows on primary
+PASS  new rows replicated
+PASS  rotate KMIP principal key while streaming
+PASS  rotated key and new rows replayed on standby
+PASS  rotate Vault principal key while streaming
+PASS  rotated Vault key replayed on standby
+PASS  standby restarts
+PASS  standby data readable after restart
+PASS  gateway served the standby's own KMIP identity
+PASS  gateway served the standby's own Vault token
+PASS  gateway stops
+PASS  gateway restarts
+PASS  restart postgres against restarted gateway
+PASS  kmipdb readable
+PASS  vaultdb readable
+PASS  gateway stops
+PASS  postgres cannot start/decrypt while the gateway is down
+PASS  gateway back
+PASS  postgres recovers after the gateway returns
+PASS  data intact after outage
+PASS  create database authdb
+PASS  create extension
+PASS  wrong Vault token is refused when the provider is added (list 403)
+PASS  add KMIP provider with an untrusted client certificate
+PASS  untrusted client certificate cannot create a key
+PASS  add KMIP provider with a valid but unmapped certificate
+PASS  unmapped client certificate is denied
+PASS  gateway log contains no token, pepper or development key
+PASS  a material backup was written
