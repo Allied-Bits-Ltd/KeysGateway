@@ -3,4 +3,10 @@
     <ProjectReference Include="..\..\src\KeysGateway.Backends.Aws\KeysGateway.Backends.Aws.csproj" />
     <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
   </ItemGroup>
+  <!-- Behaviour shared by every implementation (linked source, see tests/Shared). -->
+  <ItemGroup>
+    <Compile Include="..\Shared\MaterialStoreConformanceTests.cs" Link="Shared\MaterialStoreConformanceTests.cs" />
+    <Compile Include="..\Shared\KeyProtectorConformanceTests.cs" Link="Shared\KeyProtectorConformanceTests.cs" />
+    <Compile Include="..\Shared\EmulatorRequirement.cs" Link="Shared\EmulatorRequirement.cs" />
+  </ItemGroup>
 </Project>

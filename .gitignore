@@ -68,3 +68,6 @@ Archive/
 
 # Interop tool environments (test tools only)
 .venv/
+
+# Emulator test CA and settings (interop/emulators/run-emulators.sh)
+.emulators/

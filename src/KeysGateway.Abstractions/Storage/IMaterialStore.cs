@@ -19,7 +19,11 @@ public interface IMaterialStore
     /// <param name="record">The record.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task.</returns>
-    /// <exception cref="StorageConflictException">A record with this identifier already exists. It is never overwritten.</exception>
+    /// <remarks>Storing identical content again under the same identifier is a retry and succeeds.</remarks>
+    /// <exception cref="StorageConflictException">
+    /// A record with this identifier already exists with different content, or is scheduled for deletion or destroyed.
+    /// It is never overwritten.
+    /// </exception>
     Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken);
 
     /// <summary>Reads a record.</summary>

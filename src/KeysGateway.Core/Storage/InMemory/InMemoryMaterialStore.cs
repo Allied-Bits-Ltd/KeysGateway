@@ -61,10 +61,19 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         StoredRecord stored = new(record.FormatVersion, record.Payload.ToArray(), timeProvider.GetUtcNow());
         lock (sync)
         {
-            if (TryGetLive(key, out _) || !records.TryAdd(key, stored))
+            if (TryGetLive(key, out StoredRecord? existing))
             {
+                // Identical content is a retry of the same put, as in the cloud stores; anything else is a conflict.
+                if (existing.DeletionDate is null && !existing.IsDestroyed && existing.FormatVersion == record.FormatVersion
+                    && existing.Payload.AsSpan().SequenceEqual(stored.Payload))
+                {
+                    return Task.CompletedTask;
+                }
+
                 throw new StorageConflictException("A material record with this identifier already exists.");
             }
+
+            records.Add(key, stored);
         }
 
         return Task.CompletedTask;

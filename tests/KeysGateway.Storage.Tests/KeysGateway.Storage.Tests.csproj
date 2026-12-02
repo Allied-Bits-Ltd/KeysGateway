@@ -4,4 +4,8 @@
     <ProjectReference Include="..\..\src\KeysGateway.Storage.Sql\KeysGateway.Storage.Sql.csproj" />
     <ProjectReference Include="..\..\src\KeysGateway.Storage.Sqlite\KeysGateway.Storage.Sqlite.csproj" />
   </ItemGroup>
+  <!-- Behaviour shared by every implementation (linked source, see tests/Shared). -->
+  <ItemGroup>
+    <Compile Include="..\Shared\MaterialStoreConformanceTests.cs" Link="Shared\MaterialStoreConformanceTests.cs" />
+  </ItemGroup>
 </Project>

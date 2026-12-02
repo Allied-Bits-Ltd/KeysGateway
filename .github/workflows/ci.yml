@@ -68,3 +68,40 @@ jobs:
 
       - name: Build the image (not pushed)
         run: docker build -f src/KeysGateway.Server/Dockerfile -t keysgateway:ci .
+
+  cloud-emulators:
+    name: Cloud backends against emulators
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KG_EMU_HOST: localhost
+      KG_EMU_DIR: ${{ github.workspace }}/.emulators
+      # Fail instead of skipping if the emulators are not configured.
+      KEYSGATEWAY_REQUIRE_EMULATORS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      - name: Start moto and Lowkey Vault
+        run: |
+          bash interop/emulators/run-emulators.sh start
+          sed -e 's/^export //' -e "s/'//g" "$KG_EMU_DIR/env.sh" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: dotnet build KeysGateway.slnx -c Release -p:TreatWarningsAsErrors=true
+
+      - name: Test the AWS and Azure backends
+        run: |
+          dotnet test --project tests/KeysGateway.Backends.Aws.Tests -c Release --no-build
+          dotnet test --project tests/KeysGateway.Backends.Azure.Tests -c Release --no-build
+
+      - name: Stop the emulators
+        if: always()
+        run: bash interop/emulators/run-emulators.sh stop
