@@ -36,9 +36,14 @@ Environment: `KG_E2E_HOST_IP` (this machine's IP as seen from containers; detect
 (default `percona/percona-distribution-postgresql:18.7`, pg_tde 2.2.2; `kg-pgtde:18.7-pgtde2.3.0` for 2.3.0, see below), `KG_E2E_DOCKER`, `KG_E2E_KEEP=1` (keep work directory and
 containers). The result list is written to `interop/pgtde/last-run.txt`; the exit code is 0 only if every check passed.
 
-The gateway runs in Development mode with the opt-in SQLite material store and the development key
-protector, so no cloud account is needed. The cloud backends are covered by their own offline tests; running this suite
-against real AWS or Azure needs test accounts.
+By default the gateway runs in Development mode with the opt-in SQLite material store and the development key
+protector, so no cloud account is needed.
+
+With `KG_E2E_BACKEND=aws` the gateway uses the Secrets Manager material store and the KMS key protector instead (every
+check runs except the SQLite backup check). Set `KG_E2E_AWS_REGION`, `KG_E2E_AWS_KMS_KEY_ID` (a symmetric test key) and
+`KG_E2E_AWS_PREFIX` (the name prefix of the secrets the run creates), and give the gateway credentials through the AWS
+SDK default chain, for example `AWS_*` environment variables for a role with the permissions listed in the deployment
+guide. The run leaves its secrets in place; force-delete everything under the prefix afterwards.
 
 ## pg_tde 2.3.0
 
@@ -64,4 +69,4 @@ Build notes (all in the builder stage only):
 
 ## Not covered yet
 
-The cloud backends (needs test accounts), and pg_tde 2.3.0 from an official Percona build.
+The Azure backend (needs a test subscription), and pg_tde 2.3.0 from an official Percona build.

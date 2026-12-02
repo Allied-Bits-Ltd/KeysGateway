@@ -85,9 +85,9 @@ deleted, every key it protects is lost.
 | `kms:Decrypt` | the KEK and every ARN in `AllowedKeyArns` | unwrapping |
 | `kms:DescribeKey` | the KEK | resolving `KeyId` to its ARN for key pinning; start-up and readiness checks |
 | `secretsmanager:CreateSecret` | the secrets under the prefix | storing a new material record (with tags) |
-| `secretsmanager:GetSecretValue` | the secrets under the prefix | reading records; checking a retried create; marking a record destroyed |
+| `secretsmanager:GetSecretValue` | the secrets under the prefix | reading records; checking a retried create; marking a record destroyed or about to be purged |
 | `secretsmanager:TagResource` | the secrets under the prefix | the tags set at creation; the `kg:destroyed` tag |
-| `secretsmanager:UpdateSecretVersionStage` | the secrets under the prefix | the `KG_DESTROYED` staging label on destroyed records |
+| `secretsmanager:UpdateSecretVersionStage` | the secrets under the prefix | the `KG_DESTROYED` staging label on destroyed records; the `KG_PURGED` label just before a purge |
 | `secretsmanager:DeleteSecret` | the secrets under the prefix | the destroy policy; removing orphaned records of interrupted writes (force delete) |
 | `secretsmanager:RestoreSecret` | the secrets under the prefix | cancelling a scheduled deletion |
 | `secretsmanager:ListSecrets` | `*` | start-up and readiness checks; `admin check` and `admin rebuild-metadata` |

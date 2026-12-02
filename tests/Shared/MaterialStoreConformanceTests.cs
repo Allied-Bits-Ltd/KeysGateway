@@ -25,8 +25,8 @@ public abstract class MaterialStoreConformanceTests : IAsyncLifetime
     protected virtual string? SkipReason => null;
 
     /// <summary>
-    /// Gets a value indicating whether a purged record can still appear in a listing for a while (eventually consistent
-    /// cloud listings).
+    /// Gets a value indicating whether listings lag behind writes (eventually consistent cloud listings): a new or
+    /// changed record can take a while to appear as such, and a purged one to disappear. Listing checks then poll.
     /// </summary>
     protected virtual bool ListingIsEventuallyConsistent => false;
 
@@ -134,7 +134,7 @@ public abstract class MaterialStoreConformanceTests : IAsyncLifetime
         Assert.NotNull(deletionDate);
         Assert.True(deletionDate > before, "the deletion date must not be in the past");
         Assert.Null(await Store.GetAsync(Partition, id, Ct));
-        Assert.Contains(await ListAsync(Partition), r => r.Id == id && r.IsPendingDeletion);
+        Assert.Contains(await ListUntilAsync(Partition, r => r.Id == id && r.IsPendingDeletion), r => r.Id == id && r.IsPendingDeletion);
 
         Assert.True(await Store.CancelDeletionAsync(Partition, id, Ct));
         Assert.Equal(payload, (await Store.GetAsync(Partition, id, Ct))!.Payload.ToArray());
@@ -151,7 +151,7 @@ public abstract class MaterialStoreConformanceTests : IAsyncLifetime
         await Store.MarkDestroyedAsync(Partition, id, Ct); // idempotent
 
         Assert.Null(await Store.GetAsync(Partition, id, Ct));
-        Assert.Contains(await ListAsync(Partition), r => r.Id == id && r.IsDestroyed);
+        Assert.Contains(await ListUntilAsync(Partition, r => r.Id == id && r.IsDestroyed), r => r.Id == id && r.IsDestroyed);
     }
 
     [Fact]
@@ -180,7 +180,7 @@ public abstract class MaterialStoreConformanceTests : IAsyncLifetime
         await Store.PutAsync(Partition, a, new ProtectedRecord(1, RandomNumberGenerator.GetBytes(16)), Ct);
         await Store.PutAsync(Partition, b, new ProtectedRecord(1, RandomNumberGenerator.GetBytes(16)), Ct);
 
-        List<MaterialRecordInfo> listed = await ListAsync(Partition);
+        List<MaterialRecordInfo> listed = await ListUntilAsync(Partition, r => r.Id == a, r => r.Id == b);
         Assert.Contains(listed, r => r.Id == a && !r.IsDestroyed && !r.IsPendingDeletion);
         Assert.Contains(listed, r => r.Id == b && !r.IsDestroyed && !r.IsPendingDeletion);
     }
@@ -217,6 +217,23 @@ public abstract class MaterialStoreConformanceTests : IAsyncLifetime
         if (SkipReason is { } reason)
         {
             Assert.Skip(reason);
+        }
+    }
+
+    // Lists the partition; with an eventually consistent listing, repeats for up to a minute until every condition
+    // matches some record.
+    private async Task<List<MaterialRecordInfo>> ListUntilAsync(MaterialPartition partition, params Func<MaterialRecordInfo, bool>[] conditions)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMinutes(1);
+        while (true)
+        {
+            List<MaterialRecordInfo> listed = await ListAsync(partition);
+            if (!ListingIsEventuallyConsistent || conditions.All(listed.Any) || DateTimeOffset.UtcNow > deadline)
+            {
+                return listed;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(2), Ct);
         }
     }
 

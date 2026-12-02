@@ -193,6 +193,38 @@ public sealed class AwsSecretsManagerMaterialStoreTests : IDisposable
         Assert.False(await store.CancelDeletionAsync(PartA, id, TestContext.Current.CancellationToken));
     }
 
+    [Fact]
+    public async Task A_purged_record_restored_before_the_deletion_completes_is_purged_again()
+    {
+        // The real service deletes asynchronously; RestoreSecret right after a forced deletion succeeds.
+        fake.AsynchronousForceDelete = true;
+        using AwsSecretsManagerMaterialStore store = Store();
+        MaterialRecordId id = MaterialRecordId.New();
+        await store.PutAsync(PartA, id, Record(), TestContext.Current.CancellationToken);
+
+        Assert.NotNull(await store.ScheduleDeletionAsync(PartA, id, DeletionMode.Purge, TestContext.Current.CancellationToken));
+        Assert.True(fake.IsPendingDeletion(Name(PartA, id)));
+
+        Assert.False(await store.CancelDeletionAsync(PartA, id, TestContext.Current.CancellationToken));
+        Assert.Equal(2, fake.Deletes.Count(d => d.ForceDeleteWithoutRecovery == true));
+        Assert.True(fake.IsPendingDeletion(Name(PartA, id)));
+        Assert.Null(await store.GetAsync(PartA, id, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task A_window_deleted_record_is_restored_by_cancel()
+    {
+        fake.AsynchronousForceDelete = true;
+        using AwsSecretsManagerMaterialStore store = Store();
+        MaterialRecordId id = MaterialRecordId.New();
+        ProtectedRecord record = Record();
+        await store.PutAsync(PartA, id, record, TestContext.Current.CancellationToken);
+
+        Assert.NotNull(await store.ScheduleDeletionAsync(PartA, id, DeletionMode.Window(7), TestContext.Current.CancellationToken));
+        Assert.True(await store.CancelDeletionAsync(PartA, id, TestContext.Current.CancellationToken));
+        Assert.Equal(record.Payload.ToArray(), (await store.GetAsync(PartA, id, TestContext.Current.CancellationToken))!.Payload.ToArray());
+    }
+
     [Theory]
     [InlineData(0, 7)]
     [InlineData(3, 7)]

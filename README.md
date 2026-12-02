@@ -44,7 +44,8 @@ Version 1.0.0, not yet released.
 | pg_tde 2.2.2 and 2.3.0 | End-to-end tested: KMIP and Vault providers, WAL encryption, rotation, standby, outage |
 | Vault clients | Tested with hvac, VaultSharp and the `vault` and `bao` CLIs, and compared with OpenBao and HashiCorp Vault |
 | Other KMIP clients | Tested with PyKMIP and the SecureBlackbox KMIP client (KMIP 1.2–1.4) |
-| AWS and Azure backends | Tested against SDK fakes; **not yet tested against live accounts** |
+| AWS backend | Tested against real KMS and Secrets Manager, including pg_tde end to end with the documented minimum IAM permissions |
+| Azure backend | Tested against SDK fakes and a Key Vault emulator; **not yet tested against a live subscription** |
 | Container image | Smoke-tested with pg_tde |
 
 What is not supported is listed in [Limitations](docs/guide/limitations.md).

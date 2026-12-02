@@ -30,7 +30,10 @@ namespace KeysGateway.Backends.Aws;
 /// <para><b>Deletion.</b> Recoverable windows are clamped to the Secrets Manager range of 7 to 30 days. While a secret
 /// is scheduled for deletion it is unreadable, so <see cref="GetAsync"/> returns <see langword="null"/>.
 /// <c>ForceDeleteWithoutRecovery</c> does not report missing secrets, so a purge of a missing record still returns a
-/// date.</para>
+/// date. Secrets Manager completes a forced deletion asynchronously, and until then <c>RestoreSecret</c> can bring the
+/// secret back; a purge therefore first attaches the <see cref="PurgedStage"/> staging label, a read refuses a secret
+/// with that label, and <see cref="CancelDeletionAsync"/> purges it again and returns <see langword="false"/>. This
+/// needs <c>secretsmanager:UpdateSecretVersionStage</c>, as destroyed records do.</para>
 /// <para><b>Destroyed records.</b> <see cref="MarkDestroyedAsync"/> sets the <c>kg:destroyed</c> tag (for listing and
 /// rebuild) and attaches the <see cref="DestroyedStage"/> staging label to the record's only version, which
 /// <c>GetSecretValue</c> returns; <see cref="GetAsync"/> then refuses the record. This needs
@@ -66,6 +69,13 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     /// GetSecretValue, so a read refuses destroyed material without an extra call.
     /// </summary>
     public const string DestroyedStage = "KG_DESTROYED";
+
+    /// <summary>
+    /// The staging label added to a record's version just before it is purged. Secrets Manager completes a forced
+    /// deletion asynchronously and <c>RestoreSecret</c> can still bring the secret back meanwhile; a secret with this
+    /// label is never served, and <see cref="CancelDeletionAsync"/> purges it again instead of restoring it.
+    /// </summary>
+    public const string PurgedStage = "KG_PURGED";
 
     private const string Service = "AWS Secrets Manager";
     private const int MaxPrefixLength = 256;
@@ -242,6 +252,10 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             _ => throw new ArgumentException("Invalid deletion mode.", nameof(mode)),
         };
         request.SecretId = SecretName(partition, id);
+        if (mode.Kind == DeletionKind.Purge)
+        {
+            await MarkPurgedAsync(request.SecretId, cancellationToken).ConfigureAwait(false);
+        }
 
         try
         {
@@ -270,12 +284,76 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         try
         {
             await CallAsync("RestoreSecret", t => client.RestoreSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
-            return true;
         }
         catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
         {
             return false;
         }
+
+        // A purged secret can still be restored until Secrets Manager completes the forced deletion: purge it again.
+        if (await IsMarkedPurgedAsync(request.SecretId, cancellationToken).ConfigureAwait(false))
+        {
+            DeleteSecretRequest purge = new() { SecretId = request.SecretId, ForceDeleteWithoutRecovery = true };
+            try
+            {
+                await CallAsync("DeleteSecret", t => client.DeleteSecretAsync(purge, t), cancellationToken).ConfigureAwait(false);
+            }
+            catch (ResourceNotFoundException)
+            {
+                // Already gone.
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    // Before a purge: attaches PurgedStage to the record's only version, so that a copy restored before the forced
+    // deletion completes is never served or kept. A missing record or one scheduled for deletion needs no mark (the
+    // forced deletion then decides).
+    private async Task MarkPurgedAsync(string name, CancellationToken cancellationToken)
+    {
+        GetSecretValueResponse current;
+        try
+        {
+            current = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = name }, t), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
+        {
+            return;
+        }
+
+        if (current.SecretBinary is { } binary)
+        {
+            ZeroBuffer(binary);
+        }
+
+        if (current.VersionStages?.Contains(PurgedStage, StringComparer.Ordinal) != true)
+        {
+            UpdateSecretVersionStageRequest stage = new() { SecretId = name, VersionStage = PurgedStage, MoveToVersionId = current.VersionId };
+            await CallAsync("UpdateSecretVersionStage", t => client.UpdateSecretVersionStageAsync(stage, t), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> IsMarkedPurgedAsync(string name, CancellationToken cancellationToken)
+    {
+        GetSecretValueResponse current;
+        try
+        {
+            current = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = name }, t), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
+        {
+            return false;
+        }
+
+        if (current.SecretBinary is { } binary)
+        {
+            ZeroBuffer(binary);
+        }
+
+        return current.VersionStages?.Contains(PurgedStage, StringComparer.Ordinal) == true;
     }
 
     /// <inheritdoc/>
@@ -476,8 +554,8 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     }
 
     /// <summary>
-    /// Reads the stored bytes (format byte and payload); <see langword="null"/> if missing, scheduled for deletion, or
-    /// destroyed (<see cref="DestroyedStage"/>).
+    /// Reads the stored bytes (format byte and payload); <see langword="null"/> if missing, scheduled for deletion,
+    /// destroyed (<see cref="DestroyedStage"/>) or purged (<see cref="PurgedStage"/>).
     /// </summary>
     private async Task<byte[]?> ReadStoredAsync(string name, CancellationToken cancellationToken)
     {
@@ -493,7 +571,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             return null;
         }
 
-        if (response.VersionStages?.Contains(DestroyedStage, StringComparer.Ordinal) == true)
+        if (response.VersionStages?.Exists(s => s is DestroyedStage or PurgedStage) == true)
         {
             if (response.SecretBinary is { } destroyed)
             {

@@ -15,6 +15,12 @@
 #                    kg-pgtde:18.7-pgtde2.3.0 with pg_tde-2.3.0/build-image.sh)
 #   KG_E2E_DOCKER    docker CLI (default: docker, or %LOCALAPPDATA%/Programs/docker-cli/docker.exe if present)
 #   KG_E2E_KEEP      1 = keep the work directory and container for inspection
+#   KG_E2E_BACKEND   local (default): SQLite material store and the development key protector;
+#                    aws: Secrets Manager material store and KMS key protector, with
+#     KG_E2E_AWS_REGION      the AWS Region
+#     KG_E2E_AWS_KMS_KEY_ID  a symmetric test KMS key (ARN, key id or alias)
+#     KG_E2E_AWS_PREFIX      the name prefix of the secrets the run creates (remove them afterwards; see README.md)
+#                    and credentials from the AWS SDK default chain (for example AWS_* environment variables)
 #
 # Output: one PASS/FAIL line per check and a summary; exit code 0 only if every check passed. Secrets are generated per
 # run, never printed, and the gateway log is scanned for them at the end.
@@ -33,6 +39,15 @@ VAULT_PORT=8200
 CONTAINER=kg-e2e-pg
 STANDBY=kg-e2e-standby
 NETWORK=kg-e2e-net
+BACKEND="${KG_E2E_BACKEND:-local}"
+case "$BACKEND" in
+  local) ;;
+  aws)
+    for v in KG_E2E_AWS_REGION KG_E2E_AWS_KMS_KEY_ID KG_E2E_AWS_PREFIX; do
+      [ -n "${!v:-}" ] || { echo "KG_E2E_BACKEND=aws needs $v" >&2; exit 2; }
+    done ;;
+  *) echo "Unknown KG_E2E_BACKEND '$BACKEND' (local or aws)" >&2; exit 2 ;;
+esac
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/kg-e2e.XXXXXX")"
 EXE="$REPO/src/KeysGateway.Server/bin/Debug/net10.0/KeysGateway.Server.exe"
 [ -x "$EXE" ] || EXE="$REPO/src/KeysGateway.Server/bin/Debug/net10.0/KeysGateway.Server"
@@ -106,6 +121,13 @@ grep '^Token' token.out | awk '{print $NF}' > token2
 TOKEN2_HASH="$(grep '^TokenHash' token.out | awk '{print $NF}')"; rm -f token.out
 printf 'kgt.thisisnotavalidtokenthisisnotavalidtokenxx\n' > badtoken
 W="$(win "$WORK")"
+if [ "$BACKEND" = aws ]; then
+  BACKEND_JSON='"Store": { "Type": "AwsSecretsManager", "Region": "'"$KG_E2E_AWS_REGION"'", "Prefix": "'"$KG_E2E_AWS_PREFIX"'" },
+        "Protector": { "Type": "AwsKms", "Region": "'"$KG_E2E_AWS_REGION"'", "KeyId": "'"$KG_E2E_AWS_KMS_KEY_ID"'" }'
+else
+  BACKEND_JSON='"Store": { "Type": "SqliteMaterial", "Path": "'"$W"'/material/material.db", "AcknowledgeSingleCopy": true, "BackupDirectory": "'"$W"'/backups" },
+        "Protector": { "Type": "Development", "DevelopmentKeyEnvironmentVariable": "KG_E2E_DEV_KEY" }'
+fi
 cat > appsettings.json <<EOF
 {
   "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" } },
@@ -114,8 +136,7 @@ cat > appsettings.json <<EOF
     "MetadataStores": { "primary": { "Type": "Sqlite", "Path": "$W/meta.db" } },
     "Backends": {
       "local": {
-        "Store": { "Type": "SqliteMaterial", "Path": "$W/material/material.db", "AcknowledgeSingleCopy": true, "BackupDirectory": "$W/backups" },
-        "Protector": { "Type": "Development", "DevelopmentKeyEnvironmentVariable": "KG_E2E_DEV_KEY" }
+        $BACKEND_JSON
       }
     },
     "Namespaces": { "pg-a": { "Backend": "local", "MetadataStore": "primary" } },
@@ -241,7 +262,7 @@ check "standby data readable after restart" ssql_equals kmipdb 2000 "SELECT coun
 check "gateway served the standby's own KMIP identity" grep -Eq "KMIP connection from .* as .*pg-tde-2" "$WORK/gateway.log"
 check "gateway served the standby's own Vault token" grep -Eq "KV read .* by .*pg-tde-2-vault" "$WORK/gateway.log"
 
-note "Gateway restart (keys persisted in SQLite metadata + material stores)"
+note "Gateway restart (keys persisted in the metadata and material stores; backend: $BACKEND)"
 check "gateway stops" gateway_stop
 check "gateway restarts" gateway_start
 check "restart postgres against restarted gateway" pg_restart
@@ -274,9 +295,14 @@ check_fails "unmapped client certificate is denied" "KMIP|permission|denied|fail
 
 note "Gateway log hygiene"
 leak=0
-for secret in "$(cat "$WORK/token")" "$(cat "$WORK/token2")" "$(cat "$WORK/pepper")" "$(cat "$WORK/devkey")" "$(cat "$WORK/replpw")"; do grep -qF "$secret" "$WORK/gateway.log" && leak=1; done
-if [ $leak -eq 0 ]; then pass "gateway log contains no token, pepper or development key"; else fail "secret found in gateway log"; fi
-check "a material backup was written" sh -c "ls '$WORK/backups'/material-*.db >/dev/null 2>&1"
+for secret in "$(cat "$WORK/token")" "$(cat "$WORK/token2")" "$(cat "$WORK/pepper")" "$(cat "$WORK/devkey")" "$(cat "$WORK/replpw")" \
+    "${AWS_SECRET_ACCESS_KEY:-}" "${AWS_SESSION_TOKEN:-}"; do
+  [ -n "$secret" ] && grep -qF "$secret" "$WORK/gateway.log" && leak=1
+done
+if [ $leak -eq 0 ]; then pass "gateway log contains no token, pepper, development key or cloud credential"; else fail "secret found in gateway log"; fi
+if [ "$BACKEND" = local ]; then
+  check "a material backup was written" sh -c "ls '$WORK/backups'/material-*.db >/dev/null 2>&1"
+fi
 
 # ---------------------------------------------------------------------------------------------------------------
 printf '\n== Summary: %d passed, %d failed\n' "$PASS" "$FAIL"

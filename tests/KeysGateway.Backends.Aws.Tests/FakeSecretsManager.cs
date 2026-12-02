@@ -29,6 +29,12 @@ internal sealed class FakeSecretsManager : AmazonSecretsManagerClient
     /// <summary>Gets or sets a delay applied to every call; it honours the cancellation token.</summary>
     public TimeSpan Delay { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether a forced deletion leaves the secret pending deletion (restorable) instead
+    /// of removing it at once, as the real service does until the asynchronous deletion completes.
+    /// </summary>
+    public bool AsynchronousForceDelete { get; set; }
+
     /// <summary>Gets or sets the page size used by ListSecrets (small, to exercise pagination).</summary>
     public int PageSize { get; set; } = 2;
 
@@ -164,7 +170,15 @@ internal sealed class FakeSecretsManager : AmazonSecretsManagerClient
             if (request.ForceDeleteWithoutRecovery == true)
             {
                 // Like the real service: force delete does not report missing secrets.
-                secrets.Remove(request.SecretId);
+                if (AsynchronousForceDelete && secrets.TryGetValue(request.SecretId, out Entry? pending))
+                {
+                    pending.DeletedDate = DateTime.UtcNow;
+                }
+                else
+                {
+                    secrets.Remove(request.SecretId);
+                }
+
                 return new DeleteSecretResponse { Name = request.SecretId, DeletionDate = DateTime.UtcNow };
             }
 

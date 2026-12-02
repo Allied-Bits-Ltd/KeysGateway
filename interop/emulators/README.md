@@ -47,6 +47,11 @@ These are emulator behaviours; the tests work around them, and the live cloud ru
 
 - moto accepts only the bare key ID, not the key ARN, in `DisableKey`, `EnableKey` and `ScheduleKeyDeletion`. The
   gateway itself uses the ARN.
+- moto removes a force-deleted secret at once. Real Secrets Manager deletes it asynchronously, and `RestoreSecret` can
+  bring it back meanwhile; the store marks a record before purging it so that a restored copy is purged again (unit
+  tests cover this with the fake client, and the live tests against real AWS).
+- moto applies KMS key state changes at once. Real KMS is eventually consistent: after disabling a key or scheduling
+  its deletion, `DescribeKey` and `Decrypt` showed the old state for up to about a minute in the live tests.
 - Lowkey Vault runs `unwrapKey` through its decrypt routine and requires the key's `decrypt` operation; real Key Vault
   needs only `wrapKey` and `unwrapKey`. The test KEK is given both.
 - Lowkey Vault answers a failed RSA-OAEP unwrap (tampered key) with HTTP 500, which the gateway reports as an
