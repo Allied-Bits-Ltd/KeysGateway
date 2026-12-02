@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Allied-Bits-Ltd/KeysGateway/security/advisories/new
+    about: Report security problems privately here, never in a public issue. See SECURITY.md.
+  - name: Commercial licensing
+    url: https://github.com/Allied-Bits-Ltd
+    about: Questions about a commercial license go to Allied Bits Ltd., not to the issue tracker.

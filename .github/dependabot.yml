@@ -1,0 +1,42 @@
+# Dependency updates. Version updates wait two weeks after a release (cooldown), so a broken or withdrawn release is
+# usually caught before it reaches a pull request; security updates are not delayed.
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 10
+    groups:
+      aws-sdk:
+        patterns: ["AWSSDK.*"]
+      azure-sdk:
+        patterns: ["Azure.*"]
+      microsoft:
+        patterns: ["Microsoft.*", "System.*"]
+        exclude-patterns: ["Microsoft.CodeAnalysis.*"]
+      analyzers:
+        patterns:
+          - "Microsoft.CodeAnalysis.*"
+          - "Roslynator.*"
+          - "SonarAnalyzer.*"
+          - "StyleCop.*"
+          - "Meziantou.*"
+      test-tools:
+        patterns: ["xunit*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+
+  - package-ecosystem: docker
+    directory: /src/KeysGateway.Server
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14

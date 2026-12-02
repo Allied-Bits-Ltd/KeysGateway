@@ -16,9 +16,17 @@ irrevocable copyright and patent license, including the right to sublicense and 
 under other terms, including commercial terms. A `Signed-off-by` line (Developer Certificate of Origin) alone is
 not sufficient, because it grants no relicensing right.
 
-**Status:** the CLA texts are being prepared and reviewed by counsel. Pull requests cannot be merged until the
-CLA is published and signed. When the public repository is created, an automated CLA check will run on every
-pull request.
+**How signing works:** the CLA Assistant check runs on every pull request. The first time you open one, the
+check fails and the bot comments with a link to the agreement; sign it there with your GitHub account, and the
+check passes for this and every later pull request. If you contribute on behalf of your employer, say so in the
+pull request: the maintainers arrange the Corporate CLA with your employer. Pull requests are merged only with the
+check passing.
+
+**Status:** the CLA texts are being reviewed by counsel. Until they are published, pull requests cannot be merged.
+
+## Reporting security problems
+
+Do not open a public issue or pull request for a vulnerability. Follow [SECURITY.md](SECURITY.md).
 
 ## Ground rules
 
@@ -44,4 +52,9 @@ dotnet build KeysGateway.slnx
 dotnet test --solution KeysGateway.slnx
 ```
 
-Cloud integration tests are opt-in and need your own test accounts; they are skipped otherwise.
+Cloud integration tests are opt-in and need your own test accounts; they are skipped otherwise. The AWS and Azure
+backends can also be tested against local emulators in Docker; see
+[interop/emulators/README.md](interop/emulators/README.md). CI runs the build and tests on Linux and Windows, and
+the emulator tests on Linux.
+
+Record user-visible changes in [CHANGELOG.md](CHANGELOG.md) under `Unreleased`.

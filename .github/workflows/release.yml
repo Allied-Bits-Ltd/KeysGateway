@@ -1,0 +1,259 @@
+name: Release
+
+# Builds everything a release ships: the NuGet packages (with symbols) and the server image for linux/amd64 and
+# linux/arm64. Without publishing, the run is a dry run: the packages, images and release notes are only attached to
+# the workflow run.
+#
+# Publishing happens only when all of these hold:
+#   - the run is for a tag vX.Y.Z that matches <Version> in Directory.Build.props, and CHANGELOG.md has "## [X.Y.Z]";
+#   - the repository variable KEYSGATEWAY_PUBLISH is "true" (unset: tag pushes are dry runs too);
+#   - for a manual run, the "publish" input is set;
+#   - the "release" environment approves the job (configure required reviewers on it).
+# It then pushes the packages to nuget.org (secret NUGET_API_KEY in the "release" environment), the image to
+# ghcr.io/allied-bits-ltd/keysgateway, and creates the GitHub release with the changelog section as notes.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish (only for a release tag, and only when publishing is enabled for the repository)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  NUGET_XMLDOC_MODE: skip
+  IMAGE: ghcr.io/allied-bits-ltd/keysgateway
+
+jobs:
+  prepare:
+    name: Version and release notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version, the tag and the changelog
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          PUBLISH_ENABLED: ${{ vars.KEYSGATEWAY_PUBLISH }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props | head -n 1)
+          if [ -z "$version" ]; then echo "::error::No <Version> in Directory.Build.props"; exit 1; fi
+          echo "Version: $version"
+
+          is_tag=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            is_tag=true
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Directory.Build.props"
+              exit 1
+            fi
+          fi
+
+          # The section of this version, or Unreleased for a dry run before the version has its heading.
+          section() { awk -v h="## [$1]" 'index($0, h) == 1 { f = 1; next } f && /^## \[/ { exit } f { print }' CHANGELOG.md; }
+          notes=$(section "$version")
+          if [ -z "$notes" ]; then
+            if [ "$is_tag" = true ]; then
+              echo "::error::CHANGELOG.md has no '## [$version]' section"
+              exit 1
+            fi
+            echo "::warning::CHANGELOG.md has no '## [$version]' section yet; the dry run uses Unreleased"
+            notes=$(section Unreleased)
+          fi
+          printf '%s\n' "$notes" > release-notes.md
+
+          publish=false
+          if [ "$is_tag" = true ] && [ "$PUBLISH_ENABLED" = true ]; then
+            if [ "$EVENT" = push ] || [ "$PUBLISH_INPUT" = true ]; then publish=true; fi
+          fi
+          echo "Publish: $publish"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 30
+
+  packages:
+    name: NuGet packages
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      - name: Restore
+        run: dotnet restore KeysGateway.slnx
+
+      - name: Build (warnings are errors)
+        run: dotnet build KeysGateway.slnx -c Release --no-restore -p:TreatWarningsAsErrors=true
+
+      - name: Test
+        run: dotnet test --solution KeysGateway.slnx -c Release --no-build
+
+      - name: Pack
+        run: dotnet pack KeysGateway.slnx -c Release --no-build -o artifacts/nuget
+
+      - name: Check the packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -l artifacts/nuget
+          expected=8
+          nupkg=$(find artifacts/nuget -name "*.$VERSION.nupkg" | wc -l)
+          snupkg=$(find artifacts/nuget -name "*.$VERSION.snupkg" | wc -l)
+          if [ "$nupkg" -ne "$expected" ] || [ "$snupkg" -ne "$expected" ]; then
+            echo "::error::Expected $expected packages and $expected symbol packages of $VERSION, found $nupkg and $snupkg"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-packages
+          path: artifacts/nuget
+          retention-days: 30
+
+  image:
+    name: Server image (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: >-
+          docker build -f src/KeysGateway.Server/Dockerfile
+          --build-arg "VERSION=$VERSION" --build-arg "REVISION=$GITHUB_SHA"
+          -t "keysgateway:$VERSION-$ARCH" .
+
+      - name: Check that the image starts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker run --rm "keysgateway:$VERSION-$ARCH" admin help
+          test "$(docker image inspect -f '{{.Architecture}}' "keysgateway:$VERSION-$ARCH")" = "$ARCH"
+
+      - name: Save the image
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p artifacts
+          docker save "keysgateway:$VERSION-$ARCH" | gzip > "artifacts/keysgateway-$VERSION-linux-$ARCH.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: artifacts/*.tar.gz
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    name: Publish
+    needs: [prepare, packages, image]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      # The release is published exactly as the dry-run part of this run built and checked it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Push the NuGet packages
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          # Symbol packages next to the packages are pushed to the nuget.org symbol server with them.
+          for p in artifacts/nuget-packages/*.nupkg; do
+            dotnet nuget push "$p" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
+
+      - name: Push the server image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            gunzip -c "artifacts/image-$arch/keysgateway-$VERSION-linux-$arch.tar.gz" | docker load
+            docker tag "keysgateway:$VERSION-$arch" "$IMAGE:$VERSION-$arch"
+            docker push "$IMAGE:$VERSION-$arch"
+          done
+          tags=("$VERSION")
+          case "$VERSION" in *-*) ;; *) tags+=(latest) ;; esac
+          for tag in "${tags[@]}"; do
+            docker manifest create "$IMAGE:$tag" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+            docker manifest push "$IMAGE:$tag"
+          done
+          docker logout ghcr.io
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "KeysGateway $VERSION" \
+            --notes-file artifacts/release-notes/release-notes.md "${prerelease[@]}" \
+            artifacts/nuget-packages/*.nupkg

@@ -40,10 +40,15 @@ RUN dotnet publish src/KeysGateway.Server/KeysGateway.Server.csproj -c Release -
     && mkdir -p /data/var/lib/keysgateway /data/etc/keysgateway
 
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}-noble-chiseled AS final
+# Set by the release workflow; the defaults describe a local build.
+ARG VERSION=1.0.0
+ARG REVISION=unknown
 LABEL org.opencontainers.image.title="KeysGateway" \
       org.opencontainers.image.description="KMIP server and Vault-compatible KV v2 API in front of AWS KMS / Secrets Manager and Azure Key Vault" \
       org.opencontainers.image.vendor="Allied Bits Ltd." \
-      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/Allied-Bits-Ltd/KeysGateway" \
       org.opencontainers.image.licenses="LicenseRef-PolyForm-Noncommercial-1.0.0 OR LicenseRef-PolyForm-Free-Trial-1.0.0 OR LicenseRef-Commercial"
 WORKDIR /app
 COPY --from=build /app ./

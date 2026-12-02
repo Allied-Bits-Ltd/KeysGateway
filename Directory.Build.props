@@ -3,6 +3,7 @@
     <Authors>Eugene Mayevski</Authors>
     <Copyright>Allied Bits Ltd.</Copyright>
     <Company>https://github.com/Allied-Bits-Ltd</Company>
+    <PackageProjectUrl>https://github.com/Allied-Bits-Ltd/KeysGateway</PackageProjectUrl>
     <!-- Dual-licensed: PolyForm Noncommercial 1.0.0 or PolyForm Free Trial 1.0.0, or a commercial license.
          The Free Trial license has no SPDX identifier, so the license file is packed instead of an expression. -->
     <PackageLicenseFile>LICENSE.md</PackageLicenseFile>

@@ -1,0 +1,74 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems go through private reporting (see SECURITY.md), not here.
+        **Never paste key material, secret values, tokens, certificates' private keys, or cloud credentials.**
+        Replace them with placeholders, also in logs and configuration.
+  - type: input
+    id: version
+    attributes:
+      label: KeysGateway version
+      description: Release, package version, or commit.
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How it runs
+      options:
+        - Container image
+        - Server on Linux
+        - Server on Windows
+        - NuGet packages in my own host
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - KMIP
+        - Vault API
+        - AWS backend
+        - Azure backend
+        - SQLite stores
+        - Health endpoint
+        - Command line or admin commands
+        - Configuration
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client
+      description: The client and its version, if one is involved.
+      placeholder: pg_tde 2.3.0, PyKMIP 0.10, vault CLI 1.x
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest configuration and steps that show the problem (with placeholders for secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant gateway log lines, with secrets replaced by placeholders.
+      render: text
