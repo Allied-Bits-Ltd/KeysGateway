@@ -20,8 +20,10 @@ run. In particular, these points still need a live check:
   under purge protection is assumed to be a 403;
 - AWS and Azure behaviour under throttling and outages.
 
-**Azure KEK rotation.** For RSA keys the Azure SDK caches the public key per client. After you rotate the KEK, new wraps
-keep using the old key version until the gateway restarts. Unwrapping old and new records is not affected.
+**Azure KEK rotation.** For RSA keys the gateway wraps locally with the public key of the KEK version it fetched. After
+you rotate the KEK, new wraps move to the new version at the next readiness check (`Health:Interval`, default 30
+seconds), if the configured `KeyId` has no version; until then they use the previous version. Unwrapping old and new
+records is not affected.
 
 ## KMIP
 

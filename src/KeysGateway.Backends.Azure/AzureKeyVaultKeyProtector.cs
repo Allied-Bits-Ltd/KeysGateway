@@ -28,6 +28,9 @@ namespace KeysGateway.Backends.Azure;
 /// tampered record cannot direct the gateway's credential at another vault or key.</para>
 /// <para><b>Local wrap:</b> for RSA keys the SDK fetches the public key once and wraps locally; unwrap always runs in
 /// the vault, where every call is audited.</para>
+/// <para><b>Rotation:</b> with a versionless key identifier, <see cref="CheckHealthAsync"/> compares the key's current
+/// version with the version the last wrap used; when the key has been rotated, it replaces the wrap client, so new
+/// wraps use the new version from the next health check on (the server runs it on a fixed interval).</para>
 /// </remarks>
 public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthCheck
 {
@@ -44,7 +47,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     private const int MaxCachedUnwrapClients = 64;
     private static readonly byte[] BindingLabel = "kg-azure/1"u8.ToArray();
 
-    private readonly CryptographyClient wrapClient;
+    private readonly bool followsCurrentVersion;
     private readonly KeyClient keyClient;
     private readonly Func<Uri, CryptographyClient> unwrapClientFactory;
     private readonly ConcurrentDictionary<string, CryptographyClient> unwrapClients = new(StringComparer.Ordinal);
@@ -54,6 +57,8 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     private readonly TimeSpan timeout;
     private readonly TimeProvider timeProvider;
     private readonly string component;
+    private CryptographyClient wrapClient;
+    private string? wrapVersion;
 
     /// <summary>Initializes a new instance of the <see cref="AzureKeyVaultKeyProtector"/> class.</summary>
     /// <param name="options">The options.</param>
@@ -71,7 +76,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     /// <param name="options">The options. <see cref="AzureKeyVaultKeyProtectorOptions.MaxRetries"/> is not applied to existing clients.</param>
     /// <param name="wrapClient">The cryptography client for <see cref="AzureKeyVaultKeyProtectorOptions.KeyId"/>, used for wrapping.</param>
     /// <param name="keyClient">The key client for the key's vault, used for health checks.</param>
-    /// <param name="unwrapClientFactory">Creates a cryptography client for a versioned key identifier, used for unwrapping.</param>
+    /// <param name="unwrapClientFactory">Creates a cryptography client for a key identifier: a versioned one, for unwrapping, or the configured versionless one, to replace the wrap client after the key is rotated.</param>
     /// <param name="timeProvider">The clock used for key validity checks; defaults to the system clock.</param>
     public AzureKeyVaultKeyProtector(
         AzureKeyVaultKeyProtectorOptions options,
@@ -88,6 +93,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         this.keyClient = keyClient;
         this.unwrapClientFactory = unwrapClientFactory;
         keyIdentifier = Identifier(options.KeyId);
+        followsCurrentVersion = string.IsNullOrEmpty(keyIdentifier.Version);
         algorithmName = options.Algorithm;
         algorithm = ParseAlgorithm(options.Algorithm)!.Value;
         timeout = options.OperationTimeout;
@@ -122,11 +128,14 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         {
             ComputeBinding(context, data.AsSpan(0, BindingLength));
             dek.Span.CopyTo(data.AsSpan(BindingLength));
-            WrapResult result = await RunAsync(token => wrapClient.WrapKeyAsync(algorithm, data, token), "wrap", cancellationToken).ConfigureAwait(false);
-            if (result.EncryptedKey is not { Length: > 0 } || TryParseVersionedKeyId(result.KeyId) is null)
+            CryptographyClient client = Volatile.Read(ref wrapClient);
+            WrapResult result = await RunAsync(token => client.WrapKeyAsync(algorithm, data, token), "wrap", cancellationToken).ConfigureAwait(false);
+            if (result.EncryptedKey is not { Length: > 0 } || TryParseVersionedKeyId(result.KeyId) is not { } versioned)
             {
                 throw new CryptographicException("Azure Key Vault returned an incomplete wrap result (no ciphertext or no versioned key identifier).");
             }
+
+            Volatile.Write(ref wrapVersion, new KeyVaultKeyIdentifier(versioned).Version);
 
             return new WrappedKey(ProviderName, result.KeyId, algorithmName, result.EncryptedKey);
         }
@@ -235,6 +244,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         }
 
         List<string> problems = Inspect(kek);
+        FollowRotation(kek.Properties.Version);
         return new BackendHealth(problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe, component, problems);
     }
 
@@ -400,6 +410,24 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         }
 
         return uri;
+    }
+
+    /// <summary>
+    /// Replaces the wrap client when the key has a newer current version than the one the last wrap used. The SDK
+    /// caches the public key of the version it fetched first, so without this, local RSA wraps would keep using the old
+    /// version until restart.
+    /// </summary>
+    private void FollowRotation(string? currentVersion)
+    {
+        string? used = Volatile.Read(ref wrapVersion);
+        if (!followsCurrentVersion || string.IsNullOrEmpty(currentVersion) || used is null
+            || string.Equals(used, currentVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        Volatile.Write(ref wrapClient, unwrapClientFactory(new Uri(keyIdentifier.VaultUri, "keys/" + keyIdentifier.Name)));
+        Volatile.Write(ref wrapVersion, null);
     }
 
     private CryptographyClient GetUnwrapClient(Uri versionedKeyId)

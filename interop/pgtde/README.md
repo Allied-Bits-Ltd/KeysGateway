@@ -45,6 +45,13 @@ check runs except the SQLite backup check). Set `KG_E2E_AWS_REGION`, `KG_E2E_AWS
 SDK default chain, for example `AWS_*` environment variables for a role with the permissions listed in the deployment
 guide. The run leaves its secrets in place; force-delete everything under the prefix afterwards.
 
+With `KG_E2E_BACKEND=azure` the gateway uses the Key Vault secrets material store and the Key Vault key protector, and
+signs in as a service principal with a certificate (`ClientCertificate`, the kind meant for production outside Azure).
+Set `KG_E2E_AZURE_VAULT_URI` (the secrets vault), `KG_E2E_AZURE_PREFIX` (letters and digits), `KG_E2E_AZURE_KEY_ID`
+(the versionless identifier of an RSA key in a vault with purge protection), `KG_E2E_AZURE_TENANT_ID`,
+`KG_E2E_AZURE_CLIENT_ID` and `KG_E2E_AZURE_CERTIFICATE` (PEM with the private key). The log check also looks for the
+private key. The run leaves its secrets in place; delete and purge everything under the prefix afterwards.
+
 ## pg_tde 2.3.0
 
 Percona publishes no pg_tde 2.3.0 package or image yet (checked 2026-11-30; the newest RPM is 2.2.2), so

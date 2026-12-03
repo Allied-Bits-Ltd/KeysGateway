@@ -20,7 +20,15 @@
 #     KG_E2E_AWS_REGION      the AWS Region
 #     KG_E2E_AWS_KMS_KEY_ID  a symmetric test KMS key (ARN, key id or alias)
 #     KG_E2E_AWS_PREFIX      the name prefix of the secrets the run creates (remove them afterwards; see README.md)
-#                    and credentials from the AWS SDK default chain (for example AWS_* environment variables)
+#                    and credentials from the AWS SDK default chain (for example AWS_* environment variables);
+#                    azure: Key Vault secrets material store and Key Vault key protector, as a service principal with a
+#                    certificate, with
+#     KG_E2E_AZURE_VAULT_URI    the vault for the secrets the run creates (remove them afterwards; see README.md)
+#     KG_E2E_AZURE_PREFIX       the name prefix of those secrets (letters and digits)
+#     KG_E2E_AZURE_KEY_ID       the versionless identifier of the RSA key-encryption key
+#     KG_E2E_AZURE_TENANT_ID    the tenant of the service principal
+#     KG_E2E_AZURE_CLIENT_ID    the client (application) id of the service principal
+#     KG_E2E_AZURE_CERTIFICATE  its certificate and private key (PEM)
 #
 # Output: one PASS/FAIL line per check and a summary; exit code 0 only if every check passed. Secrets are generated per
 # run, never printed, and the gateway log is scanned for them at the end.
@@ -46,7 +54,12 @@ case "$BACKEND" in
     for v in KG_E2E_AWS_REGION KG_E2E_AWS_KMS_KEY_ID KG_E2E_AWS_PREFIX; do
       [ -n "${!v:-}" ] || { echo "KG_E2E_BACKEND=aws needs $v" >&2; exit 2; }
     done ;;
-  *) echo "Unknown KG_E2E_BACKEND '$BACKEND' (local or aws)" >&2; exit 2 ;;
+  azure)
+    for v in KG_E2E_AZURE_VAULT_URI KG_E2E_AZURE_PREFIX KG_E2E_AZURE_KEY_ID KG_E2E_AZURE_TENANT_ID KG_E2E_AZURE_CLIENT_ID KG_E2E_AZURE_CERTIFICATE; do
+      [ -n "${!v:-}" ] || { echo "KG_E2E_BACKEND=azure needs $v" >&2; exit 2; }
+    done
+    [ -r "$KG_E2E_AZURE_CERTIFICATE" ] || { echo "KG_E2E_AZURE_CERTIFICATE is not readable" >&2; exit 2; } ;;
+  *) echo "Unknown KG_E2E_BACKEND '$BACKEND' (local, aws or azure)" >&2; exit 2 ;;
 esac
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/kg-e2e.XXXXXX")"
 EXE="$REPO/src/KeysGateway.Server/bin/Debug/net10.0/KeysGateway.Server.exe"
@@ -124,6 +137,10 @@ W="$(win "$WORK")"
 if [ "$BACKEND" = aws ]; then
   BACKEND_JSON='"Store": { "Type": "AwsSecretsManager", "Region": "'"$KG_E2E_AWS_REGION"'", "Prefix": "'"$KG_E2E_AWS_PREFIX"'" },
         "Protector": { "Type": "AwsKms", "Region": "'"$KG_E2E_AWS_REGION"'", "KeyId": "'"$KG_E2E_AWS_KMS_KEY_ID"'" }'
+elif [ "$BACKEND" = azure ]; then
+  BACKEND_JSON='"Store": { "Type": "AzureKeyVaultSecrets", "VaultUri": "'"$KG_E2E_AZURE_VAULT_URI"'", "Prefix": "'"$KG_E2E_AZURE_PREFIX"'" },
+        "Protector": { "Type": "AzureKeyVaultKey", "KeyId": "'"$KG_E2E_AZURE_KEY_ID"'", "Algorithm": "RSA-OAEP-256" },
+        "AzureCredential": { "Kind": "ClientCertificate", "TenantId": "'"$KG_E2E_AZURE_TENANT_ID"'", "ClientId": "'"$KG_E2E_AZURE_CLIENT_ID"'", "CertificatePath": "'"$(win "$KG_E2E_AZURE_CERTIFICATE")"'" }'
 else
   BACKEND_JSON='"Store": { "Type": "SqliteMaterial", "Path": "'"$W"'/material/material.db", "AcknowledgeSingleCopy": true, "BackupDirectory": "'"$W"'/backups" },
         "Protector": { "Type": "Development", "DevelopmentKeyEnvironmentVariable": "KG_E2E_DEV_KEY" }'
@@ -299,6 +316,12 @@ for secret in "$(cat "$WORK/token")" "$(cat "$WORK/token2")" "$(cat "$WORK/peppe
     "${AWS_SECRET_ACCESS_KEY:-}" "${AWS_SESSION_TOKEN:-}"; do
   [ -n "$secret" ] && grep -qF "$secret" "$WORK/gateway.log" && leak=1
 done
+if [ "$BACKEND" = azure ]; then
+  # Every base64 line of the certificate's private key.
+  while IFS= read -r line; do
+    [ -n "$line" ] && grep -qF "$line" "$WORK/gateway.log" && leak=1
+  done < <(sed -n '/BEGIN.*PRIVATE KEY/,/END.*PRIVATE KEY/p' "$KG_E2E_AZURE_CERTIFICATE" | grep -v -- '-----' | tr -d '')
+fi
 if [ $leak -eq 0 ]; then pass "gateway log contains no token, pepper, development key or cloud credential"; else fail "secret found in gateway log"; fi
 if [ "$BACKEND" = local ]; then
   check "a material backup was written" sh -c "ls '$WORK/backups'/material-*.db >/dev/null 2>&1"

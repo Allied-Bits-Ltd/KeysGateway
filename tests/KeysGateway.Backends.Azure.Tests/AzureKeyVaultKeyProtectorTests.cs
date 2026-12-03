@@ -98,6 +98,57 @@ public sealed class AzureKeyVaultKeyProtectorTests : IDisposable
         Assert.Contains(newVersion, newWrapped.KeyId, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task After_rotation_the_health_check_moves_new_wraps_to_the_new_version()
+    {
+        // A wrap client stuck on the first version, as the SDK's cached public key would be.
+        string oldVersion = vault.CurrentVersion;
+        List<Uri> created = [];
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionlessKeyId },
+            vault.Client(FakeKeyVault.VersionedKeyId(oldVersion)),
+            new FakeKeyClient(vault),
+            uri =>
+            {
+                created.Add(uri);
+                return vault.Client(uri);
+            });
+        Assert.Contains(oldVersion, (await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct)).KeyId, StringComparison.Ordinal);
+
+        _ = await protector.CheckHealthAsync(Ct);
+        Assert.Empty(created); // no rotation, no new client
+
+        string newVersion = vault.Rotate();
+        Assert.Contains(oldVersion, (await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct)).KeyId, StringComparison.Ordinal);
+        Assert.Equal(BackendHealthStatus.Healthy, (await protector.CheckHealthAsync(Ct)).Status);
+        WrappedKey after = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
+
+        Assert.Equal([FakeKeyVault.VersionlessKeyId], created);
+        Assert.Contains(newVersion, after.KeyId, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_pinned_key_version_is_never_replaced()
+    {
+        string pinned = vault.CurrentVersion;
+        List<Uri> created = [];
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionedKeyId(pinned) },
+            vault.Client(FakeKeyVault.VersionedKeyId(pinned)),
+            new FakeKeyClient(vault),
+            uri =>
+            {
+                created.Add(uri);
+                return vault.Client(uri);
+            });
+        _ = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
+        _ = vault.Rotate();
+        _ = await protector.CheckHealthAsync(Ct);
+
+        Assert.Empty(created);
+        Assert.Contains(pinned, (await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct)).KeyId, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("https://fake-kek.vault.azure.net/keys/kek")]
     [InlineData("https://evil.vault.azure.net/keys/kek/0123456789abcdef")]
