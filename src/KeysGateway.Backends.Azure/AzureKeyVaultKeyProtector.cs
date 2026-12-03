@@ -27,7 +27,11 @@ namespace KeysGateway.Backends.Azure;
 /// A wrapped key must name a version of the configured key in the configured vault; anything else is refused, so a
 /// tampered record cannot direct the gateway's credential at another vault or key.</para>
 /// <para><b>Local wrap:</b> for RSA keys the SDK fetches the public key once and wraps locally; unwrap always runs in
-/// the vault, where every call is audited.</para>
+/// the vault, where every call is audited. A local wrap succeeds even when the key is disabled or deleted, which would
+/// create material that cannot be read until the key is usable again. So when <see cref="CheckHealthAsync"/> finds the
+/// key unusable (disabled, deleted, expired, not yet valid, without wrapKey or unwrapKey, or of the wrong type), wraps
+/// are refused with <see cref="CryptographicException"/> until a later health check finds it usable. Access denied,
+/// purge protection off and outages do not refuse wraps: they do not show that the key is unusable.</para>
 /// <para><b>Rotation:</b> with a versionless key identifier, <see cref="CheckHealthAsync"/> compares the key's current
 /// version with the version the last wrap used; when the key has been rotated, it replaces the wrap client, so new
 /// wraps use the new version from the next health check on (the server runs it on a fixed interval).</para>
@@ -59,6 +63,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     private readonly string component;
     private CryptographyClient wrapClient;
     private string? wrapVersion;
+    private string? wrapRefusal;
 
     /// <summary>Initializes a new instance of the <see cref="AzureKeyVaultKeyProtector"/> class.</summary>
     /// <param name="options">The options.</param>
@@ -108,7 +113,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 
     /// <inheritdoc/>
     /// <exception cref="ArgumentException">The DEK is empty, too long, or (for A256KW) not a multiple of 8 bytes.</exception>
-    /// <exception cref="CryptographicException">Key Vault refused the operation (for example, the key is disabled or expired).</exception>
+    /// <exception cref="CryptographicException">Key Vault refused the operation, or the last health check found the key unusable (for example, disabled or deleted).</exception>
     /// <exception cref="StorageUnavailableException">Key Vault is unavailable, throttling, or timed out.</exception>
     public async Task<WrappedKey> WrapAsync(ReadOnlyMemory<byte> dek, ProtectionContext context, CancellationToken cancellationToken)
     {
@@ -121,6 +126,13 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         if (algorithm == KeyWrapAlgorithm.A256KW && dek.Length % 8 != 0)
         {
             throw new ArgumentException("A256KW requires a DEK whose length is a multiple of 8 bytes.", nameof(dek));
+        }
+
+        if (Volatile.Read(ref wrapRefusal) is { } refusal)
+        {
+            throw new CryptographicException(
+                $"Wrapping is refused because the last health check found the key-encryption key unusable: {refusal} "
+                + "Wrapping resumes after a health check finds the key usable again.");
         }
 
         byte[] data = new byte[BindingLength + dek.Length];
@@ -237,13 +249,22 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 
         if (outcome.Key is not { } kek)
         {
-            string problem = outcome.Status == 404
-                ? "The key-encryption key was not found (it may be deleted)."
-                : $"Azure Key Vault denied access to the key-encryption key (status {outcome.Status}). Check the gateway identity's permissions.";
-            return new BackendHealth(BackendHealthStatus.Unsafe, component, [problem]);
+            if (outcome.Status == 404)
+            {
+                const string missing = "The key-encryption key was not found (it may be deleted).";
+                Volatile.Write(ref wrapRefusal, missing);
+                return new BackendHealth(BackendHealthStatus.Unsafe, component, [missing]);
+            }
+
+            // Denied access says nothing about the key itself (the identity may only lack read access), so wraps go on.
+            return new BackendHealth(
+                BackendHealthStatus.Unsafe,
+                component,
+                [$"Azure Key Vault denied access to the key-encryption key (status {outcome.Status}). Check the gateway identity's permissions."]);
         }
 
-        List<string> problems = Inspect(kek);
+        List<string> problems = Inspect(kek, out string? unusable);
+        Volatile.Write(ref wrapRefusal, unusable);
         FollowRotation(kek.Properties.Version);
         return new BackendHealth(problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe, component, problems);
     }
@@ -350,7 +371,8 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         retry.NetworkTimeout = TimeSpan.FromSeconds(3);
     }
 
-    private List<string> Inspect(KeyVaultKey kek)
+    /// <summary>Lists the key's problems; <paramref name="unusable"/> receives the ones that make it unusable for wrapping and unwrapping (null if none).</summary>
+    private List<string> Inspect(KeyVaultKey kek, out string? unusable)
     {
         List<string> problems = new();
         DateTimeOffset now = timeProvider.GetUtcNow();
@@ -383,6 +405,9 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         {
             problems.Add($"The key type does not match the configured algorithm {algorithmName}.");
         }
+
+        // Everything above makes the key unusable; the purge protection check below does not.
+        unusable = problems.Count == 0 ? null : string.Join(" ", problems);
 
         string? recoveryLevel = properties.RecoveryLevel;
         if (string.IsNullOrEmpty(recoveryLevel))

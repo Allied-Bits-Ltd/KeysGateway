@@ -7,23 +7,39 @@ error; they never get a fabricated success.
 For background, see [concepts.md](concepts.md). For accepted security risks, see
 [security.md](security.md#accepted-risks).
 
-## Not verified against live cloud services
+## Live cloud services
 
-The AWS and Azure backends have been tested only offline, against fakes that subclass the real SDK clients. No test has
-run against real AWS KMS, Secrets Manager or Azure Key Vault. The opt-in live integration tests exist but have not been
-run. In particular, these points still need a live check:
+The AWS and Azure backends have been run against the real services, with the opt-in live tests and the pg_tde
+end-to-end suite:
 
-- the whole pg_tde end-to-end suite with AWS or Azure backends (it ran with the SQLite material store and the
-  development protector);
-- tagging, deletion windows and purge on the real services;
+- AWS: Secrets Manager and KMS conformance, and a disabled KMS key and a key pending deletion (both reported as Unsafe,
+  unwrap refused). pg_tde end to end, with the gateway restricted to the IAM actions in the deployment guide: 72 of 72
+  checks (all except the SQLite backup check).
+- Azure: Key Vault secrets and key conformance, and a disabled, a deleted and recovered, and a rotated key. pg_tde end
+  to end, with the gateway signed in as a service principal with a certificate, holding Key Vault Crypto Service
+  Encryption User on the key only and a custom role with seven secret data actions: 72 of 72 checks.
+
+These points still need a live check:
+
 - two Azure error shapes: the 403 for a disabled secret is recognised by its message text, and the refusal of a purge
   under purge protection is assumed to be a 403;
 - AWS and Azure behaviour under throttling and outages.
 
-**Azure KEK rotation.** For RSA keys the gateway wraps locally with the public key of the KEK version it fetched. After
-you rotate the KEK, new wraps move to the new version at the next readiness check (`Health:Interval`, default 30
-seconds), if the configured `KeyId` has no version; until then they use the previous version. Unwrapping old and new
-records is not affected.
+**Time to notice a KEK change.** The gateway learns about a disabled, deleted or rotated KEK from the cloud service,
+which applies such changes with a delay. Measured: AWS KMS took about 60 seconds to refuse a disabled key or a key
+scheduled for deletion; Azure Key Vault took about 5 seconds. Re-enabling or recovering took effect within about 40
+seconds on AWS and at once on Azure.
+
+**Azure local wrapping.** For RSA keys the gateway wraps locally with the public key of the KEK version it fetched, so
+a wrap succeeds even when the key is disabled or deleted. To avoid creating keys that could not be read, the gateway
+refuses wraps once a readiness check (`Health:Interval`, default 30 seconds) finds the KEK unusable: disabled, deleted,
+expired, not yet valid, without the wrapKey or unwrapKey operation, or of the wrong type. Wraps resume after a check
+finds it usable again. Between the change and the next check, wraps still succeed; a shorter `Health:Interval` makes
+that window smaller. Access denied, purge protection off and outages do not stop wraps.
+
+**Azure KEK rotation.** After you rotate the KEK, new wraps move to the new version at the next readiness check, if the
+configured `KeyId` has no version; until then they use the previous version. Unwrapping old and new records is not
+affected.
 
 ## KMIP
 
@@ -180,11 +196,11 @@ These values are not configurable in 1.0:
 ## pg_tde coverage
 
 pg_tde 2.2.2 (official Percona image) and 2.3.0 (built from the tagged source) passed 73 of 73 end-to-end checks with the
-development backends. Not exercised:
+development backends. pg_tde 2.2.2 also passed 72 of 72 with the AWS backends and with the Azure backends (the one
+check left out applies only to the SQLite store). Not exercised:
 
 - pg_tde 2.3.0 from an official Percona build (none was published at the time of testing);
-- a standby during a gateway outage, failover and promotion, and `pg_tde_rewind`;
-- any run against real AWS or Azure backends.
+- a standby during a gateway outage, failover and promotion, and `pg_tde_rewind`.
 
 ## Platform notes
 

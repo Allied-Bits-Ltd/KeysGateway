@@ -54,7 +54,7 @@ public sealed class AzureKeyLiveSafetyTests
         {
             await EventuallyAsync("disable: health unsafe", async () => (await protector.CheckHealthAsync(Ct)).Status == BackendHealthStatus.Unsafe);
             await EventuallyAsync("disable: unwrap refused", () => UnwrapIsRefusedAsync(protector, wrapped));
-            await ReportWrapWhileUnsafeAsync(protector, "disabled");
+            await AssertWrapRefusedAsync(protector, "disabled");
         }
         finally
         {
@@ -83,7 +83,7 @@ public sealed class AzureKeyLiveSafetyTests
             _ = await delete.WaitForCompletionAsync(Ct);
             await EventuallyAsync("deleted: health unsafe", async () => (await protector.CheckHealthAsync(Ct)).Status == BackendHealthStatus.Unsafe);
             await EventuallyAsync("deleted: unwrap refused", () => UnwrapIsRefusedAsync(protector, wrapped));
-            await ReportWrapWhileUnsafeAsync(protector, "deleted");
+            await AssertWrapRefusedAsync(protector, "deleted");
         }
         finally
         {
@@ -131,22 +131,14 @@ public sealed class AzureKeyLiveSafetyTests
         _ = await keys.UpdateKeyPropertiesAsync(key.Properties, cancellationToken: cancellationToken);
     }
 
-    // Wrapping RSA keys happens locally with the cached public key, so it may succeed while the key is unusable (new
-    // material could then not be read until the key is usable again). Recorded, not asserted.
-    private static async Task ReportWrapWhileUnsafeAsync(AzureKeyVaultKeyProtector protector, string state)
+    // Wrapping RSA keys happens locally with the cached public key, so without the protector's own refusal it would
+    // succeed while the key is unusable, creating material that could not be read. Called after a health check found
+    // the key unsafe.
+    private static async Task AssertWrapRefusedAsync(AzureKeyVaultKeyProtector protector, string state)
     {
-        string outcome;
-        try
-        {
-            _ = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
-            outcome = "succeeded (local wrap)";
-        }
-        catch (CryptographicException)
-        {
-            outcome = "refused";
-        }
-
-        TestContext.Current.TestOutputHelper?.WriteLine($"{state}: wrap {outcome}");
+        CryptographicException ex = await Assert.ThrowsAsync<CryptographicException>(
+            () => protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct));
+        TestContext.Current.TestOutputHelper?.WriteLine($"{state}: wrap refused ({ex.Message})");
     }
 
     // True when unwrap fails as a cryptographic refusal, false when it succeeds; any other failure (an outage) fails the test.

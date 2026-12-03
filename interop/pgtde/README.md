@@ -76,4 +76,4 @@ Build notes (all in the builder stage only):
 
 ## Not covered yet
 
-The Azure backend (needs a test subscription), and pg_tde 2.3.0 from an official Percona build.
+pg_tde 2.3.0 from an official Percona build.

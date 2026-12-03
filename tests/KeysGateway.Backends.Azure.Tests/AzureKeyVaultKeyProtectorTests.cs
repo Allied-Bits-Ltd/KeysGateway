@@ -297,6 +297,88 @@ public sealed class AzureKeyVaultKeyProtectorTests : IDisposable
         Assert.NotEmpty(health.Problems);
     }
 
+    [Fact]
+    public async Task Wraps_are_refused_after_a_health_check_finds_the_key_disabled_and_resume_after_it_is_enabled()
+    {
+        AzureKeyVaultKeyProtector protector = Protector(vault);
+        byte[] dek = RandomNumberGenerator.GetBytes(32);
+        _ = await protector.WrapAsync(dek, Context, Ct);
+        vault.Enabled = false;
+
+        // The SDK wraps locally with the cached public key, so only the health check can notice.
+        _ = await protector.WrapAsync(dek, Context, Ct);
+        _ = await protector.CheckHealthAsync(Ct);
+        CryptographicException ex = await Assert.ThrowsAsync<CryptographicException>(() => protector.WrapAsync(dek, Context, Ct));
+        Assert.Contains("disabled", ex.Message, StringComparison.Ordinal);
+        AssertNoSecretBytes(ex, dek);
+
+        vault.Enabled = true;
+        _ = await protector.CheckHealthAsync(Ct);
+        WrappedKey wrapped = await protector.WrapAsync(dek, Context, Ct);
+        using KeyMaterial plain = await protector.UnwrapAsync(wrapped, Context, Ct);
+        Assert.True(plain.FixedTimeEquals(dek));
+    }
+
+    [Theory]
+    [InlineData("deleted")]
+    [InlineData("expired")]
+    [InlineData("not-yet-valid")]
+    [InlineData("no-wrap")]
+    public async Task Wraps_are_refused_while_the_last_health_check_found_the_key_unusable(string problem)
+    {
+        AzureKeyVaultKeyProtector protector = Protector(vault);
+        _ = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
+        switch (problem)
+        {
+            case "deleted": vault.Faults.FailWithStatus = 404; break;
+            case "expired": vault.ExpiresOn = DateTimeOffset.UtcNow.AddMinutes(-1); break;
+            case "not-yet-valid": vault.NotBefore = DateTimeOffset.UtcNow.AddDays(1); break;
+            case "no-wrap": vault.KeyOperations = [KeyOperation.UnwrapKey]; break;
+        }
+
+        BackendHealth health = await protector.CheckHealthAsync(Ct);
+        vault.Faults.FailWithStatus = null;
+
+        Assert.Equal(BackendHealthStatus.Unsafe, health.Status);
+        await Assert.ThrowsAsync<CryptographicException>(() => protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct));
+    }
+
+    [Theory]
+    [InlineData("purgeable", BackendHealthStatus.Unsafe)]
+    [InlineData("denied", BackendHealthStatus.Unsafe)]
+    [InlineData("outage", BackendHealthStatus.Degraded)]
+    public async Task Wraps_continue_when_the_health_problem_does_not_make_the_key_unusable(string problem, BackendHealthStatus expected)
+    {
+        AzureKeyVaultKeyProtector protector = Protector(vault);
+        _ = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
+        switch (problem)
+        {
+            case "purgeable": vault.RecoveryLevel = "Recoverable+Purgeable"; break;
+            case "denied": vault.Faults.FailWithStatus = 403; break;
+            case "outage": vault.Faults.FailWithStatus = 503; break;
+        }
+
+        BackendHealth health = await protector.CheckHealthAsync(Ct);
+        vault.Faults.FailWithStatus = null;
+
+        Assert.Equal(expected, health.Status);
+        _ = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
+    }
+
+    [Fact]
+    public async Task An_outage_does_not_lift_an_earlier_refusal()
+    {
+        AzureKeyVaultKeyProtector protector = Protector(vault);
+        _ = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
+        vault.Enabled = false;
+        _ = await protector.CheckHealthAsync(Ct);
+        vault.Faults.FailWithStatus = 503;
+        Assert.Equal(BackendHealthStatus.Degraded, (await protector.CheckHealthAsync(Ct)).Status);
+        vault.Faults.FailWithStatus = null;
+
+        await Assert.ThrowsAsync<CryptographicException>(() => protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct));
+    }
+
     public void Dispose() => vault.Dispose();
 
     internal static AzureKeyVaultKeyProtector Protector(FakeKeyVault vault, string algorithm = "RSA-OAEP-256", TimeSpan? timeout = null)

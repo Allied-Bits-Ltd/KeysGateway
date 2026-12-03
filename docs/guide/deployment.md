@@ -50,8 +50,8 @@ detected, because SQLite locking is unreliable on them. `InMemory` is for develo
 
 | Backend | Material store | Key protector (KEK) | Mode | Notes |
 |---|---|---|---|---|
-| AWS | `AwsSecretsManager` | `AwsKms` | Production | Material is durable and replicated by AWS. Tested against SDK fakes, not yet against live accounts. |
-| Azure | `AzureKeyVaultSecrets` | `AzureKeyVaultKey` | Production | Material is durable and replicated by Azure. Tested against SDK fakes, not yet against live accounts. |
+| AWS | `AwsSecretsManager` | `AwsKms` | Production | Material is durable and replicated by AWS. Tested against real KMS and Secrets Manager. |
+| Azure | `AzureKeyVaultSecrets` | `AzureKeyVaultKey` | Production | Material is durable and replicated by Azure. Tested against real Key Vault. |
 | Local material, cloud KEK | `SqliteMaterial` | `AwsKms` or `AzureKeyVaultKey` | Production | The local database is the only copy of every key. Needs `AcknowledgeSingleCopy` and a `BackupDirectory`. Copy the backups off the host. |
 | Local development | `SqliteMaterial` or `InMemory` | `Development` | Development only | The development protector is refused in Production mode. |
 
@@ -59,8 +59,8 @@ There is no Production setup without a cloud key protector.
 
 ## Cloud prerequisites
 
-The AWS and Azure backends have been tested against SDK fakes that subclass the real SDK clients, not yet against
-live accounts. Check the permissions below in a test account before you rely on them.
+The permissions below were checked against live AWS and Azure accounts: pg_tde ran end to end with a gateway that had
+only these permissions. Check them in a test account of your own before you rely on them.
 
 ### AWS
 

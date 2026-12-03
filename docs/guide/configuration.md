@@ -671,7 +671,7 @@ nothing survives a restart.
 ### AWS
 
 Material in Secrets Manager, data keys wrapped by a KMS key, metadata in SQLite. The AWS backends have been tested
-against SDK fakes, not yet against live accounts.
+against real KMS and Secrets Manager.
 
 ```jsonc
 {
@@ -737,7 +737,7 @@ Copy the backups off the host. The database is the only copy of the keys.
 ### Azure
 
 Material in Key Vault secrets, data keys wrapped by a Key Vault key, metadata in SQLite, authentication with a managed
-identity. The Azure backends have been tested against SDK fakes, not yet against live accounts.
+identity. The Azure backends have been tested against real Key Vault.
 
 ```jsonc
 {
