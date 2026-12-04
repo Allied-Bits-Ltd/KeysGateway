@@ -209,6 +209,41 @@ public sealed class FileLogTests : IDisposable
     }
 
     [Fact]
+    public async Task Queued_messages_are_written_and_the_file_closed_when_the_host_stops()
+    {
+        const int Count = 50_000;
+        string path = Path.Combine(dir, "shutdown.log");
+        IConfiguration config = Config(new() { ["Logging:File:Path"] = "shutdown.log", ["Logging:File:QueueCapacity"] = "100000" });
+
+        // Registered through AddFileLog, as the server does: the container owns the provider.
+        ServiceCollection services = new();
+        services.AddLogging(b =>
+        {
+            b.SetMinimumLevel(LogLevel.Trace);
+            Assert.Empty(b.AddFileLog(config, dir, TextWriter.Null));
+        });
+        ServiceProvider container = services.BuildServiceProvider();
+        ILogger logger = container.GetRequiredService<ILoggerFactory>().CreateLogger("KeysGateway.Test");
+        for (int i = 0; i < Count; i++)
+        {
+            NumberedLine(logger, i, "queued", null);
+        }
+
+        // Stopping the host disposes the provider: it writes what is queued (waiting up to 3 s), then closes the file.
+        // A provider the container does not dispose would leave messages queued and the file open.
+        await container.DisposeAsync();
+
+        if (OperatingSystem.IsWindows())
+        {
+            using FileStream exclusive = new(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); // fails while the file is open
+        }
+
+        string[] lines = await File.ReadAllLinesAsync(path, TestContext.Current.CancellationToken);
+        Assert.Equal(Count, lines.Length);
+        Assert.EndsWith("] " + (Count - 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + " queued", lines[^1], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Without_a_path_there_is_no_log_file_and_the_level_filters_come_from_Logging_File_LogLevel()
     {
         ServiceCollection none = new();
