@@ -1,10 +1,10 @@
-#Requires -Version 7
+#Requires -Version 7.3
 <#
 .SYNOPSIS
     Builds the self-contained XCOPY package of one runtime identifier from its stage directory.
 .DESCRIPTION
     keysgateway-<version>-<rid>/ = the stage + config/appsettings.example.json + run.cmd|run.sh + README.txt +
-    build-manifest.json. Windows runtime identifiers give a .zip, Linux ones a .tar.gz (modes 0755/0644, owner root).
+    build-manifest.json + empty data/ and logs/. Windows runtime identifiers give a .zip, Linux ones a .tar.gz (modes 0755/0644, owner root).
     Returns the path of the archive.
 #>
 [CmdletBinding()]
@@ -39,9 +39,12 @@ else {
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination $root
 
 # The manifest now describes the package; the .env form is for installers only.
-Write-KgManifest -Stage $root -Rid $Rid -Version $Version
+# Empty data and logs folders: the configuration check requires the data directory to exist.
+New-Item -ItemType Directory -Path (Join-Path $root 'data'), (Join-Path $root 'logs') | Out-Null
+$stageManifest = Get-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Raw | ConvertFrom-Json
+Write-KgManifest -Stage $root -Rid $Rid -Version $Version -Signed ([bool] $stageManifest.signed)
 Remove-Item -LiteralPath (Join-Path $root 'build-manifest.env')
-Assert-KgStage -Stage $root -Rid $Rid -Version $Version
+Assert-KgStage -Stage $root -Rid $Rid -Version $Version -Package
 
 if ($windows) {
     $archive = Join-Path $PackagesDir "$name.zip"

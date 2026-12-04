@@ -6,7 +6,7 @@ build them.
 
 ## Prerequisites
 
-- PowerShell 7 (`pwsh`). The scripts run on Windows and Linux.
+- PowerShell 7.3 or later (`pwsh`). The scripts run on Windows and Linux.
 - The .NET SDK named in `global.json` (a newer feature band or major version is accepted).
 - Optional, Windows only: a code-signing command (see Signing).
 - Optional: Docker, for the Linux container run test (`xcopy-test.ps1 -DockerContext <name>`) and for the Linux
@@ -23,7 +23,7 @@ pwsh setup/build.ps1 -Targets all -Packages xcopy
 | `-Targets` | `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64` (comma separated), or `all`, `windows`, `linux`. Default `all`. |
 | `-Packages` | `xcopy`, `windows`, `linux` (comma separated) or `all`. Default `xcopy`. `windows` and `linux` call `setup/Windows/make-setup-windows.ps1` and `setup/Linux/make-packages-linux.ps1`; until those exist the build stops with a "not implemented yet" error before it builds anything. |
 | `-SkipPublish` | Reuse `artifacts/publish/<rid>` from an earlier run. |
-| `-RequireSigning` | Fail when the Windows binaries cannot be signed. Without it a missing signing command only skips signing. |
+| `-RequireSigning` | Fail when no signing command is configured. Without it that only skips signing (the build reports UNSIGNED). A configured command that fails always fails the build. |
 | `-SkipSigning` | Do not sign (local builds). |
 | `-LinuxBuild`, `-LinuxBuildHosts`, `-DockerContext` | Validated here and passed to the Linux packager: `container` or `remote`, the build host per architecture (`@{ x64 = 'user@host'; arm64 = 'user@host' }` or `'x64=user@host,arm64=user@host'`), and the Docker context for container builds. |
 | `-VersionOverride` | Test only: builds with another version, to make a "newer" build for upgrade tests. Release builds always use `<Version>` in `Directory.Build.props`. |
@@ -37,18 +37,22 @@ The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. A 
 ```
 artifacts/publish/<rid>/    raw publish output (self-contained, not single-file, not trimmed, no .pdb)
 artifacts/stage/<rid>/      cleaned and signed stage; every package is made from it
-artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), and SHA256SUMS
+artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), and SHA256SUMS;
+                            emptied at the start of every build, so it holds exactly the packages of the last run
 artifacts/logs/             build logs
 ```
 
 The stage contains the binaries, `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json` and
-`build-manifest.json` / `build-manifest.env` (version, runtime identifier, commit, dirty flag, file count).
+`build-manifest.json` / `build-manifest.env` (version, runtime identifier, commit, dirty flag, signed flag, file count).
+Key material and configuration (`*.pem`, `*.pfx`, `*.key`, `*.snk`, `*.env`, `appsettings.json`) must not be in a stage
+or package; the build fails if one is. An unsigned Windows build ends with `BUILD SUCCEEDED (UNSIGNED)`.
 Symbols (`*.pdb`), documentation XML, `web.config` and every `appsettings*.json` except the example are removed.
 
 ### The XCOPY package
 
 `keysgateway-<version>-<rid>/` holds the stage's files, `config/appsettings.example.json`, `run.cmd` (Windows) or
-`run.sh` (Linux), `README.txt` and `build-manifest.json`. The launchers start the server with
+`run.sh` (Linux), `README.txt`, `build-manifest.json` and empty `data/` and `logs/` folders (the server does not create
+the data directory; the tar stores both as 0755, so restrict `data/` after unpacking). The launchers start the server with
 `--contentRoot <package folder>/config`, so the folder works from any directory and relative paths in the
 configuration resolve against `config/`. The package contains no `appsettings.json`: unpacking a newer version over
 an installed one keeps the configuration and the data. The Linux `.tar.gz` stores directories and executables as

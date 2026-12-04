@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.3
 <#
 .SYNOPSIS
     Tests the XCOPY packages made by setup/build.ps1 (run the build first).
@@ -127,6 +127,13 @@ foreach ($rid in $rids) {
     Check "$rid no .pdb" (@($files | Where-Object { (& $leaf $_) -like '*.pdb' }).Count -eq 0)
     Check "$rid no documentation .xml" (@($files | Where-Object { (& $leaf $_) -like '*.xml' }).Count -eq 0)
     Check "$rid no web.config" (@($files | Where-Object { (& $leaf $_) -eq 'web.config' }).Count -eq 0)
+    foreach ($pattern in (Get-KgDeniedPatterns)) {
+        Check "$rid no $pattern" (@($files | Where-Object { (& $leaf $_) -like $pattern }).Count -eq 0)
+    }
+    foreach ($folder in 'data', 'logs') {
+        Check "$rid ships an empty $folder/ folder" (@($entries | Where-Object { $_.IsDirectory -and $_.Name.TrimEnd('/') -eq "$root/$folder" }).Count -eq 1 -and
+            @($files | Where-Object { $_.Name.StartsWith("$root/$folder/") }).Count -eq 0)
+    }
     Check "$rid no appsettings.json (or other appsettings except the example)" (
         @($files | Where-Object { (& $leaf $_) -like 'appsettings*.json' -and $_.Name -ne "$root/config/appsettings.example.json" }).Count -eq 0)
     $required = @('config/appsettings.example.json', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'README.txt', 'build-manifest.json', 'KeysGateway.Server.dll') +
@@ -148,6 +155,7 @@ foreach ($rid in $rids) {
         $manifest = Get-Content -LiteralPath (Join-Path $temp $root 'build-manifest.json') -Raw | ConvertFrom-Json
         Check "$rid manifest version equals Directory.Build.props" ($manifest.version -eq $version)
         Check "$rid manifest rid" ($manifest.rid -eq $rid)
+        Check "$rid manifest has a signed flag" ($null -ne $manifest.PSObject.Properties['signed'])
         Check "$rid manifest file count" ($manifest.fileCount -eq @(Get-ChildItem -LiteralPath (Join-Path $temp $root) -Recurse -File | Where-Object { $_.Name -ne 'build-manifest.json' }).Count)
         if ($windows) {
             $bytes = [System.IO.File]::ReadAllBytes((Join-Path $temp $root 'run.cmd'))
@@ -273,8 +281,8 @@ if (-not $SkipRun) {
             New-TestCertificates $certs
             $secrets = Join-Path $configDir 'secrets'
             New-Item -ItemType Directory -Path $secrets -Force | Out-Null
-            $data = Join-Path $work 'data'
-            New-Item -ItemType Directory -Path $data | Out-Null   # the server does not create the data directory
+            $data = Join-Path $dir 'data'   # shipped empty in the package; the server does not create it
+            Check 'the package has a data directory' (Test-Path -LiteralPath $data -PathType Container)
             $ports = @{ kmip = Get-FreePort; vault = Get-FreePort; health = Get-FreePort }
             $pepper = Join-Path $secrets 'token-pepper'
 
@@ -283,7 +291,7 @@ if (-not $SkipRun) {
 
             # Relative paths: resolved against the content root (the config folder), not the working directory.
             $out = Invoke-Server $dir @('config', 'init', '--out', (Join-Path $configDir 'appsettings.json'), '--backend', 'development',
-                '--data-dir', $data, '--acknowledge-single-copy', '--server-cert', 'certs/server.pem', '--server-key', 'certs/server-key.pem',
+                '--data-dir', '../data', '--acknowledge-single-copy', '--server-cert', 'certs/server.pem', '--server-key', 'certs/server-key.pem',
                 '--client-ca', 'certs/client-ca.pem', '--pepper-file', 'secrets/token-pepper',
                 '--kmip-port', "$($ports.kmip)", '--vault-port', "$($ports.vault)", '--health-port', "$($ports.health)")
             Check 'config init' ($script:LastExit -eq 0) ($out -join ' | ')
@@ -299,7 +307,8 @@ if (-not $SkipRun) {
             $token = if ($tokenLine) { ($tokenLine -split '\s+')[-1] } else { '' }
             $hash = ($out | Where-Object { $_ -match '\b[0-9a-f]{64}\b' } | Select-Object -First 1)
             $hash = if ($hash -match '\b([0-9a-f]{64})\b') { $Matches[1] } else { '' }
-            Check 'token create prints a token and a hash' ($script:LastExit -eq 0 -and $token -and $hash) ($out -join ' | ')
+            # The details of a failure must not show the token: long words are masked.
+            Check 'token create prints a token and a hash' ($script:LastExit -eq 0 -and $token -and $hash) (($out -join ' | ') -replace '\S{20,}', '***')
 
             Join-Json (Join-Path $configDir 'appsettings.json') {
                 param($root)
@@ -410,12 +419,13 @@ mkdir -p /opt && tar -xzf /tmp/package.tar.gz -C /opt
 dir=$(ls -d /opt/keysgateway-*)
 [ -x "$dir/run.sh" ] || { echo "run.sh is not executable"; exit 10; }
 [ -x "$dir/KeysGateway.Server" ] || { echo "KeysGateway.Server is not executable"; exit 11; }
-mkdir -p "$dir/config/certs" "$dir/config/secrets" /data
+[ -d "$dir/data" ] || { echo "the package has no data folder"; exit 12; }
+mkdir -p "$dir/config/certs" "$dir/config/secrets"
 openssl req -x509 -newkey rsa:2048 -nodes -days 5 -subj "/CN=localhost" -keyout "$dir/config/certs/server-key.pem" -out "$dir/config/certs/server.pem" 2>/dev/null
 cp "$dir/config/certs/server.pem" "$dir/config/certs/client-ca.pem"
 "$dir/KeysGateway.Server" pepper create --out "$dir/config/secrets/token-pepper"
 export KEYSGATEWAY_DEVELOPMENT_KEY=$(head -c 32 /dev/urandom | base64)
-"$dir/KeysGateway.Server" config init --out "$dir/config/appsettings.json" --backend development --data-dir /data --acknowledge-single-copy \
+"$dir/KeysGateway.Server" config init --out "$dir/config/appsettings.json" --backend development --data-dir ../data --acknowledge-single-copy \
     --server-cert certs/server.pem --server-key certs/server-key.pem --client-ca certs/client-ca.pem --pepper-file secrets/token-pepper
 "$dir/KeysGateway.Server" config validate --contentRoot "$dir/config"
 cd /

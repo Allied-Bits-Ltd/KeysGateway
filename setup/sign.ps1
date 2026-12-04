@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.3
 <#
 .SYNOPSIS
     Signs Windows binaries with a private signing command and verifies the result.
@@ -10,6 +10,8 @@
     reports Valid, the signer's subject has O=Allied Bits Ltd., and the signature carries a timestamp.
     This script never handles passwords.
     When no signing command is configured, signing is skipped with a message, unless -Require is given (then it fails).
+    The script writes $true to the output stream when the files were signed and $false when signing was skipped.
+    An empty file list is an error.
 .PARAMETER Files
     The files to sign.
 .PARAMETER Require
@@ -176,24 +178,27 @@ try {
         Invoke-SelfTest
         return
     }
-    if ($Files.Count -eq 0) { return }
+    if ($Files.Count -eq 0) { throw 'No files to sign were given.' }
     foreach ($file in $Files) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "File to sign not found: $file" }
     }
     if (-not $IsWindows) {
         if ($Require) { throw 'Signing is only possible on Windows.' }
         Write-Host 'Signing skipped: not running on Windows.'
+        Write-Output $false
         return
     }
     $command = Get-SigningCommand
     if (-not $command) {
         if ($Require) { throw 'Signing is required, but no signing command is configured (set KEYSGATEWAY_SIGN_PE_CMD).' }
         Write-Host 'Signing skipped: no signing command configured (set KEYSGATEWAY_SIGN_PE_CMD).'
+        Write-Output $false
         return
     }
     foreach ($file in $Files) {
         Invoke-SignFile -Command $command -Path (Resolve-Path -LiteralPath $file).Path -Verify { param($p) Test-FileSignature $p }
     }
+    Write-Output $true
 }
 catch {
     Write-Host "SIGNING FAILED: $($_.Exception.Message)"

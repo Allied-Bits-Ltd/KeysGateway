@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.3
 # Shared build helpers for the KeysGateway packages (see setup/README.md).
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -12,6 +12,13 @@ $script:AllRids = @('win-x64', 'win-arm64', 'linux-x64', 'linux-arm64')
 # Files a package must not contain: symbols, configuration (only the example is shipped), documentation XML, IIS config.
 $script:ExcludedPatterns = @('*.pdb', '*.xml', 'web.config')
 $script:ExampleConfig = 'appsettings.example.json'
+# Key material, secrets and configuration must never be in a stage or a package (the manifest .env is allowed in a stage only).
+$script:DeniedPatterns = @('*.pem', '*.pfx', '*.key', '*.snk', '*.env', 'appsettings.json')
+
+function Get-KgDeniedPatterns {
+    <# .SYNOPSIS File name patterns that must not occur in a stage or package. #>
+    return , $script:DeniedPatterns
+}
 
 function Get-KgRepoRoot {
     <# .SYNOPSIS The repository root (the directory that holds Directory.Build.props). #>
@@ -130,7 +137,8 @@ function Write-KgManifest {
     param(
         [Parameter(Mandatory)][string] $Stage,
         [Parameter(Mandatory)][string] $Rid,
-        [Parameter(Mandatory)][string] $Version
+        [Parameter(Mandatory)][string] $Version,
+        [bool] $Signed = $false
     )
     $json = Join-Path $Stage 'build-manifest.json'
     $envFile = Join-Path $Stage 'build-manifest.env'
@@ -143,13 +151,14 @@ function Write-KgManifest {
         rid       = $Rid
         commit    = $git.Commit
         dirty     = $git.Dirty
+        signed    = $Signed
         fileCount = $count
     }
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($json, ((ConvertTo-Json $manifest) + "`n"), $utf8)
     $lines = @(
         "KG_VERSION=$Version", "KG_RID=$Rid", "KG_COMMIT=$($git.Commit)",
-        "KG_DIRTY=$($git.Dirty.ToString().ToLowerInvariant())", "KG_FILE_COUNT=$count"
+        "KG_DIRTY=$($git.Dirty.ToString().ToLowerInvariant())", "KG_SIGNED=$($Signed.ToString().ToLowerInvariant())", "KG_FILE_COUNT=$count"
     )
     [System.IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"), $utf8)
 }
@@ -181,7 +190,8 @@ function Assert-KgStage {
     param(
         [Parameter(Mandatory)][string] $Stage,
         [Parameter(Mandatory)][string] $Rid,
-        [Parameter(Mandatory)][string] $Version
+        [Parameter(Mandatory)][string] $Version,
+        [switch] $Package
     )
     if (-not (Test-Path -LiteralPath $Stage)) { throw "The stage '$Stage' does not exist." }
     $windows = Test-KgWindowsRid $Rid
@@ -197,6 +207,13 @@ function Assert-KgStage {
             if ($file.Name -like $pattern) { throw "Stage '$Stage' contains the excluded file $($file.FullName)." }
         }
     }
+    foreach ($file in $files) {
+        foreach ($pattern in $script:DeniedPatterns) {
+            if ($file.Name -like $pattern -and -not (-not $Package -and $file.Name -eq 'build-manifest.env')) {
+                throw "Stage '$Stage' contains the denied file $($file.FullName) (matches $pattern)."
+            }
+        }
+    }
     $configs = @($files | Where-Object { $_.Name -like 'appsettings*.json' -and $_.Name -ne $script:ExampleConfig })
     if ($configs.Count -gt 0) { throw "Stage '$Stage' contains a configuration file: $($configs[0].FullName)." }
     $self = if ($windows) { 'coreclr.dll' } else { 'libcoreclr.so' }
@@ -209,6 +226,8 @@ function Assert-KgStage {
     $manifest = Get-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Raw | ConvertFrom-Json
     if ($manifest.version -ne $Version) { throw "The manifest version '$($manifest.version)' is not '$Version'." }
     if ($manifest.rid -ne $Rid) { throw "The manifest rid '$($manifest.rid)' is not '$Rid'." }
+    if ($null -eq $manifest.PSObject.Properties['signed']) { throw 'The manifest has no "signed" value.' }
+    if ((-not $windows) -and $manifest.signed) { throw 'A Linux stage cannot be signed.' }
     $declared = $manifest.fileCount
     $actual = @($files | Where-Object { $_.Name -notlike 'build-manifest.*' }).Count
     if ($declared -ne $actual) { throw "The manifest counts $declared files, the stage has $actual." }
@@ -298,6 +317,11 @@ function New-KgZip {
     New-Item -ItemType Directory -Path (Split-Path -Parent $destinationFull) -Force | Out-Null
     $zip = [System.IO.Compression.ZipFile]::Open($destinationFull, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
+        # Empty directories need an entry of their own.
+        foreach ($directory in (Get-ChildItem -LiteralPath $sourceFull -Recurse -Directory -Force | Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force) })) {
+            $relative = $directory.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
+            [void] $zip.CreateEntry("$RootName/$relative/")
+        }
         foreach ($file in (Get-ChildItem -LiteralPath $sourceFull -Recurse -File -Force | Sort-Object { $_.FullName } -CaseSensitive)) {
             $relative = $file.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
             [void] [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
@@ -307,5 +331,5 @@ function New-KgZip {
     finally { $zip.Dispose() }
 }
 
-Export-ModuleMember -Function Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative,
+Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative,
     Invoke-KgPublish, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip

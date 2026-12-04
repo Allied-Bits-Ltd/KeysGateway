@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.3
 <#
 .SYNOPSIS
     Builds the KeysGateway packages: publish, stage, manifest, signing, packaging.
@@ -8,7 +8,8 @@
     binaries are signed, and the requested packages are made. Outputs are below the artifacts directory:
       publish/<rid>/   the raw dotnet publish output
       stage/<rid>/     the cleaned, signed stage that every package is made from
-      packages/        keysgateway-<version>-<rid>.zip|.tar.gz and SHA256SUMS
+      packages/        keysgateway-<version>-<rid>.zip|.tar.gz and SHA256SUMS (emptied at the start of each build, so
+                       it holds exactly the packages of this run)
       logs/            build-<timestamp>.log
     The version is <Version> in Directory.Build.props.
 .PARAMETER Targets
@@ -19,7 +20,8 @@
 .PARAMETER SkipPublish
     Reuse artifacts/publish/<rid> from an earlier run.
 .PARAMETER RequireSigning
-    Fail when the Windows binaries cannot be signed (no signing command, signing error) instead of continuing unsigned.
+    Fail the build when no signing command is configured (without this switch that only skips signing, and the build
+    reports UNSIGNED). A configured command that fails always fails the build; use -SkipSigning to build unsigned.
 .PARAMETER SkipSigning
     Do not sign (for local builds when the signing command is configured but unusable, for example without the token).
 .PARAMETER LinuxBuild
@@ -152,6 +154,8 @@ try {
     $packagesDir = Join-Path $ArtifactsDir 'packages'
     $workRoot = Join-Path $ArtifactsDir 'work'
     New-Item -ItemType Directory -Path $packagesDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $packagesDir -Force | Remove-Item -Recurse -Force
+    $unsigned = [System.Collections.Generic.List[string]]::new()
 
     # --- Publish, stage, manifest, sign.
     $signScript = Join-Path $PSScriptRoot 'sign.ps1'
@@ -166,16 +170,20 @@ try {
             Invoke-KgPublish -Rid $rid -Out $publish -Version $version
         }
         New-KgStage -Publish $publish -Stage $stage
+        $signed = $false
         if ($rid -like 'win-*' -and -not $SkipSigning) {
             $toSign = @(Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Name -like 'KeysGateway*.dll' -or $_.Name -eq 'KeysGateway.Server.exe' } |
                     ForEach-Object { $_.FullName })
+            if ($toSign.Count -eq 0) { throw "No KeysGateway binaries to sign were found in the stage of $rid." }
             $signArguments = @{ Files = $toSign }
             if ($RequireSigning) { $signArguments['Require'] = $true }
             $global:LASTEXITCODE = 0
-            & $signScript @signArguments
+            $result = @(& $signScript @signArguments)
             if ($LASTEXITCODE -ne 0) { throw "Signing failed for $rid." }
+            $signed = [bool] ($result | Select-Object -Last 1)
         }
-        Write-KgManifest -Stage $stage -Rid $rid -Version $version
+        if ($rid -like 'win-*' -and -not $signed) { $unsigned.Add($rid) }
+        Write-KgManifest -Stage $stage -Rid $rid -Version $version -Signed $signed
         Assert-KgStage -Stage $stage -Rid $rid -Version $version
     }
 
@@ -190,13 +198,17 @@ try {
     }
     # The platform packagers take the stage directories; they are called only when they exist (see the README).
     if ($kinds.Contains('windows')) {
+        $global:LASTEXITCODE = 0
         & $windowsPackager -StageRoot $stageRoot -Rids $windowsRids -Version $version -PackagesDir $packagesDir -ArtifactsDir $ArtifactsDir
+        if ($LASTEXITCODE -ne 0) { throw "The Windows packager failed (exit code $LASTEXITCODE)." }
     }
     if ($kinds.Contains('linux')) {
         $linuxArguments = @{ StageRoot = $stageRoot; Rids = $linuxRids; Version = $version; PackagesDir = $packagesDir; ArtifactsDir = $ArtifactsDir; LinuxBuild = $LinuxBuild }
         if ($hosts.Count -gt 0) { $linuxArguments['LinuxBuildHosts'] = $hosts }
         if ($DockerContext) { $linuxArguments['DockerContext'] = $DockerContext }
+        $global:LASTEXITCODE = 0
         & $linuxPackager @linuxArguments
+        if ($LASTEXITCODE -ne 0) { throw "The Linux packager failed (exit code $LASTEXITCODE)." }
     }
 
     # --- Checksums of everything in the packages directory.
@@ -205,7 +217,12 @@ try {
     }
     [System.IO.File]::WriteAllText((Join-Path $packagesDir 'SHA256SUMS'), (($sums -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
 
-    Write-Host "BUILD SUCCEEDED: $version"
+    if ($unsigned.Count -gt 0) {
+        Write-Host "BUILD SUCCEEDED (UNSIGNED): $version; not signed: $($unsigned -join ', ')"
+    }
+    else {
+        Write-Host "BUILD SUCCEEDED: $version"
+    }
     foreach ($m in $made) { Write-Host "  $m" }
 }
 catch {
