@@ -54,6 +54,44 @@ public sealed class VaultDiagnosticsTests
     }
 
     [Fact]
+    public async Task Routing_and_authentication_are_traced_without_tokens_or_secret_data()
+    {
+        using CollectingLoggerFactory logs = new();
+        await using Host host = await Host.StartAsync(logs, limiter: null);
+        string otherToken = VaultTokens.Create();
+
+        Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Post, "/v1/secret/data/app/db?x=hidden-query-value", host.Token, "{\"data\":{\"field-name-in-data\":\"s3cr3t-value\"},\"options\":{}}"));
+        Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Get, "/v1/secret/data/app/db", host.Token));
+        Assert.Equal(HttpStatusCode.NotFound, await host.SendAsync(HttpMethod.Get, "/v1/secret/data/app/none", host.Token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.SendAsync(HttpMethod.Get, "/v1/other/data/x", host.Token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.SendAsync(HttpMethod.Get, "/v1/secret/data/app/db", otherToken));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.SendAsync(HttpMethod.Get, "/v1/secret/data/app/db", "not-a-token"));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.SendAsync(HttpMethod.Get, "/v1/secret/data/app/db", null));
+        Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Get, "/v1/sys/health", null));
+
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
+        foreach (int id in (int[])[4100, 4102, 4103, 4106, 4107, 4115, 4116, 4120, 4121, 4122, 4123])
+        {
+            Assert.Contains(entries, e => e.EventId == id);
+        }
+
+        Assert.Contains(entries, e => e.EventId == 4120 && e.Message.Contains("configured token app", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4106 && e.Message.Contains("mount secret", StringComparison.Ordinal) && e.Message.Contains("secret path app/db", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4115 && e.Message.Contains("[data, options], 1 fields in data", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4100 && e.Message.Contains("query parameters [x]", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4103 && e.Message.Contains("status 200", StringComparison.Ordinal));
+
+        string all = string.Join("\n", entries.Select(e => e.Message));
+        Assert.DoesNotContain("s3cr3t-value", all, StringComparison.Ordinal);
+        Assert.DoesNotContain("field-name-in-data", all, StringComparison.Ordinal);
+        Assert.DoesNotContain("hidden-query-value", all, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Token, all, StringComparison.Ordinal);
+        Assert.DoesNotContain(otherToken, all, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Token[VaultTokens.Prefix.Length..], all, StringComparison.Ordinal);
+        Assert.DoesNotContain(VaultTokens.Hash(Pepper, host.Token), all, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Over_the_limit_a_token_gets_429_with_retry_after()
     {
         using CollectingLoggerFactory logs = new();
@@ -106,8 +144,9 @@ public sealed class VaultDiagnosticsTests
             builder.Logging.ClearProviders();
             builder.Services.AddSingleton(options);
             builder.Services.AddSingleton(_ => new KvService(registry, TimeProvider.System, NullLogger<KvService>.Instance));
-            builder.Services.AddSingleton(new VaultTokenAuthenticator(options));
+            builder.Services.AddSingleton(new VaultTokenAuthenticator(options) { Logger = logs.CreateLogger<VaultTokenAuthenticator>() });
             builder.Services.AddSingleton(new RequestAudit(logs));
+            builder.Services.AddSingleton(logs.CreateLogger<VaultRequestHandler>());
             if (limiter is not null)
             {
                 builder.Services.AddSingleton(limiter);

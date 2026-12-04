@@ -5,6 +5,9 @@ using KeysGateway.Core.Kv;
 using KeysGateway.Core.Security;
 using KeysGateway.Vault.Translations;
 
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace KeysGateway.Vault;
 
 /// <summary>
@@ -30,6 +33,9 @@ public sealed class VaultTokenAuthenticator
         tokens = [.. options.Tokens];
     }
 
+    /// <summary>Gets the logger for authentication outcomes (token names only, never a token or a hash).</summary>
+    public ILogger Logger { get; init; } = NullLogger.Instance;
+
     /// <summary>Gets the number of configured tokens.</summary>
     public int TokenCount => tokens.Length;
 
@@ -45,6 +51,7 @@ public sealed class VaultTokenAuthenticator
         }
 
         tokens = next;
+        Logger.LogVaultTokensReplaced(next.Length, string.Join(", ", next.Select(t => t.Name)));
     }
 
     /// <summary>Authenticates a token. Every configured entry is compared in constant time.</summary>
@@ -52,14 +59,22 @@ public sealed class VaultTokenAuthenticator
     /// <returns>The principal and entry, or <see langword="null"/>.</returns>
     public (GatewayPrincipal Principal, VaultTokenEntry Entry)? Authenticate(string? token)
     {
-        if (!VaultTokens.HasValidSyntax(token))
+        if (string.IsNullOrEmpty(token))
         {
+            Logger.LogVaultTokenMissing();
             return null;
         }
 
-        byte[] presented = Convert.FromHexString(VaultTokens.Hash(options.TokenPepper, token!));
+        if (!VaultTokens.HasValidSyntax(token))
+        {
+            Logger.LogVaultTokenMalformed(VaultTokens.Prefix, VaultTokens.Prefix.Length + 43);
+            return null;
+        }
+
+        byte[] presented = Convert.FromHexString(VaultTokens.Hash(options.TokenPepper, token));
         VaultTokenEntry? match = null;
-        foreach (VaultTokenEntry entry in tokens)
+        VaultTokenEntry[] current = tokens;
+        foreach (VaultTokenEntry entry in current)
         {
             byte[] stored;
             try
@@ -68,6 +83,7 @@ public sealed class VaultTokenAuthenticator
             }
             catch (FormatException)
             {
+                Logger.LogVaultTokenHashUnreadable(entry.Name);
                 continue;
             }
 
@@ -77,7 +93,18 @@ public sealed class VaultTokenAuthenticator
             }
         }
 
-        return match is null ? null : (new GatewayPrincipal(match.Name, match.Namespace, match.Permissions, "vault-token"), match);
+        if (match is null)
+        {
+            Logger.LogVaultTokenUnknown(current.Length);
+            return null;
+        }
+
+        if (Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogVaultTokenAccepted(match.Name, match.Namespace.Value, match.Permissions.ToString(), match.Mounts.Count == 0 ? "*" : string.Join(", ", match.Mounts));
+        }
+
+        return (new GatewayPrincipal(match.Name, match.Namespace, match.Permissions, "vault-token"), match);
     }
 
     /// <summary>Returns the mounts a token may use.</summary>

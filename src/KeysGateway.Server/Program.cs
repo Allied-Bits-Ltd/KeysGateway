@@ -207,7 +207,7 @@ if (runtime.Vault is null && !(config.Health.Enabled && !string.IsNullOrEmpty(co
 if (runtime.Vault is not null)
 {
     builder.Services.AddSingleton(runtime.Vault);
-    builder.Services.AddSingleton(new VaultTokenAuthenticator(runtime.Vault));
+    builder.Services.AddSingleton(sp => new VaultTokenAuthenticator(runtime.Vault) { Logger = sp.GetRequiredService<ILogger<VaultTokenAuthenticator>>() });
     builder.Services.AddSingleton<VaultRequestHandler>();
 }
 

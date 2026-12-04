@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 
 using KeysGateway.Core.Diagnostics;
@@ -41,19 +42,23 @@ internal sealed class ReadinessMonitor : BackgroundService
     /// <returns>The new report.</returns>
     public async Task<ReadinessReport> CheckNowAsync(CancellationToken ct)
     {
+        long started = Stopwatch.GetTimestamp();
         List<ReadinessCheck> checks = [];
+        List<IBackendHealthCheck> components = [.. registry.Namespaces.SelectMany(n => new object[] { n.Material, n.Protector }).Distinct().OfType<IBackendHealthCheck>()];
+        logger.LogReadinessStarted(registry.Namespaces.Count, components.Count);
         foreach (GatewayNamespace ns in registry.Namespaces.OrderBy(n => n.Id.Value, StringComparer.Ordinal))
         {
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            long checkStarted = Stopwatch.GetTimestamp();
             (bool ready, string detail) = await WithTimeoutAsync(() => NamespaceHealth.CheckAsync(ns, timeout.Token), ct).ConfigureAwait(false);
-            checks.Add(Track($"namespace-{checks.Count + 1}", "namespace:" + ns.Id.Value, ready ? "Healthy" : "Unhealthy", detail));
+            checks.Add(Track($"namespace-{checks.Count + 1}", "namespace:" + ns.Id.Value, ready ? "Healthy" : "Unhealthy", detail, checkStarted));
         }
 
         int backends = 0;
-        IEnumerable<IBackendHealthCheck> components = registry.Namespaces.SelectMany(n => new object[] { n.Material, n.Protector }).Distinct().OfType<IBackendHealthCheck>();
         foreach (IBackendHealthCheck component in components)
         {
+            long checkStarted = Stopwatch.GetTimestamp();
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
             BackendHealth health;
@@ -73,11 +78,12 @@ internal sealed class ReadinessMonitor : BackgroundService
                 BackendHealthStatus.Unsafe => "Unsafe",
                 _ => "Unhealthy",
             };
-            checks.Add(Track($"backend-{++backends}", "backend:" + health.Component, status, string.Join("; ", health.Problems)));
+            checks.Add(Track($"backend-{++backends}", "backend:" + health.Component, status, string.Join("; ", health.Problems), checkStarted));
         }
 
         ReadinessReport next = new(checks.TrueForAll(c => c.Status != "Unhealthy") ? "Healthy" : "Unhealthy", time.GetUtcNow(), checks);
         report = next;
+        logger.LogReadinessCompleted(Stopwatch.GetElapsedTime(started).TotalMilliseconds, next.Status, checks.Count, checks.Count(c => c.Status == "Unhealthy"));
         return next;
     }
 
@@ -118,8 +124,14 @@ internal sealed class ReadinessMonitor : BackgroundService
 
     // The published check carries an opaque name and Healthy/Unhealthy only (backend names,
     // key identifiers, paths and "Unsafe" are configuration details); the log keeps the real name and the details.
-    private ReadinessCheck Track(string publicName, string realName, string status, string detail)
+    private ReadinessCheck Track(string publicName, string realName, string status, string detail, long started)
     {
+        logger.LogReadinessCheckResult(publicName, realName, status, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        if (detail.Length > 0)
+        {
+            logger.LogReadinessDetail(publicName, realName, detail);
+        }
+
         bool healthy = status != "Unhealthy";
         if (!previous.TryGetValue(realName, out bool was) || was != healthy)
         {

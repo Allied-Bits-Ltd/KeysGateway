@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Server.Configuration;
@@ -31,40 +33,75 @@ internal sealed class ReconcilerService : BackgroundService
         using PeriodicTimer timer = new(config.ReconcileInterval);
         do
         {
+            long cycleStarted = Stopwatch.GetTimestamp();
+            logger.LogReconcileCycleStarted(config.Namespaces.Count);
+            int failed = 0;
             foreach (string id in config.Namespaces.Keys)
             {
                 if (!NamespaceId.TryParse(id, out NamespaceId ns))
                 {
+                    logger.LogReconcileNamespaceSkipped(id);
                     continue;
                 }
 
-                try
+                if (!await ReconcileNamespaceAsync(id, ns, stoppingToken).ConfigureAwait(false))
                 {
-                    _ = registry.GetNamespace(ns);
-                    int abandoned = await service.ReconcileAsync(ns, stoppingToken).ConfigureAwait(false);
-                    if (abandoned > 0)
-                    {
-                        logger.LogReconcilerAbandoned(Namespace: id, Count: abandoned);
-                    }
-
-                    int retired = await service.RetireDestroyedMaterialAsync(ns, stoppingToken).ConfigureAwait(false);
-                    if (retired > 0)
-                    {
-                        logger.LogReconcilerRetired(Namespace: id, Count: retired);
-                    }
-
-                    int retiredKv = await kv.RetireDestroyedMaterialAsync(ns, stoppingToken).ConfigureAwait(false);
-                    if (retiredKv > 0)
-                    {
-                        logger.LogReconcilerRetiredKv(Namespace: id, Count: retiredKv);
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    logger.LogReconcilerFailed(Namespace: id, Error: ex.GetType().Name);
+                    failed++;
                 }
             }
+
+            logger.LogReconcileCycleCompleted(
+                Stopwatch.GetElapsedTime(cycleStarted).TotalMilliseconds,
+                config.Namespaces.Count,
+                failed,
+                config.ReconcileInterval.ToString("c", System.Globalization.CultureInfo.InvariantCulture));
         }
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+    }
+
+    // One namespace: abandon interrupted registrations, then retire destroyed objects and KV versions.
+    private async Task<bool> ReconcileNamespaceAsync(string id, NamespaceId ns, CancellationToken stoppingToken)
+    {
+        long started = Stopwatch.GetTimestamp();
+        string step = "lookup";
+        try
+        {
+            _ = registry.GetNamespace(ns);
+            step = "abandon-registrations";
+            long stepStarted = Stopwatch.GetTimestamp();
+            int abandoned = await service.ReconcileAsync(ns, stoppingToken).ConfigureAwait(false);
+            logger.LogReconcileStep(step, id, abandoned, Stopwatch.GetElapsedTime(stepStarted).TotalMilliseconds);
+            if (abandoned > 0)
+            {
+                logger.LogReconcilerAbandoned(Namespace: id, Count: abandoned);
+            }
+
+            step = "retire-objects";
+            stepStarted = Stopwatch.GetTimestamp();
+            int retired = await service.RetireDestroyedMaterialAsync(ns, stoppingToken).ConfigureAwait(false);
+            logger.LogReconcileStep(step, id, retired, Stopwatch.GetElapsedTime(stepStarted).TotalMilliseconds);
+            if (retired > 0)
+            {
+                logger.LogReconcilerRetired(Namespace: id, Count: retired);
+            }
+
+            step = "retire-kv";
+            stepStarted = Stopwatch.GetTimestamp();
+            int retiredKv = await kv.RetireDestroyedMaterialAsync(ns, stoppingToken).ConfigureAwait(false);
+            logger.LogReconcileStep(step, id, retiredKv, Stopwatch.GetElapsedTime(stepStarted).TotalMilliseconds);
+            if (retiredKv > 0)
+            {
+                logger.LogReconcilerRetiredKv(Namespace: id, Count: retiredKv);
+            }
+
+            logger.LogReconcileNamespaceDone(id, Stopwatch.GetElapsedTime(started).TotalMilliseconds, abandoned, retired, retiredKv);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogReconcilerFailed(Namespace: id, Error: ex.GetType().Name);
+            logger.LogReconcileNamespaceFailed(id, step, Stopwatch.GetElapsedTime(started).TotalMilliseconds, ex.GetType().Name);
+            return false;
+        }
     }
 }

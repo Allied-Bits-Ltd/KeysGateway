@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 
 using KeysGateway.Server.Configuration;
@@ -20,7 +21,10 @@ internal sealed class SqliteMaterialBackupService : BackgroundService
         this.logger = logger;
     }
 
-    public static async Task<string> BackupOnceAsync(SqliteMaterialBackup backup, DateTimeOffset now, CancellationToken ct)
+    public static Task<string> BackupOnceAsync(SqliteMaterialBackup backup, DateTimeOffset now, CancellationToken ct)
+        => BackupOnceAsync(backup, now, logger: null, ct);
+
+    public static async Task<string> BackupOnceAsync(SqliteMaterialBackup backup, DateTimeOffset now, ILogger? logger, CancellationToken ct)
     {
         KeysGateway.Storage.Sqlite.OwnerOnlyFiles.CreateDirectory(backup.Directory);
         // The backend name keeps backups of different backends apart; retention only ever counts this backend's files.
@@ -29,6 +33,7 @@ internal sealed class SqliteMaterialBackupService : BackgroundService
         foreach (string old in Directory.GetFiles(backup.Directory, $"material-{backup.Backend}-*.db").Where(f => IsScheduledName(Path.GetFileName(f), backup.Backend)).Order(StringComparer.Ordinal).Reverse().Skip(backup.Retention))
         {
             File.Delete(old);
+            logger?.LogBackupPruned(old, backup.Backend, backup.Retention);
         }
 
         return file;
@@ -47,18 +52,25 @@ internal sealed class SqliteMaterialBackupService : BackgroundService
 
     private async Task RunAsync(SqliteMaterialBackup backup, CancellationToken stoppingToken)
     {
+        logger.LogBackupScheduled(backup.Backend, backup.Interval.ToString("c", CultureInfo.InvariantCulture), backup.Directory, backup.Retention);
         using PeriodicTimer timer = new(backup.Interval);
         do
         {
+            long started = Stopwatch.GetTimestamp();
+            string step = "purge";
             try
             {
-                await backup.Store.PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
-                string file = await BackupOnceAsync(backup, DateTimeOffset.UtcNow, stoppingToken).ConfigureAwait(false);
+                int purged = await backup.Store.PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
+                logger.LogBackupPurged(backup.Backend, purged, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                step = "backup";
+                string file = await BackupOnceAsync(backup, DateTimeOffset.UtcNow, logger, stoppingToken).ConfigureAwait(false);
                 logger.LogMaterialBackedUp(File: file);
+                logger.LogBackupCompleted(backup.Backend, file, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
             {
                 logger.LogMaterialBackupFailed(Database: backup.Store.DatabasePath, Error: ex.GetType().Name);
+                logger.LogBackupFailedDetail(backup.Backend, step, Stopwatch.GetElapsedTime(started).TotalMilliseconds, ex.GetType().Name);
             }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));

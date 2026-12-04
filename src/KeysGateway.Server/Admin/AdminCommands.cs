@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -72,6 +73,9 @@ internal static class AdminCommands
             return Usage;
         }
 
+        ILogger logger = loggers.CreateLogger(typeof(AdminCommands).FullName!);
+        long started = Stopwatch.GetTimestamp();
+        logger.LogAdminCommandStarted(args[0], options.Names.Count == 0 ? "-" : string.Join(", ", options.Names));
         GatewayRuntime runtime;
         try
         {
@@ -80,25 +84,30 @@ internal static class AdminCommands
         catch (GatewayConfigurationException ex)
         {
             await error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+            logger.LogAdminCommandCompleted(args[0], Usage, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             return Usage;
         }
 
+        int exitCode = Failed;
         try
         {
-            return args[0] switch
+            exitCode = args[0] switch
             {
                 "backup" => await BackupAsync(runtime, options, output, error, ct).ConfigureAwait(false),
                 "check" => await CheckAsync(runtime, options, output, error, ct).ConfigureAwait(false),
                 _ => await RebuildAsync(runtime, options, output, error, loggers, ct).ConfigureAwait(false),
             };
+            return exitCode;
         }
         catch (AdminUsageException ex)
         {
             await error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+            exitCode = Usage;
             return Usage;
         }
         finally
         {
+            logger.LogAdminCommandCompleted(args[0], exitCode, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             foreach (IDisposable d in runtime.Disposables)
             {
                 d.Dispose();
@@ -330,6 +339,8 @@ internal static class AdminCommands
             : null;
 
         public List<string> All(string name) => values.TryGetValue(name, out List<string>? list) ? list : [];
+
+        public List<string> Names => [.. values.Keys.Concat(flags).Order(StringComparer.Ordinal)];
 
         public bool Flag(string name) => flags.Contains(name);
 
