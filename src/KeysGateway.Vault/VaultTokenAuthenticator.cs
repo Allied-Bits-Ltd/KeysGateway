@@ -3,6 +3,7 @@ using System.Text;
 
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Security;
+using KeysGateway.Vault.Translations;
 
 namespace KeysGateway.Vault;
 
@@ -22,7 +23,7 @@ public sealed class VaultTokenAuthenticator
         ArgumentNullException.ThrowIfNull(options);
         if (options.Tokens.Count > 0 && options.TokenPepper.Length < 32)
         {
-            throw new ArgumentException("The token pepper must be at least 32 bytes.", nameof(options));
+            throw new ArgumentException(VaultMessages.TokenPepperTooShort.CurrentValue, nameof(options));
         }
 
         this.options = options;
@@ -40,7 +41,7 @@ public sealed class VaultTokenAuthenticator
         VaultTokenEntry[] next = [.. entries];
         if (next.Length > 0 && options.TokenPepper.Length < 32)
         {
-            throw new ArgumentException("The token pepper must be at least 32 bytes.", nameof(entries));
+            throw new ArgumentException(VaultMessages.TokenPepperTooShort.CurrentValue, nameof(entries));
         }
 
         tokens = next;

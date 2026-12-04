@@ -9,7 +9,9 @@ using KeysGateway.Core;
 using KeysGateway.Core.Diagnostics;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Security;
+using KeysGateway.Localization;
 using KeysGateway.Storage;
+using KeysGateway.Vault.Translations;
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -39,7 +41,7 @@ namespace KeysGateway.Vault;
 /// <item>Responses use the Vault envelope; errors use <c>{"errors":[...]}</c> with Vault's status codes.</item>
 /// </list>
 /// </remarks>
-public sealed partial class VaultRequestHandler
+public sealed class VaultRequestHandler
 {
     private static readonly JsonWriterOptions WriterOptions = new() { Indented = false };
     private readonly KvService kv;
@@ -115,7 +117,7 @@ public sealed partial class VaultRequestHandler
             if (!TryParseTarget(context, out string path, out Dictionary<string, string> query))
             {
                 info.Operation = "invalid-path";
-                await ErrorAsync(context, 400, "invalid request path").ConfigureAwait(false);
+                await ErrorAsync(context, 400, "invalid request path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
             }
 
@@ -159,16 +161,16 @@ public sealed partial class VaultRequestHandler
             if (rateLimiter is not null && !rateLimiter.TryAcquire("vault", identity?.Principal.Id, remote))
             {
                 GatewayMetrics.RateLimitRejected("vault");
-                LogRateLimited(identity?.Principal.Id ?? "(unauthenticated)", remote);
+                logger.LogRateLimited(identity?.Principal.Id ?? "(unauthenticated)", remote);
                 context.Response.Headers.RetryAfter = "1";
-                await ErrorAsync(context, 429, "request path \"" + path + "\": rate limit quota exceeded").ConfigureAwait(false);
+                await ErrorAsync(context, 429, "request path \"" + path + "\": rate limit quota exceeded").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
             }
 
             if (identity is null)
             {
-                LogDenied(remote);
-                await ErrorAsync(context, 403, "permission denied").ConfigureAwait(false);
+                logger.LogDenied(remote);
+                await ErrorAsync(context, 403, "permission denied").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
             }
 
@@ -206,42 +208,42 @@ public sealed partial class VaultRequestHandler
         {
             (int status, string message) = ex.Error switch
             {
-                GatewayError.PermissionDenied => (403, "permission denied"),
+                GatewayError.PermissionDenied => (403, "permission denied"), // fixed text: Vault-compatible error that clients match on
                 GatewayError.ObjectNotFound => (404, string.Empty),
                 GatewayError.InvalidRequest or GatewayError.DuplicateName or GatewayError.TooLarge => (400, ex.ProtocolMessage),
-                GatewayError.NotSupported => (405, "unsupported operation"),
-                GatewayError.Conflict => (409, "concurrent modification; retry the request"),
-                GatewayError.BackendUnavailable => (503, "backend temporarily unavailable"),
-                _ => (500, "internal error"),
+                GatewayError.NotSupported => (405, "unsupported operation"), // fixed text: Vault-compatible error that clients match on
+                GatewayError.Conflict => (409, "concurrent modification; retry the request"), // fixed text: Vault-compatible error that clients match on
+                GatewayError.BackendUnavailable => (503, "backend temporarily unavailable"), // fixed text: Vault-compatible error that clients match on
+                _ => (500, "internal error"), // fixed text: Vault-compatible error that clients match on
             };
-            LogFailed(ex.Error);
+            logger.LogFailed(ex.Error);
             await ErrorAsync(context, status, message).ConfigureAwait(false);
         }
         catch (StorageUnavailableException)
         {
-            await ErrorAsync(context, 503, "backend temporarily unavailable").ConfigureAwait(false);
+            await ErrorAsync(context, 503, "backend temporarily unavailable").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
         catch (JsonException)
         {
-            await ErrorAsync(context, 400, "failed to parse JSON input").ConfigureAwait(false);
+            await ErrorAsync(context, 400, "failed to parse JSON input").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
         catch (BadHttpRequestException ex)
         {
-            await ErrorAsync(context, ex.StatusCode, ex.StatusCode == 413 ? "request body too large" : "bad request").ConfigureAwait(false);
+            await ErrorAsync(context, ex.StatusCode, ex.StatusCode == 413 ? VaultMessages.RequestBodyTooLarge.GetValue(MessageLanguages.Protocol) : VaultMessages.BadRequest.GetValue(MessageLanguages.Protocol)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or FormatException or OverflowException or ArgumentException)
         {
             // A JSON value of an unexpected kind (System.Text.Json.Nodes accessors throw these): a client error. The
             // message is fixed; the exception text could echo the input.
-            LogRejectedBody(ex.GetType().Name);
-            await TryErrorAsync(context, 400, "invalid value in request body").ConfigureAwait(false);
+            logger.LogRejectedBody(ex.GetType().Name);
+            await TryErrorAsync(context, 400, VaultMessages.InvalidValueInRequestBody.GetValue(MessageLanguages.Protocol)).ConfigureAwait(false);
         }
 #pragma warning disable CA1031 // Last resort: never answer a failed request with a default 200, and never lose the failure.
         catch (Exception ex) when (ex is not OperationCanceledException)
 #pragma warning restore CA1031
         {
-            LogUnexpected(ex.GetType().Name);
-            await TryErrorAsync(context, 500, "internal error").ConfigureAwait(false);
+            logger.LogUnexpected(ex.GetType().Name);
+            await TryErrorAsync(context, 500, "internal error").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
     }
 
@@ -337,7 +339,7 @@ public sealed partial class VaultRequestHandler
         return true;
     }
 
-    private static string Time(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+    private static string Time(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture); // fixed text: date format string
 
     private static KvMount? ResolveMount(List<KvMount> mounts, string path)
     {
@@ -467,7 +469,7 @@ public sealed partial class VaultRequestHandler
     {
         if (context.Request.ContentLength > max)
         {
-            throw new BadHttpRequestException("too large", StatusCodes.Status413PayloadTooLarge);
+            throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
         }
 
         // The body carries secret values: read straight into a buffer that is zeroed as it grows and when done.
@@ -478,7 +480,7 @@ public sealed partial class VaultRequestHandler
             buffer.Advance(read);
             if (buffer.WrittenCount > max)
             {
-                throw new BadHttpRequestException("too large", StatusCodes.Status413PayloadTooLarge);
+                throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
             }
         }
 
@@ -497,13 +499,13 @@ public sealed partial class VaultRequestHandler
         {
             JsonValueKind.Number => cas.GetValue<int>(),
             JsonValueKind.String when int.TryParse(cas.GetValue<string>(), NumberStyles.None, CultureInfo.InvariantCulture, out int v) => v,
-            _ => throw new GatewayException(GatewayError.InvalidRequest, "invalid cas value"),
+            _ => throw new GatewayException(GatewayError.InvalidRequest, "invalid cas value"), // fixed text: Vault-compatible error that clients match on
         };
     }
 
     private static List<int> ReadVersions(JsonNode? body)
     {
-        JsonNode? versions = Field(body, "versions") ?? throw new GatewayException(GatewayError.InvalidRequest, "no version number provided");
+        JsonNode? versions = Field(body, "versions") ?? throw new GatewayException(GatewayError.InvalidRequest, "no version number provided"); // fixed text: Vault-compatible error that clients match on
         return versions switch
         {
             JsonArray a => [.. a.Select(VersionNumber)],
@@ -516,7 +518,7 @@ public sealed partial class VaultRequestHandler
     {
         JsonValueKind.Number when node.AsValue().TryGetValue(out int n) && n >= 0 => n,
         JsonValueKind.String when int.TryParse(node.GetValue<string>(), NumberStyles.None, CultureInfo.InvariantCulture, out int n) => n,
-        _ => throw new GatewayException(GatewayError.InvalidRequest, "invalid version number"),
+        _ => throw new GatewayException(GatewayError.InvalidRequest, "invalid version number"), // fixed text: Vault-compatible error that clients match on
     };
 
     // A field of the request body; the body must be a JSON object when it is present.
@@ -524,7 +526,7 @@ public sealed partial class VaultRequestHandler
     {
         null => null,
         JsonObject o => o[name],
-        _ => throw new GatewayException(GatewayError.InvalidRequest, "the request body must be a JSON object"),
+        _ => throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.BodyMustBeJsonObject.GetValue(c))),
     };
 
     private static JsonNode? MergePatch(JsonNode? target, JsonNode? patch)
@@ -677,8 +679,8 @@ public sealed partial class VaultRequestHandler
             // As OpenBao/Vault: sys/mounts answers 400 for an unknown mount (pg_tde relies on it), while the CLI's
             // preflight sys/internal/ui/mounts answers 403 for any path the token cannot use, whether or not it exists.
             return ui
-                ? ErrorAsync(context, 403, $"preflight capability check returned 403, please ensure client's policies grant access to path \"{target.Trim('/')}/\"")
-                : ErrorAsync(context, 400, $"No secret engine mount at {target.Trim('/')}/");
+                ? ErrorAsync(context, 403, $"preflight capability check returned 403, please ensure client's policies grant access to path \"{target.Trim('/')}/\"") // fixed text: Vault-compatible error that clients match on
+                : ErrorAsync(context, 400, $"No secret engine mount at {target.Trim('/')}/"); // fixed text: Vault-compatible error that clients match on
         }
 
         // pg_tde reads data.type and data.options.version. For sys/mounts/{path}, Vault also copies every data field
@@ -712,7 +714,7 @@ public sealed partial class VaultRequestHandler
         if (mount is null)
         {
             // Unknown mount (or a mount outside the token's scope): Vault answers 403 for paths without a matching policy.
-            await ErrorAsync(context, 403, "permission denied").ConfigureAwait(false);
+            await ErrorAsync(context, 403, "permission denied").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
             return;
         }
 
@@ -759,7 +761,7 @@ public sealed partial class VaultRequestHandler
 
             default:
                 // Not a listable or known path (404, as HashiCorp Vault does for LIST on data paths).
-                await ErrorAsync(context, 404, list ? string.Empty : "unsupported path").ConfigureAwait(false);
+                await ErrorAsync(context, 404, list ? string.Empty : "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
         }
     }
@@ -775,7 +777,7 @@ public sealed partial class VaultRequestHandler
                 {
                     version = int.TryParse(vs, NumberStyles.None, CultureInfo.InvariantCulture, out int v)
                         ? v
-                        : throw new GatewayException(GatewayError.InvalidRequest, "invalid version number");
+                        : throw new GatewayException(GatewayError.InvalidRequest, "invalid version number"); // fixed text: Vault-compatible error that clients match on
                 }
 
                 using KvReadResult? result = await kv.ReadAsync(principal, mount, path, version, ct).ConfigureAwait(false);
@@ -823,7 +825,7 @@ public sealed partial class VaultRequestHandler
                 JsonNode? body = await ReadBodyAsync(context, options.MaxRequestBodySize).ConfigureAwait(false);
                 if (Field(body, "data") is not JsonObject data)
                 {
-                    throw new GatewayException(GatewayError.InvalidRequest, "no data provided");
+                    throw new GatewayException(GatewayError.InvalidRequest, "no data provided"); // fixed text: Vault-compatible error that clients match on
                 }
 
                 await WriteVersionAsync(context, principal, mount, path, data, ReadCas(body), ct).ConfigureAwait(false);
@@ -834,14 +836,14 @@ public sealed partial class VaultRequestHandler
             {
                 if (!string.Equals(context.Request.ContentType?.Split(';')[0].Trim(), "application/merge-patch+json", StringComparison.OrdinalIgnoreCase))
                 {
-                    await ErrorAsync(context, 415, "PATCH requires Content-Type application/merge-patch+json").ConfigureAwait(false);
+                    await ErrorAsync(context, 415, VaultMessages.PatchRequiresMergePatch.GetValue(MessageLanguages.Protocol)).ConfigureAwait(false);
                     return;
                 }
 
                 JsonNode? body = await ReadBodyAsync(context, options.MaxRequestBodySize).ConfigureAwait(false);
                 if (Field(body, "data") is not JsonObject patch)
                 {
-                    throw new GatewayException(GatewayError.InvalidRequest, "no data provided");
+                    throw new GatewayException(GatewayError.InvalidRequest, "no data provided"); // fixed text: Vault-compatible error that clients match on
                 }
 
                 using KvReadResult? current = await kv.ReadAsync(principal, mount, path, null, ct).ConfigureAwait(false);
@@ -862,7 +864,7 @@ public sealed partial class VaultRequestHandler
                 context.Response.StatusCode = 204;
                 return;
             default:
-                await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false);
+                await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
         }
     }
@@ -952,14 +954,14 @@ public sealed partial class VaultRequestHandler
                 {
                     null => null,
                     JsonValue b when b.GetValueKind() is JsonValueKind.True or JsonValueKind.False => b.GetValue<bool>(),
-                    _ => throw new GatewayException(GatewayError.InvalidRequest, "cas_required must be a boolean"),
+                    _ => throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.CasRequiredMustBeBoolean.GetValue(c))),
                 };
                 Dictionary<string, string>? custom = Field(body, "custom_metadata") switch
                 {
                     null => null,
                     JsonObject c when c.All(p => p.Value is null || p.Value.GetValueKind() == JsonValueKind.String)
                         => c.ToDictionary(p => p.Key, p => p.Value?.GetValue<string>() ?? string.Empty, StringComparer.Ordinal),
-                    _ => throw new GatewayException(GatewayError.InvalidRequest, "custom_metadata must be an object of strings"),
+                    _ => throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.CustomMetadataMustBeStrings.GetValue(c))),
                 };
                 await kv.UpdateMetadataAsync(principal, mount, path, maxVersions, casRequired, custom, ct).ConfigureAwait(false);
                 context.Response.StatusCode = 204;
@@ -971,25 +973,10 @@ public sealed partial class VaultRequestHandler
                 context.Response.StatusCode = 204;
                 return;
             default:
-                await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false);
+                await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
         }
     }
-
-    [LoggerMessage(EventId = 4001, Level = LogLevel.Warning, Message = "Vault request from {Remote} denied: invalid or missing token")]
-    private partial void LogDenied(string remote);
-
-    [LoggerMessage(EventId = 4002, Level = LogLevel.Information, Message = "Vault request failed: {Error}")]
-    private partial void LogFailed(GatewayError error);
-
-    [LoggerMessage(EventId = 4010, Level = LogLevel.Warning, Message = "Vault request of {Principal} from {Remote} refused: rate limit exceeded")]
-    private partial void LogRateLimited(string principal, string remote);
-
-    [LoggerMessage(EventId = 4011, Level = LogLevel.Warning, Message = "Vault request refused: a JSON value of the wrong kind ({ExceptionType})")]
-    private partial void LogRejectedBody(string exceptionType);
-
-    [LoggerMessage(EventId = 4012, Level = LogLevel.Error, Message = "Vault request failed unexpectedly: {ExceptionType}")]
-    private partial void LogUnexpected(string exceptionType);
 
     /// <summary>What one request was about, filled in while it is handled.</summary>
     private sealed class RequestInfo

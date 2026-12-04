@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="AlliedBits.Tlumach" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\KeysGateway.Core\KeysGateway.Core.csproj" />

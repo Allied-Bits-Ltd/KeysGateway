@@ -1,0 +1,55 @@
+{
+  "@@locale": "en",
+  "RequestBodyTooLarge": "request body too large",
+  "@RequestBodyTooLarge": { "description": "Vault API error (HTTP 413): the request body exceeds the configured limit." },
+  "BadRequest": "bad request",
+  "@BadRequest": { "description": "Vault API error: the HTTP request could not be read." },
+  "InvalidValueInRequestBody": "invalid value in request body",
+  "@InvalidValueInRequestBody": { "description": "Vault API error: a JSON value in the request body has the wrong kind." },
+  "PatchRequiresMergePatch": "PATCH requires Content-Type application/merge-patch+json",
+  "@PatchRequiresMergePatch": { "description": "Vault API error (HTTP 415). 'PATCH', 'Content-Type' and the media type are protocol names." },
+  "BodyMustBeJsonObject": "the request body must be a JSON object",
+  "@BodyMustBeJsonObject": { "description": "Vault API error: the request body is JSON but not an object." },
+  "CasRequiredMustBeBoolean": "cas_required must be a boolean",
+  "@CasRequiredMustBeBoolean": { "description": "Vault API error. 'cas_required' is a JSON property name." },
+  "CustomMetadataMustBeStrings": "custom_metadata must be an object of strings",
+  "@CustomMetadataMustBeStrings": { "description": "Vault API error. 'custom_metadata' is a JSON property name." },
+  "BodyExceedsLimit": "too large",
+  "@BodyExceedsLimit": { "description": "Internal exception text for an oversized request body; the client receives RequestBodyTooLarge." },
+  "TokenPepperTooShort": "The token pepper must be at least 32 bytes.",
+  "LogDenied": "Vault request from {Remote} denied: invalid or missing token",
+  "@LogDenied": {
+    "x-log-level": "Warning",
+    "x-log-event-id": 4001,
+    "x-log-event-name": "LogDenied",
+    "placeholders": { "Remote": { "type": "String" } }
+  },
+  "LogFailed": "Vault request failed: {Error}",
+  "@LogFailed": {
+    "description": "Error is the GatewayError category name (for example InvalidRequest).",
+    "x-log-level": "Information",
+    "x-log-event-id": 4002,
+    "x-log-event-name": "LogFailed"
+  },
+  "LogRateLimited": "Vault request of {Principal} from {Remote} refused: rate limit exceeded",
+  "@LogRateLimited": {
+    "x-log-level": "Warning",
+    "x-log-event-id": 4010,
+    "x-log-event-name": "LogRateLimited",
+    "placeholders": { "Principal": { "type": "String" }, "Remote": { "type": "String" } }
+  },
+  "LogRejectedBody": "Vault request refused: a JSON value of the wrong kind ({ExceptionType})",
+  "@LogRejectedBody": {
+    "x-log-level": "Warning",
+    "x-log-event-id": 4011,
+    "x-log-event-name": "LogRejectedBody",
+    "placeholders": { "ExceptionType": { "type": "String" } }
+  },
+  "LogUnexpected": "Vault request failed unexpectedly: {ExceptionType}",
+  "@LogUnexpected": {
+    "x-log-level": "Error",
+    "x-log-event-id": 4012,
+    "x-log-event-name": "LogUnexpected",
+    "placeholders": { "ExceptionType": { "type": "String" } }
+  }
+}
