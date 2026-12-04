@@ -313,7 +313,47 @@ public sealed partial class SyslogTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Queued_messages_are_sent_and_the_connection_closed_when_the_host_stops()
+    {
+        int port;
+        using (TcpListener probe = new(IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        } // nothing listens yet: the message waits in the queue
+
+        // Registered through AddSyslog, as the server does: the container owns the provider.
+        ServiceCollection services = new();
+        services.AddLogging(b => b.SetMinimumLevel(LogLevel.Trace));
+        Assert.Empty(Configure(new() { ["Enabled"] = "true", ["Transport"] = "Tcp", ["Host"] = "127.0.0.1", ["Port"] = Port(port) }, services));
+        ServiceProvider container = services.BuildServiceProvider();
+        container.GetRequiredService<ILoggerFactory>().CreateLogger("KeysGateway.Test").LogWarning(new EventId(42), "queued while the server is down");
+        await Task.Delay(300, Ct);
+
+        Task<string> received = ReceiveUntilClosedAsync(port); // listens before it returns
+
+        // Stopping the host disposes the provider: it sends what is queued (waiting up to 3 s), then closes the
+        // connection. A provider the container does not dispose would keep the connection open.
+        await container.DisposeAsync();
+
+        string text = await received;
+        Assert.Contains("queued while the server is down", text, StringComparison.Ordinal);
+    }
+
     private static string Port(int port) => port.ToString(CultureInfo.InvariantCulture);
+
+    private async Task<string> ReceiveUntilClosedAsync(int port)
+    {
+        using TcpListener listener = new(IPAddress.Loopback, port);
+        listener.Start();
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(T);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        using TcpClient accepted = await listener.AcceptTcpClientAsync(deadline.Token);
+        using MemoryStream all = new();
+        await accepted.GetStream().CopyToAsync(all, deadline.Token); // returns when the sender closes the connection
+        return Encoding.UTF8.GetString(all.ToArray());
+    }
 
     private static IReadOnlyList<string> Configure(Dictionary<string, string?> syslog, IServiceCollection services)
     {
