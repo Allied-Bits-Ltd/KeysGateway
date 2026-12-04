@@ -51,7 +51,7 @@ internal sealed class ReadinessMonitor : BackgroundService
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
             long checkStarted = Stopwatch.GetTimestamp();
-            (bool ready, string detail) = await WithTimeoutAsync(() => NamespaceHealth.CheckAsync(ns, timeout.Token), ct).ConfigureAwait(false);
+            (bool ready, string detail) = await WithTimeoutAsync(() => NamespaceHealth.CheckAsync(ns, logger, timeout.Token), ct).ConfigureAwait(false);
             checks.Add(Track($"namespace-{checks.Count + 1}", "namespace:" + ns.Id.Value, ready ? "Healthy" : "Unhealthy", detail, checkStarted));
         }
 

@@ -87,8 +87,11 @@ public sealed class CoreHardeningTests
         GatewayException refused = await Assert.ThrowsAsync<GatewayException>(() => afterSubstitution.GetAsync(admin, obj.Uid, Ct));
         Assert.Equal(GatewayError.IntegrityFailure, refused.Error);
         Assert.Contains("RootKeyCheck", refused.Message, StringComparison.Ordinal);
-        (bool ready, _) = await NamespaceHealth.CheckAsync(Pinned(f, check), Ct);
+        using KeysGateway.TestUtilities.CollectingLoggerFactory logs = new();
+        (bool ready, _) = await NamespaceHealth.CheckAsync(Pinned(f, check), logs.CreateLogger("Health"), Ct);
         Assert.False(ready);
+        Assert.Contains(logs.Entries, e => e.EventId == 1066); // the root key does not match the pin
+        Assert.DoesNotContain(logs.Entries, e => e.Message.Contains(check, StringComparison.Ordinal));
 
         // Without a pin the substituted key would be accepted: that is the residual risk the pin closes.
         (bool unpinnedReady, _) = await NamespaceHealth.CheckAsync(f.Registry.GetNamespace(f.Namespace), Ct);
