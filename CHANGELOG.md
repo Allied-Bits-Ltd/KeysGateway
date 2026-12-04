@@ -28,3 +28,18 @@ The first release will be 1.0.0.
 - Localizable messages: logs, errors, health problems, configuration errors and command output come from
   translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
   stay English unless `Localization:LocalizeProtocolMessages` is on.
+- Debug and Trace logging in every module. `Debug` shows operators what the gateway decided and why: the client rule
+  or token that matched, the namespace, backend and key used, cache hits and misses, refusals with their reason,
+  backend calls with outcome and duration, and the effective configuration at start-up. `Trace` adds KMIP message
+  structure, request routing, SQL operations by name and cloud request details for developers. No level logs key
+  material, secret values, tokens, passwords or credentials. The events are listed in the operations guide.
+- Optional syslog output (`Logging:Syslog`, off by default): RFC 5424 over UDP, TCP with octet counting, or TLS
+  (RFC 5425, server certificate always validated), or the local syslog socket. It has its own level filters and a
+  configurable facility.
+- Events logged during start-up, before the logging providers exist, are held and written once they start (event
+  5304 reports any that were dropped).
+
+### Changed
+
+- `TtlvItem` accessors throw `TtlvWrongTypeException`, a new public type derived from `InvalidOperationException`
+  that carries the tag and the actual and expected types. `TtlvFormatException` has a new `Tag` property.

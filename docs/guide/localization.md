@@ -97,6 +97,7 @@ The translation files are embedded in the assemblies; nothing else needs to be d
   ```
 
   The call is `logger.LogKmipHandshakeFailed(remote, reason)`. Add `"x-log-exception": true` for an exception parameter. Take the event ID from your project's range in [operations.md](operations.md#logs-and-event-ids) and add the event to the table there. `LocalizationTests.Every_log_message_has_a_unique_event_id_in_the_range_of_its_project` checks the range and that the ID is unique.
-- **Never** put a secret value (key material, token, password, pepper) into a placeholder.
+- **Levels:** `Debug` messages tell an operator what the gateway decided and why. `Trace` messages are for developers and describe internal flow. See [Log levels](operations.md#log-levels). Durations are milliseconds in a `double` (`num`) placeholder. The generator has no `long` placeholder type, so use `num` for large counts and versions. When an argument is expensive to build, such as a joined list or a message summary, build it inside `if (logger.IsEnabled(LogLevel.Trace))`.
+- **Never** put a secret value (key material, token, password, pepper) into a placeholder, at any level, Trace included. Not even a part or a hash of one. Log a length instead.
 - **Protocol text that must not change** (a Vault-compatible error, for example) stays in code, marked `// fixed text: <reason>` on the same line or the line before. A file whose literals are not messages at all (SQL) starts with `// fixed-text file: <reason>`.
 - **Configuration paths, codes and identifiers** go into placeholders, never into the translated text.

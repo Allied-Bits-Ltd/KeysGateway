@@ -110,10 +110,10 @@ and that no two messages share an ID:
 | 4000–4999 | `KeysGateway.Vault` | Vault API |
 | 5000–6999 | `KeysGateway.Server` | reconciler, backup, readiness, start-up (5xxx); configuration reload (6xxx) |
 | 7000–7099 | `KeysGateway.Abstractions` | none yet |
-| 7100–7199 | `KeysGateway.Storage.Sql` | none yet |
-| 7200–7299 | `KeysGateway.Storage.Sqlite` | none yet |
-| 8000–8099 | `KeysGateway.Backends.Aws` | none yet |
-| 8100–8199 | `KeysGateway.Backends.Azure` | none yet |
+| 7100–7199 | `KeysGateway.Storage.Sql` | schema, SQL operations |
+| 7200–7299 | `KeysGateway.Storage.Sqlite` | database open, backup, material store |
+| 8000–8099 | `KeysGateway.Backends.Aws` | Secrets Manager and KMS calls |
+| 8100–8199 | `KeysGateway.Backends.Azure` | Key Vault calls, credential |
 | 9000–9099 | `KeysGateway.Core` | audit (9001) |
 
 The events logged today:
@@ -154,12 +154,304 @@ The events logged today:
 | 5301 | Warning | `KeysGateway:Localization:Culture: ...; the messages are in English.` | fix `Localization:Culture` |
 | 5302 | Warning | `{Warning}`: a start-up warning of the configuration (new empty SQLite database, plaintext cache on, unsafe or unreachable backend) | read the warning |
 | 5303 | Warning | `The health endpoints are not served: the Vault API is disabled and Health:Url is not set.` | set `Health:Url` or disable `Health` |
+| 5304 | Warning | `{Count} start-up log events were dropped ...` | more than 4,096 events before the logging providers started; usually `Trace` for everything |
 | 6001 | Information | `Configuration reloaded: ...` | reload applied |
 | 6002 | Error | `The changed configuration is invalid and was not applied; the running settings stay: {Problems}` | fix the configuration |
 | 6003 | Warning | `The configuration changed in settings that need a restart ...` | restart when convenient |
 
 Start-up warnings are logged as plain warnings, for example `Created a new, empty SQLite database for ...` in Production
 mode, `Backend currently unreachable: ...`, and the plaintext cache warning.
+
+### Log levels
+
+Every module writes at four levels. Choose the level per category under `Logging:LogLevel` (and
+`Logging:Syslog:LogLevel` for syslog):
+
+| Level | For | Contents |
+|---|---|---|
+| `Information`, `Warning`, `Error` | everyone, always on | the events in the table above: what happened and what needs attention |
+| `Debug` | operators | what the gateway decided and why: the client rule or token that matched, the namespace, backend and key used, cache hits and misses, why a request was refused, each backend call with its outcome and duration, reconciler, readiness and reload steps, and the effective configuration at start-up |
+| `Trace` | developers | internal flow: KMIP message structure (tag names, types and lengths), Vault request routing, SQL operations by name, cloud request and response fields, retries, timings and state changes |
+
+The bar for `Debug` and `Trace` together: from the log of a server alone, you can reconstruct what happened and why.
+At no level does the gateway log key material, wrapped keys, KV secret data, tokens or their hashes, passwords,
+peppers or cloud credentials. Byte strings and secret fields appear as lengths only. Object names, KV paths, principal
+names, key IDs and ARNs, certificate subjects and thumbprints are logged: they are identifiers, not secrets.
+
+Both levels are verbose; `Trace` writes several lines per KMIP request. Turn them on for the categories you are
+looking at, for example `"KeysGateway.Kmip": "Debug"` or `"KeysGateway.Storage": "Trace"`. Durations are in
+milliseconds. The categories are the class names, under `KeysGateway.Core`, `KeysGateway.Kmip`, `KeysGateway.Vault`,
+`KeysGateway.Server`, `KeysGateway.Storage` and `KeysGateway.Backends`.
+
+Components built at start-up log before the logging providers exist. Their events are held, up to 4,096, and written
+as soon as the providers start. A held event carries the time it was written, not the time it happened. If more
+events are held, the rest are dropped and counted in event 5304. Events written while the configuration is rejected
+are written too, before the configuration errors.
+
+### Debug and Trace events
+
+The message texts are shortened. Ranges with one row share a theme; the exact texts are in the `Translations/*.arb`
+file of each project.
+
+#### Core (objects, namespaces, KV, storage, rate limiting)
+
+| Event | Level | Message (start) | Meaning |
+|---|---|---|---|
+| 1020 | Debug | {Operation} by {Principal} in namespace {Namespace}: protector {Pro... | Operation start: principal, namespace and the protector/metadata/material backends used |
+| 1021 | Debug | {Operation} by {Principal} in namespace {Namespace} refused: {Error... | An object operation was refused; error code and client-facing reason |
+| 1022 | Debug | {Operation} by {Principal} refused: the client lacks the permission... | Permission check failed; which permission was missing |
+| 1023 | Debug | Registering object {ObjectId} ({Kind}) in namespace {Namespace}: in... | Register/Create step: new object, initial state, counts, record ID |
+| 1024 | Trace | Object {ObjectId}: name claimed at generation {Generation} | A name index entry was claimed |
+| 1025 | Debug | Object {ObjectId}: the name is held by object {Holder} (status {Sta... | Name refused as duplicate; the holding object |
+| 1026 | Trace | Object {ObjectId}: name generation {Generation} is free for re-use... | A name generation was free for re-use |
+| 1027 | Debug | Provisional object {ObjectId} in namespace {Namespace} marked as ab... | Provisional object abandoned (duplicate name, too large, timeout) |
+| 1028 | Debug | Provisional object {ObjectId} in namespace {Namespace} could not be... | Abandoning failed (lost CAS or backend unavailable) |
+| 1029 | Debug | Object {ObjectId} in namespace {Namespace} committed at revision {R... | Registration committed |
+| 1030 | Debug | Locate by {Principal} in namespace {Namespace} ({Mode}): {Candidate... | Locate result counts (name or index lookup) |
+| 1031 | Debug | Material of object {ObjectId} in namespace {Namespace} requested in... | Get: material retrieval allowed or refused by state |
+| 1032 | Debug | Material of object {ObjectId}: served from the plaintext cache | Get: plaintext cache hit |
+| 1033 | Debug | Material of object {ObjectId}: not in the plaintext cache; decrypti... | Get: plaintext cache miss, decrypting |
+| 1034 | Debug | Material of object {ObjectId}: the cached copy does not match the m... | Get: cached plaintext failed the MAC check and was dropped |
+| 1035 | Debug | Object {ObjectId} in namespace {Namespace}: {Action} changes the st... | Lifecycle state transition (from/to) |
+| 1036 | Trace | Object {ObjectId}: {Action} lost a compare-and-swap to a concurrent... | Lifecycle CAS lost; retry |
+| 1037 | Debug | Destroy of object {ObjectId} in namespace {Namespace}: destroy poli... | Destroy: policy and material deletion due date |
+| 1038 | Debug | Material record {RecordId} of destroyed object {ObjectId} tagged as... | Destroyed object's material tagged |
+| 1039 | Debug | Deletion of material record {RecordId} of object {ObjectId} request... | Material deletion requested at the backend |
+| 1040 | Debug | Deletion of material record {RecordId} of object {ObjectId} is not... | Material deletion not yet due (grace period) |
+| 1041 | Debug | Material record {RecordId} of object {ObjectId} is already gone fro... | Material already gone from the store |
+| 1042 | Debug | Reconciler in namespace {Namespace}: {Found} provisional objects, {... | Reconciler pass: provisional objects found/abandoned |
+| 1043 | Debug | Destroyed-material retirement in namespace {Namespace}: {Pending} o... | Destroyed-material retirement pass summary |
+| 1044 | Debug | Attribute change of object {ObjectId} in namespace {Namespace}: {Na... | Attribute change: name/group counts, dates changed |
+| 1060 | Trace | Keys of namespace {Namespace} served from the keyring | Namespace keys served from the in-process keyring |
+| 1061 | Debug | Loading the keys of namespace {Namespace} failed ({ExceptionType});... | Loading namespace keys failed; will retry |
+| 1062 | Debug | Root key of namespace {Namespace} unwrapped by protector {Provider}... | Root key unwrapped: KEK provider, key ID, algorithm |
+| 1063 | Debug | Namespace {Namespace} has no root key; a new one was wrapped by pro... | New root key wrapped (before the create-if-absent insert) |
+| 1064 | Debug | Another gateway instance created the root key of namespace {Namespa... | Another instance created the root key first |
+| 1065 | Debug | Root key of namespace {Namespace} matches the configured {Option} | Root key matches the configured RootKeyCheck |
+| 1066 | Debug | Root key of namespace {Namespace} does not match the configured {Op... | Root key does not match RootKeyCheck (refused) |
+| 1067 | Debug | Root key of namespace {Namespace} is not pinned: {Option} is not set | Root key not pinned (RootKeyCheck unset) |
+| 1068 | Debug | Namespace {Namespace} has no root key document although {Option} is... | Root key document missing although pinned |
+| 1069 | Debug | Root key document of namespace {Namespace} is malformed ({Exception... | Root key document malformed |
+| 1070 | Debug | Unwrapping the root key of namespace {Namespace} by protector {Prov... | Root key unwrap failed at the KEK |
+| 1080 | Debug | Sealed material record {RecordId} of object {ObjectId} ({Kind}) in... | Record sealed: which KEK (provider, key ID, algorithm) wrapped the DEK; record length |
+| 1081 | Debug | Opened material record {RecordId} of object {ObjectId} in namespace... | Record opened: which KEK unwrapped the DEK; integrity check passed |
+| 1082 | Debug | Integrity check of material record {RecordId} in namespace {Namespa... | Record integrity check failed, with reason |
+| 1083 | Debug | Unwrapping the data key of material record {RecordId} by {Provider}... | DEK unwrap failed at the KEK |
+| 1120 | Debug | KV {Operation} by {Principal}: mount {Mount} in namespace {Namespac... | KV operation start: principal, mount, namespace, path, backends |
+| 1121 | Debug | KV {Operation} by {Principal} on mount {Mount}, path {Path} refused... | KV operation refused; error code and reason |
+| 1122 | Debug | KV {Operation} by {Principal} refused: the client lacks the permiss... | KV permission check failed; missing permission |
+| 1123 | Debug | KV {Operation} by {Principal} refused: the client is bound to names... | KV refused: principal bound to another namespace than the mount |
+| 1124 | Trace | KV {Mount}/{Path}: live generation {Generation}, current version {V... | KV container loaded: generation, current version, versions kept |
+| 1125 | Trace | KV {Mount}/{Path}: no live secret ({Generations} earlier generations) | KV secret has no live container |
+| 1126 | Debug | KV read {Mount}/{Path}: requested version {Requested}, selected ver... | KV read version selection |
+| 1127 | Debug | KV read {Mount}/{Path}: version {Version} does not exist (current {... | KV read: version does not exist |
+| 1128 | Debug | KV read {Mount}/{Path}: version {Version} is {VersionState}; return... | KV read: version deleted or destroyed (metadata only) |
+| 1129 | Debug | KV write {Mount}/{Path} refused: check-and-set is required (mount:... | KV write refused: CAS required but missing |
+| 1130 | Debug | KV write {Mount}/{Path} refused: check-and-set {Cas} does not match... | KV write refused: CAS mismatch |
+| 1131 | Debug | KV write {Mount}/{Path} refused: the mount is write-once and versio... | KV write refused: write-once mount with a live version |
+| 1132 | Debug | KV write {Mount}/{Path}: check-and-set {Cas} matches the current ve... | KV write: CAS accepted |
+| 1133 | Trace | KV {Operation} {Mount}/{Path}: lost a compare-and-swap to a concurr... | KV CAS lost to a concurrent change; retry |
+| 1134 | Debug | KV write {Mount}/{Path}: version {Version} stored as material recor... | KV write: version stored as record (data length) |
+| 1135 | Debug | KV write {Mount}/{Path}: {Count} oldest versions removed (keeping {... | KV write: old versions trimmed |
+| 1136 | Debug | KV {Mount}/{Path} version {Version}: served from the plaintext cache | KV read: plaintext cache hit |
+| 1137 | Debug | KV {Mount}/{Path} version {Version}: not in the plaintext cache; de... | KV read: plaintext cache miss, decrypting |
+| 1138 | Debug | KV {Mount}/{Path} version {Version}: the cached copy does not match... | KV read: cached plaintext failed the MAC check and was dropped |
+| 1139 | Debug | KV {Operation} {Mount}/{Path}: versions {Versions} changed (revisio... | KV soft-delete/undelete/destroy: versions changed |
+| 1140 | Debug | KV {Operation} {Mount}/{Path}: nothing to change | KV soft-delete/undelete/destroy: nothing to change |
+| 1141 | Debug | KV destroy {Mount}/{Path}: destroy policy {Mode} ({Days} days), mat... | KV destroy: destroy policy and deletion due date |
+| 1142 | Debug | KV {Mount} version {Version}: material record {RecordId} tagged as... | KV retirement: record tagged destroyed |
+| 1143 | Debug | KV {Mount} version {Version}: deletion of material record {RecordId... | KV retirement: backend deletion requested |
+| 1144 | Debug | KV {Mount} version {Version}: deletion of material record {RecordId... | KV retirement: deletion not yet due |
+| 1145 | Debug | KV {Mount} version {Version}: material record {RecordId} is already... | KV retirement: record already gone |
+| 1146 | Debug | KV retirement in namespace {Namespace}: {Secrets} secrets pending,... | KV retirement pass summary |
+| 1147 | Trace | KV {Mount}: retirement progress of {Advanced} versions {Outcome} | KV retirement progress saved or lost to a race |
+| 1148 | Debug | KV {Mount}: material record {RecordId} purged ({Reason}) | KV record purged (lost race or trimmed) |
+| 1149 | Debug | KV list {Mount}/{Folder}: {Count} keys | KV list result count |
+| 1150 | Debug | KV metadata of {Mount}/{Path} saved: max versions {MaxVersions}, ch... | KV metadata settings saved |
+| 1151 | Debug | KV delete metadata {Mount}/{Path}: generation {Generation} ends; {V... | KV delete metadata: generation ends, versions destroyed |
+| 1152 | Debug | KV {Operation} {Mount}/{Path}: the secret does not exist | KV operation on a secret that does not exist |
+| 1220 | Debug | Rebuild of {Namespace}: the target metadata store holds nothing for... | Rebuild: target store is empty |
+| 1221 | Debug | Rebuild of {Namespace}: listing pass {Pass} found {Records} materia... | Rebuild: listing pass result |
+| 1222 | Debug | Rebuild of {Namespace}: the listing is stable after {Passes} passes... | Rebuild: listing stable |
+| 1223 | Debug | Rebuild of {Namespace}: record {RecordId} skipped ({Reason}) | Rebuild: record skipped (destroyed or pending deletion) |
+| 1224 | Debug | Rebuild of {Namespace}: record {RecordId} holds object {ObjectId} (... | Rebuild: record decrypted, object it holds |
+| 1225 | Debug | Rebuild of {Namespace}: record {RecordId} failed verification: {Rea... | Rebuild: record failed verification (at the time it happens) |
+| 1226 | Debug | Rebuild of {Namespace}: object {ObjectId} has {Records} records; us... | Rebuild: record chosen for an object |
+| 1227 | Debug | Rebuild of {Namespace}: the {Records} records of object {ObjectId}... | Rebuild: object left out (records disagree) |
+| 1228 | Debug | Rebuild of {Namespace}: object {ObjectId} loses a name to a newer o... | Rebuild: name conflict |
+| 1229 | Debug | Rebuild of {Namespace}: KV {Mount} version {Version} has {Records}... | Rebuild: record chosen for a KV version |
+| 1230 | Debug | Rebuild of {Namespace}: the {Records} records of KV {Mount} version... | Rebuild: KV version records disagree |
+| 1240 | Debug | Consistency check of {Namespace} (deep: {Deep}): {Entries} metadata... | Consistency check start |
+| 1241 | Debug | Consistency check of {Namespace}: the root key unwraps | Consistency check: root key unwraps |
+| 1242 | Debug | Consistency check of {Namespace}: the root key is unusable: {Reason} | Consistency check: root key unusable |
+| 1243 | Debug | Consistency check of {Namespace}: no root key document ({Entries} m... | Consistency check: no root key document |
+| 1244 | Debug | Consistency check of {Namespace}: {Objects} objects, {Names} name e... | Consistency check: documents read |
+| 1245 | Debug | Consistency check of {Namespace}: {Listed} material records listed,... | Consistency check: material listed |
+| 1246 | Debug | Consistency check of {Namespace}: {Verified} material records decry... | Consistency check: deep verification count |
+| 1247 | Debug | Consistency check of {Namespace}: {Severity} {Code} on {Subject} | Consistency check: one finding |
+| 1248 | Debug | Consistency check of {Namespace} finished: {Findings} findings | Consistency check finished |
+| 1300 | Trace | In-memory material store: {Operation} record {RecordId} in {Namespa... | In-memory material store operation and outcome |
+| 1301 | Trace | In-memory material store: listed {Count} records in {Namespace} | In-memory material store listing |
+| 1302 | Trace | In-memory material store: record {RecordId} in {Namespace} removed:... | In-memory record's deletion window ended |
+| 1310 | Trace | In-memory metadata store: {Operation} {Key} in {Namespace}: {Outcome} | In-memory metadata store operation and outcome |
+| 1311 | Trace | In-memory metadata store: query in {Namespace}, prefix {Prefix}, {C... | In-memory metadata store query |
+| 1320 | Trace | Material record cache hit: record {RecordId} in {Namespace} | Record cache hit |
+| 1321 | Trace | Material record cache miss: record {RecordId} in {Namespace}; readi... | Record cache miss (reading from the inner store) |
+| 1322 | Trace | Material record cache: record {RecordId} in {Namespace} not found i... | Record not found in the inner store |
+| 1323 | Trace | Material record cache: record {RecordId} in {Namespace} evicted (le... | Record cache LRU eviction |
+| 1324 | Debug | Material record cache reached its capacity of {Capacity} records; l... | Record cache reached capacity (logged once) |
+| 1325 | Trace | Material record cache: record {RecordId} in {Namespace} dropped ({O... | Record dropped from the cache (destroy/deletion) |
+| 1340 | Trace | Plaintext cache hit: record {RecordId} in {Namespace} | Plaintext cache hit |
+| 1341 | Trace | Plaintext cache miss: record {RecordId} in {Namespace} | Plaintext cache miss |
+| 1342 | Trace | Plaintext cache: the entry for record {RecordId} in {Namespace} exp... | Plaintext cache entry expired |
+| 1343 | Trace | Plaintext cache: stored record {RecordId} in {Namespace} for {TtlSe... | Plaintext cache entry stored, with TTL |
+| 1344 | Trace | Plaintext cache at its capacity of {Capacity} entries: {Expired} ex... | Plaintext cache at capacity: expired removed, live evicted |
+| 1345 | Trace | Plaintext cache: the entry for record {RecordId} in {Namespace} was... | Plaintext cache entry evicted |
+| 1346 | Trace | Plaintext cache: the entry for record {RecordId} in {Namespace} was... | Plaintext cache entry removed (destroy) |
+| 1347 | Debug | Plaintext cache cleared: {Count} entries zeroed | Plaintext cache cleared on dispose |
+| 1360 | Trace | Development protector: wrapped a {Length}-byte key with key {KeyId}... | Development protector wrap |
+| 1361 | Trace | Development protector: unwrapped a key with key {KeyId} for namespa... | Development protector unwrap |
+| 1362 | Debug | Development protector: unwrap for namespace {Namespace}, purpose {P... | Development protector refused an unwrap |
+| 1400 | Debug | Rate limit: refused {Permits} permits for {Principal} over {Protoco... | Rate limit refused (principal or remote host, protocol, bucket) |
+| 1401 | Debug | Rate limit: refused {Permits} permits for {Principal} over {Protoco... | Rate limit refused: more permits than the burst |
+| 1402 | Trace | Rate limit: {Permits} permits granted to {Principal} over {Protocol} | Rate limit permit granted |
+
+#### KMIP
+
+| Event | Level | Message (start) | Meaning |
+|---|---|---|---|
+| 2101 | Debug | `KMIP request from {Remote} by {Principal}: version {Version}, {BatchCount} batch items ({Operations}), {Length} bytes` | a request was decoded |
+| 2102 | Debug | `KMIP request from {Remote} asks for protocol version {Requested}; answered with {Version}` | version downgraded within the same major version |
+| 2103 | Debug | `KMIP request from {Remote} refused: protocol version {Requested} is not supported` | unsupported version |
+| 2104 | Debug | `KMIP request from {Remote} refused before any batch item ran: {Reason}: {Message}` | invalid header, batch count mismatch, too many items, not a Request Message |
+| 2105 | Debug | `KMIP batch item {Index} ({Operation}) of {Principal} succeeded in {DurationMs} ms; object {ObjectId}` | item succeeded |
+| 2106 | Debug | `KMIP batch item {Index} ({Operation}) of {Principal} failed in {DurationMs} ms: {Reason}: {Message}` | item failed; the Result Message sent to the client |
+| 2107 | Debug | `KMIP batch of {Principal} stopped after item {Index} failed ...` | Batch Error Continuation Option Stop |
+| 2108 | Debug | `KMIP request from {Remote} answered in {DurationMs} ms: {Succeeded} of {BatchCount} batch items succeeded ...` | request done |
+| 2109 | Debug | `KMIP response to {Principal} replaced by Response Too Large ...` | response size limit |
+| 2110 | Debug | `KMIP request from {Remote} denied for all {Count} batch items: {Reason}` | rate limit, unknown client or credential refusal |
+| 2120, 2121 | Trace | `KMIP request from {Remote}: {Structure}`, `KMIP response to {Remote}: {Structure}` | TTLV tree: tag names, types, enumerations; strings and bytes as lengths only; key material and credentials never walked; bounded |
+| 2122 | Trace | `KMIP request from {Remote} ({Length} bytes) is not valid TTLV: {ErrorCode} at offset {Offset}, item {Tag}` | decode failure detail |
+| 2123, 2126 | Trace | `... field {Tag} has type {Type}, expected {Expected}` | wrong field type (inside or outside a batch item) |
+| 2124 | Trace | `KMIP batch item {Index} ({Operation}) routed to {Handler}` | routing |
+| 2125 | Trace | `KMIP ID Placeholder set to {ObjectId} by batch item {Index}` | state change |
+| 2201, 2202 | Debug | `KMIP Create of {Principal}: ...`, `KMIP Register of {Principal}: ...` | Create/Register parameters (material length only) |
+| 2203 | Debug | `KMIP Get of {ObjectId} by {Principal}: key format {KeyFormat}` | Get |
+| 2204–2206 | Debug | `KMIP Locate of {Principal}: filter ...`, `... {Total} objects match, {Returned} returned`, `... Storage Status Mask ...` | Locate filter and result |
+| 2207 | Debug | `KMIP {Operation} of {ObjectId} by {Principal}: requested ...; {Returned} of {Available} attributes returned` | Get Attributes |
+| 2208, 2209 | Debug | `KMIP {Operation} of {ObjectId} by {Principal}: attribute {Attribute} ...` | attribute changes |
+| 2210 | Debug | `KMIP Revoke of {ObjectId} by {Principal}: reason {ReasonCode} ...` | Revoke |
+| 2211 | Debug | `KMIP {Operation} of {ObjectId} by {Principal}` | Activate, Destroy, Get Attribute List |
+| 2212 | Debug | `KMIP Destroy of {ObjectId} refused: the state of the object does not allow it ...` | Destroy in the wrong state |
+| 2213, 2214 | Debug | `KMIP Query of {Principal}: ...`, `KMIP Discover Versions of {Principal}: ...` | Query, Discover Versions |
+| 2220–2222 | Trace | `KMIP {Operation}: {Count} request attributes ...`, `... attributes mapped ...`, `... attributes encoded ...` | attribute names and types, no values |
+| 3101 | Debug | `KMIP connection accepted from {Remote}; TLS handshake started ...` | accept |
+| 3102 | Debug | `KMIP TLS session with {Remote} established in {DurationMs} ms: {Protocol}, cipher suite {CipherSuite}` | handshake done |
+| 3103, 3104 | Debug | `KMIP client certificate of {Remote}: subject ..., issuer ..., thumbprint ...`, `... presented no client certificate` | client certificate |
+| 3105 | Debug | `Client certificate {Thumbprint} matches client rule {Rule} on {Criteria} ...` | which rule matched and on what |
+| 3106 | Debug | `Client certificate {Thumbprint} matches none of the {Rules} client rules. Its CN is ...` | no rule matched: what a rule could match on |
+| 3107 | Trace | `Client rule {Rule} does not match certificate {Thumbprint}: {Criteria} differ` | per-rule mismatch |
+| 3108–3110 | Debug | `Client certificate {Thumbprint} ({Subject}) chains to a trusted client root ...` / `refused: {Status} ...` | chain validation result |
+| 3111 | Debug | `KMIP connection from {Remote} as {Principal} closed ({Cause}) after {Requests} requests and {DurationMs} ms` | Cause: client-closed, unknown-client, certificate-expired, timeout, framing-error, io-error, handshake-failed, refused, error, shutdown |
+| 3112, 3113 | Debug | `KMIP header credential of {Principal} from {Remote} accepted`, `... carries a header credential, but its client rule expects none` | header credential outcome |
+| 3120, 3121 | Trace | `KMIP message {Request} of {Length} bytes read from {Remote}`, `KMIP response ... written ...` | framing and timing |
+| 3122, 3123 | Trace | `KMIP handshake slot refused for {Address} ...`, `... took a connection slot ...` | backpressure |
+| 3124 | Trace | `KMIP connection from {Remote} timed out in phase {Phase} ...` | Phase: handshake, idle, message, write |
+| 3125 | Trace | `KMIP framing error from {Remote}: {ErrorCode} at offset {Offset}` | framing detail |
+
+#### Vault API and server
+
+| Event | Level | Message (start) | Meaning |
+|---|---|---|---|
+| 4100 | Trace | `Vault request {Method} {Path} from {Remote}: query parameters ...` | request received; query parameter names only |
+| 4101 | Debug | `Vault request {Method} from {Remote} refused (400): the request path is not under {Prefix} ...` | invalid request path |
+| 4102 | Trace | `Vault probe {Operation} answered with status {Status} in {ElapsedMs} ms` | health, seal-status or leader probe |
+| 4103 | Debug | `Vault request {Method} {Path}: operation {Operation} by {Principal} completed with status {Status} in {ElapsedMs} ms` | final status and duration of every request |
+| 4104 | Trace | `Vault request carries the namespace header {VaultNamespace} ...` | X-Vault-Namespace applied |
+| 4105 | Debug | `Vault request {Method} {Path}: system endpoint {Operation} for token {TokenName}` | lookup-self or sys/mounts |
+| 4106 | Debug | `Vault request {Method} {Path} routed: operation ..., mount ... (namespace ...)` | the route that matched |
+| 4107 | Debug | `Vault request {Method} {Path} refused (403): no mount of token {TokenName} covers the path ...` | why a request got 403 |
+| 4108 | Debug | `Vault request {Method} {Path} on mount {Mount} answered {Status}: no endpoint ...` | 404/405 unsupported path or method |
+| 4109 | Debug | `Vault mount lookup of {Path} answered {Status} ...` | sys/mounts/{path} 400 or 403 |
+| 4110 | Debug | `Vault patch of {Path} refused (415) ...` | PATCH without merge-patch content type |
+| 4111 | Debug | `Vault request {Operation} by {Principal} refused with status {Status} ({Error}): {Reason}` | refusal with reason (permission, CAS, ...) |
+| 4112 | Debug | `Vault request {Operation} answered 503: the backend is unavailable ...` | backend unreachable |
+| 4113 | Debug | `Vault request {Operation} refused (400): the request body is not valid JSON` | malformed JSON |
+| 4114 | Debug | `Vault request {Operation} refused with status {Status}: the request body could not be read or exceeds ...` | body unreadable or too large |
+| 4115 | Trace | `Vault request body: {Size} bytes, top-level fields [...], {DataFields} fields in data` | body shape; data never logged |
+| 4116 | Debug | `Vault request {Operation} of {Path} on mount {Mount}: nothing found ... (404)` | why a read/list/metadata got 404 |
+| 4120 | Debug | `Vault token accepted: configured token {TokenName} ...` | which configured token matched |
+| 4121 | Debug | `Vault token refused: the request presents no token` | no token |
+| 4122 | Debug | `Vault token refused: it is not a gateway token ...` | malformed token |
+| 4123 | Debug | `Vault token refused: it matches none of the {Count} configured tokens` | unknown token |
+| 4124 | Debug | `Configured Vault token {TokenName} was skipped: its hash is not hexadecimal` | unreadable configured hash |
+| 4125 | Debug | `Vault tokens replaced: {Count} tokens ({Names})` | token list reloaded |
+| 5010 | Debug | `Reconciliation cycle started: {Count} namespaces` | cycle start |
+| 5011 | Debug | `Reconciled namespace {Namespace} in {ElapsedMs} ms: ...` | per-namespace result |
+| 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |
+| 5013 | Debug | `Namespace {Namespace} skipped by the reconciler ...` | skipped namespace |
+| 5014 | Debug | `Reconciliation cycle completed in {ElapsedMs} ms ...` | cycle end |
+| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration |
+| 5110 | Debug | `Material store backup of backend {Backend} scheduled ...` | backup schedule |
+| 5111 | Debug | `Material store backup of backend {Backend} written to {File} in {ElapsedMs} ms` | backup succeeded |
+| 5112 | Debug | `Material store backup of backend {Backend} failed at step {Step} ...` | which step failed |
+| 5113 | Trace | `Expired deleted records of backend {Backend} purged ...` | purge detail |
+| 5114 | Trace | `Old backup {File} of backend {Backend} deleted ...` | retention pruning |
+| 5210 | Debug | `Readiness check {Check} ({Component}): {Status} in {ElapsedMs} ms` | every check, every run |
+| 5211 | Debug | `Readiness checks completed in {ElapsedMs} ms ...` | run summary |
+| 5212 | Trace | `Readiness check {Check} ({Component}) detail: {Detail}` | problem detail |
+| 5213 | Trace | `Readiness checks started ...` | run start |
+| 5310 | Debug | `Effective configuration: mode {Mode} ...` | configuration summary |
+| 5311–5323 | Debug | `Metadata store ...`, `Backend ...`, `Namespace ...`, `KMIP ...`, `Vault ...`, `Health ...`, `Rate limit ...`, `Localization ...` | effective configuration, one event per item; names and identifiers only, never secrets |
+| 5324 | Debug | `Start-up health check of {Component}: {Status} in {ElapsedMs} ms` | start-up backend check |
+| 5325 | Trace | `Start-up health check of {Component} reported: {Problems}` | check detail |
+| 5326 | Debug | `The configuration was rejected after {ElapsedMs} ms with {Count} problems ...` | composer failed |
+| 5327 | Debug | `Gateway components built in {ElapsedMs} ms ...` | composer succeeded |
+| 5328 | Debug | `{Setting}: the database {Path} does not exist yet and is created` | new SQLite database |
+| 5329 | Trace | `Backend {Backend} built: store {StoreClass}, protector {ProtectorClass} ...` | component classes |
+| 5330 | Trace | `Reloadable settings built ...` | reload build |
+| 5380, 5381 | Debug | `Admin command {Command} started ...`, `... finished with exit code ...` | admin commands |
+| 6010, 6011 | Debug | `Configuration reload triggered: ...` | reload trigger (configuration, or certificate/CA file) |
+| 6012–6014 | Trace | file poll, debounce, restart fingerprint (short hash prefixes) | reload internals |
+| 6015, 6016 | Debug | `Settings that need a restart differ ... in: {Sections}` | which sections need a restart |
+| 6017, 6018 | Debug | `KMIP client rules: ... added ... removed ...`, `Vault tokens: ...` | rule and token changes (names) |
+| 6019, 6020 | Debug | `KMIP settings applied: certificate ...`, `Vault certificate applied: ...` | certificates applied |
+| 6021 | Debug | `The new {Section} settings are valid but not applied ...` | endpoint not running |
+| 6022 | Trace | `{Released} replaced certificates released ...` | certificate retirement |
+| 6023 | Debug | `Watching the configuration for changes ...` | reloader started |
+| 6024 | Debug | `Reloadable settings applied in {ElapsedMs} ms` | reload duration |
+
+#### Storage and cloud backends
+
+| Event | Level | Message (start) | Meaning |
+|---|---|---|---|
+| 7100–7102 | Debug | `Metadata schema: the database is at version ...`, `Applying metadata schema migration ...`, `... upgraded ... in {ElapsedMs} ms` | schema version and migrations |
+| 7103 | Debug | `The metadata database was busy or locked during {Statement} ...` | busy timeout ran out; the request fails as unavailable |
+| 7110–7117 | Trace | `SQL insert ...`, `SQL update-cas ...`, `SQL select ...`, `SQL query-index ...` | SQL operations by name: namespace, key, version, rows, lengths, duration; never bodies or index values |
+| 7200, 7201 | Debug | `Opening the SQLite {Store} database {Path} ...`, `... is open and its schema is ready ({ElapsedMs} ms)` | store opening |
+| 7202, 7203 | Debug | `Backing up the SQLite {Store} database ...`, `Backed up ... in {ElapsedMs} ms ({Bytes} bytes)` | backup |
+| 7204 | Debug | `The metadata database {Path} is at schema version {From}; backing it up before the upgrade ...` | pre-migration backup |
+| 7205 | Debug | `The SQLite {Store} database {Path} stayed busy or locked during {Statement} ...` | busy or locked after SQLite's retries |
+| 7206, 7207 | Debug | `Material record {Namespace}/{Id} already exists with identical/different content ...` | idempotent retry or conflict |
+| 7208–7211 | Debug | `Material record ... is scheduled for deletion ...`, `... not scheduled ...`, `... deleted immediately ...`, `Removed {Count} material records ...` | deletion decisions |
+| 7212 | Debug | `SQLite material database {Path} health check: {Status} ...` | health result |
+| 7220–7223 | Trace | `SQL insert material ...`, `SQL select material ...`, `SQL {Statement} material ...`, `SQL list material ...` | material SQL operations; payload length only |
+| 8000 | Debug | `{Service} {Operation} on {Target} succeeded (HTTP {Status}, {ElapsedMs} ms, request {RequestId})` | AWS call succeeded |
+| 8001 | Debug | `{Service} {Operation} on {Target} failed with {ErrorCode} (HTTP {Status}, ...); handled as {Handling}` | AWS error and how the gateway handles it |
+| 8002, 8003 | Debug | `... did not reach the service ...`, `... did not complete within the operation timeout ...` | network failure or deadline |
+| 8010–8022 | Debug | `Secret {Secret} ...` | Secrets Manager decisions: idempotent retry, refusals, deletion scheduling, staging labels, restore, destroyed mark, health |
+| 8030, 8031 | Debug | `KMS key {KeyId} resolved to {KeyArn} ...; unwrap accepts {Allowed}` | KEK ARN and allowed keys |
+| 8032, 8033 | Debug | `Unwrap refused without calling KMS: ...` | AllowedKeyArns check failed, or other provider / malformed |
+| 8034, 8035 | Debug | `AWS KMS health check of key {KeyId}: {Status} ...` | KMS key health |
+| 8050, 8051 | Trace | `{Service} {Operation} request: {Parameters}`, `... response: {Details}` | request and response fields; secrets and ciphertext as lengths only |
+| 8052 | Trace | `Unwrap: the wrapped key names KMS key {KeyArn}, which is allowed` | key check passed |
+| 8100–8103 | Debug | `Key Vault {Api} on {Target}: HTTP {Status} in {ElapsedMs} ms`, `... failed ...` | Azure call outcome and how it is handled |
+| 8104 | Debug | `Azure credential: {Kind} ({CredentialType}; client ID ..., tenant ID ..., certificate file ...)` | credential kind (identifiers and path only) |
+| 8110–8119 | Debug | `Secret {Secret} ...` | Key Vault secrets decisions: retry, refusals, soft delete, purge, recover, destroyed mark, health |
+| 8130–8133 | Debug | `Wrap refused ...`, `Unwrap refused ...`, `Key Vault refused {Operation} ...` | why a wrap or unwrap was refused |
+| 8134, 8135 | Debug | `Key Vault key {Key} health check: {Status} ...` | key health |
+| 8136–8138 | Debug | `Key {Key} was rotated ...`, `Key {Key} is usable again ...`, `The cache of unwrap clients ... was cleared` | key version changes |
+| 8150–8156 | Trace | `Key Vault operation ... (timeout ...)`, `Wrapped a {DekLength}-byte data key ...`, `SetSecret ...`, `GetSecret ...`, `Listed ...` | operation timing and detail; lengths only |
 
 ## Rate limiting
 

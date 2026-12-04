@@ -35,7 +35,7 @@ internal static class BackendFactory
                     errors.Add(ServerMessages.ConfigAzureCredentialDevelopmentOnly.Filled(where, c.Kind));
                 }
 
-                azureCredential = AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath);
+                azureCredential = AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath, loggers.CreateLogger(typeof(AzureCredentialFactory)));
             }
 
             return azureCredential;
