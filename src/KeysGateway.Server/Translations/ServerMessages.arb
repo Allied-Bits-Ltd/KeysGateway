@@ -100,6 +100,8 @@
   "@ConfigSingleCopyNotAcknowledged": { "placeholders": { "Setting": { "type": "String" }, "Option": { "type": "String" } } },
   "ConfigBackupDirectoryRequired": "{Setting}: {Option} is required for SqliteMaterial in Production mode.",
   "@ConfigBackupDirectoryRequired": { "placeholders": { "Setting": { "type": "String" }, "Option": { "type": "String" } } },
+  "ConfigDirectoryMissing": "{Setting}: the directory '{Directory}' does not exist. Create it before the gateway starts; the gateway does not create it.",
+  "@ConfigDirectoryMissing": { "placeholders": { "Setting": { "type": "String" }, "Directory": { "type": "String" } } },
   "ConfigBackupDirectoryIsDatabaseDirectory": "{Setting}: {Option} must not be the database's own directory.",
   "@ConfigBackupDirectoryIsDatabaseDirectory": { "placeholders": { "Setting": { "type": "String" }, "Option": { "type": "String" } } },
   "ConfigInvalidBackupSchedule": "{Setting}: {Retention} must be at least 1 and {Interval} at least one minute.",

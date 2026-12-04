@@ -121,6 +121,13 @@ internal static class BackendFactory
             return;
         }
 
+        // The database directory must exist. The backup directory itself is created by the backup service, so its parent must exist.
+        GatewayComposer.CheckParentDirectory(GatewayComposer.Setting(setting, nameof(s.Path)), s.Path, errors);
+        if (!string.IsNullOrWhiteSpace(s.BackupDirectory))
+        {
+            GatewayComposer.CheckParentDirectory(GatewayComposer.Setting(setting, nameof(s.BackupDirectory)), System.IO.Path.TrimEndingDirectorySeparator(s.BackupDirectory), errors);
+        }
+
         string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.GetFullPath(s.BackupDirectory);
         string dbDir = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(s.Path)) ?? string.Empty;
         if (production && backupDir is null)

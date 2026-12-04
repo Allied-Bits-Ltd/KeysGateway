@@ -246,6 +246,33 @@ public sealed class GatewayComposerTests : IDisposable
     }
 
     [Fact]
+    public void A_missing_data_directory_is_reported_by_the_check_for_every_sqlite_file_and_the_backup_parent()
+    {
+        string missing = Path.Combine(dir, "no-such-data");
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.MetadataStores["meta"] = new MetadataStoreConfiguration { Type = "Sqlite", Path = Path.Combine(missing, "meta.db") };
+        config.Backends["dev"] = new BackendConfiguration
+        {
+            Store = new MaterialStoreConfiguration
+            {
+                Type = "SqliteMaterial",
+                AcknowledgeSingleCopy = true,
+                Path = Path.Combine(missing, "material.db"),
+                BackupDirectory = Path.Combine(missing, "backups"),
+            },
+            Protector = new ProtectorConfiguration { Type = "Development" },
+        };
+        IReadOnlyList<string> errors = GatewayComposer.Validate(config, env.GetValueOrDefault);
+        Assert.Contains(errors, e => e.Contains("MetadataStores:meta:Path", StringComparison.Ordinal) && e.Contains(missing, StringComparison.Ordinal));
+        Assert.Contains(errors, e => e.Contains("Backends:dev:Store:Path", StringComparison.Ordinal) && e.Contains(missing, StringComparison.Ordinal));
+        Assert.Contains(errors, e => e.Contains("Backends:dev:Store:BackupDirectory", StringComparison.Ordinal) && e.Contains(missing, StringComparison.Ordinal));
+
+        // Once the data directory exists the same configuration passes; the backup directory itself need not exist.
+        Directory.CreateDirectory(missing);
+        Assert.DoesNotContain(GatewayComposer.Validate(config, env.GetValueOrDefault), e => e.Contains("does not exist", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Production_with_aws_backend_builds_without_development_components()
     {
         GatewayConfiguration config = Config("Production", "https://127.0.0.1:0");

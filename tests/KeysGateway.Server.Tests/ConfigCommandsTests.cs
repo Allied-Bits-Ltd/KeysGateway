@@ -20,6 +20,7 @@ public sealed class ConfigCommandsTests : IDisposable
     public ConfigCommandsTests()
     {
         Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(Path.Combine(dir, "data")); // the configuration check requires the data directory to exist
         using TestPki pki = TestPki.Create();
         using X509Certificate2 server = pki.IssueServer(["localhost"], [IPAddress.Loopback]);
         pki.ExportPem(dir, new Dictionary<string, X509Certificate2> { ["server"] = server });

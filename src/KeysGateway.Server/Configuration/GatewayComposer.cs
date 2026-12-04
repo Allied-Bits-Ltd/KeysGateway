@@ -339,6 +339,19 @@ internal static class GatewayComposer
     /// <returns>The path.</returns>
     internal static string Setting(params string[] parts) => string.Join(':', parts);
 
+    /// <summary>Reports a missing directory: the gateway never creates the directory of a database file.</summary>
+    /// <param name="setting">The configuration path of the setting that names the file.</param>
+    /// <param name="path">The file path (already resolved against the content root).</param>
+    /// <param name="errors">Receives the problem.</param>
+    internal static void CheckParentDirectory(string setting, string path, List<string> errors)
+    {
+        string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            errors.Add(ServerMessages.ConfigDirectoryMissing.Filled(setting, directory));
+        }
+    }
+
     private static void ValidateMetadataStore(string name, MetadataStoreConfiguration store, bool production, List<string> errors)
     {
         switch (store.Type)
@@ -354,6 +367,10 @@ internal static class GatewayComposer
                 if (string.IsNullOrWhiteSpace(store.Path))
                 {
                     errors.Add(ServerMessages.ConfigOptionRequired.Filled(Setting("MetadataStores", name), nameof(store.Path)));
+                }
+                else
+                {
+                    CheckParentDirectory(Setting("MetadataStores", name, nameof(store.Path)), store.Path, errors);
                 }
 
                 break;
