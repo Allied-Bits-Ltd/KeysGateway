@@ -43,6 +43,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     private const string StoreKind = "material";
 
     private readonly string connectionString;
+    private readonly string connectionPragmas;
     private readonly TimeProvider time;
     private readonly int busyTimeoutMilliseconds;
 
@@ -52,6 +53,9 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         Logger = logger;
         this.time = time;
         this.busyTimeoutMilliseconds = busyTimeoutMilliseconds;
+        connectionPragmas = string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"PRAGMA synchronous=FULL; PRAGMA busy_timeout={busyTimeoutMilliseconds};"); // fixed text: SQL
         connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = fullPath,
@@ -86,6 +90,11 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
 
         string fullPath = Path.GetFullPath(options.Path);
         SqlitePathGuard.EnsureLocal(fullPath);
+        if (options.BusyTimeoutMilliseconds < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.BusyTimeoutMilliseconds, SqliteStorageMessages.BusyTimeoutNegative.CurrentValue);
+        }
+
         SqliteMaterialStore store = new(fullPath, options.BusyTimeoutMilliseconds, time ?? TimeProvider.System, options.Logger);
         long start = Stopwatch.GetTimestamp();
         store.Logger.LogSqliteOpening(StoreKind, fullPath, options.BusyTimeoutMilliseconds);
@@ -339,7 +348,9 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         {
             await connection.OpenAsync(ct).ConfigureAwait(false);
             await using SqliteCommand pragmas = connection.CreateCommand();
-            pragmas.CommandText = "PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;"; // fixed text: SQL
+#pragma warning disable CA2100 // Constant pragmas; the only variable is an integer formatted by this class.
+            pragmas.CommandText = connectionPragmas;
+#pragma warning restore CA2100
             await pragmas.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             return connection;
         }

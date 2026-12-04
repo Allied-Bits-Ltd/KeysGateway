@@ -41,5 +41,6 @@ The first release will be 1.0.0.
 
 ### Changed
 
+- The SQLite material store uses the configured busy timeout; it always waited 5 seconds for a locked database.
 - `TtlvItem` accessors throw `TtlvWrongTypeException`, a new public type derived from `InvalidOperationException`
   that carries the tag and the actual and expected types. `TtlvFormatException` has a new `Tag` property.
