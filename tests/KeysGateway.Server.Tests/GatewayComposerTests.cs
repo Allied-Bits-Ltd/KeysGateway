@@ -106,6 +106,22 @@ public sealed class GatewayComposerTests : IDisposable
     }
 
     [Fact]
+    public async Task Configuration_errors_keep_their_text_and_configuration_paths()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Kmip.Port = 0;
+        config.Kmip.MaxConnections = 200000;
+        config.Namespaces["pg-a"].RootKeyCheck = "XYZ";
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.StartsWith("Invalid KeysGateway configuration:" + Environment.NewLine + "  - ", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Kmip:Port must be from 1 to 65535 (got 0).", ex.Errors);
+        Assert.Contains("Kmip:MaxConnections must be from 1 to 100000 (got 200000).", ex.Errors);
+        Assert.Contains(
+            "Namespaces:pg-a:RootKeyCheck must be the 32-character lowercase hexadecimal value the gateway logs or 'admin check' prints.",
+            ex.Errors);
+    }
+
+    [Fact]
     public async Task Https_vault_loads_its_certificate()
     {
         GatewayConfiguration config = Config("Development", "https://127.0.0.1:0");

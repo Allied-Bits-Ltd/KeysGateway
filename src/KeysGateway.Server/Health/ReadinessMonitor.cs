@@ -3,6 +3,7 @@ using System.Text.Json;
 using KeysGateway.Core.Diagnostics;
 using KeysGateway.Core.Objects;
 using KeysGateway.Health;
+using KeysGateway.Server.Translations;
 
 namespace KeysGateway.Server.Health;
 
@@ -15,7 +16,7 @@ namespace KeysGateway.Server.Health;
 /// The endpoint reports only check names and statuses. Problem details (which may name keys or vaults) go to the log,
 /// when a check changes state.
 /// </remarks>
-internal sealed partial class ReadinessMonitor : BackgroundService
+internal sealed class ReadinessMonitor : BackgroundService
 {
     private readonly NamespaceRegistry registry;
     private readonly TimeSpan interval;
@@ -62,7 +63,7 @@ internal sealed partial class ReadinessMonitor : BackgroundService
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                health = new BackendHealth(BackendHealthStatus.Degraded, component.GetType().Name, ["the health check timed out"]);
+                health = new BackendHealth(BackendHealthStatus.Degraded, component.GetType().Name, [ServerMessages.HealthCheckTimedOut.CurrentValue]);
             }
 
             // Unsafe (for example a KEK that may be deleted) is reported but still serves; Degraded means unreachable.
@@ -111,7 +112,7 @@ internal sealed partial class ReadinessMonitor : BackgroundService
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return (false, "the check timed out");
+            return (false, ServerMessages.CheckTimedOut.CurrentValue);
         }
     }
 
@@ -124,11 +125,11 @@ internal sealed partial class ReadinessMonitor : BackgroundService
         {
             if (healthy)
             {
-                LogHealthy(publicName, realName, status, detail);
+                logger.LogReadinessHealthy(Check: publicName, Component: realName, Status: status, Detail: detail);
             }
             else
             {
-                LogUnhealthy(publicName, realName, detail);
+                logger.LogReadinessUnhealthy(Check: publicName, Component: realName, Detail: detail);
             }
 
             previous[realName] = healthy;
@@ -136,10 +137,4 @@ internal sealed partial class ReadinessMonitor : BackgroundService
 
         return new ReadinessCheck(publicName, healthy ? "Healthy" : "Unhealthy");
     }
-
-    [LoggerMessage(EventId = 5201, Level = LogLevel.Information, Message = "Readiness check {Check} ({Component}): {Status} ({Detail})")]
-    private partial void LogHealthy(string check, string component, string status, string detail);
-
-    [LoggerMessage(EventId = 5202, Level = LogLevel.Error, Message = "Readiness check {Check} ({Component}) failed: {Detail}")]
-    private partial void LogUnhealthy(string check, string component, string detail);
 }

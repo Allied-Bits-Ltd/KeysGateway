@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 
 using KeysGateway.Kmip.Server;
+using KeysGateway.Server.Configuration;
+using KeysGateway.Server.Translations;
 using KeysGateway.Vault;
 
 namespace KeysGateway.Server;
@@ -40,9 +42,9 @@ internal static class CredentialCommands
             }
 
             string password = VaultTokens.Create();
-            output.WriteLine("CredentialUsername:     " + args[2]);
-            output.WriteLine("Password (give it to the client; it is not stored anywhere): " + password);
-            output.WriteLine("CredentialPasswordHash: " + KmipCredentialRequirement.Hash(pepper, args[2], password));
+            output.WriteLine(nameof(ClientRuleConfiguration.CredentialUsername) + ":     " + args[2]);
+            output.WriteLine(ServerMessages.CredentialPasswordLabel.CurrentValue + " " + password);
+            output.WriteLine(nameof(ClientRuleConfiguration.CredentialPasswordHash) + ": " + KmipCredentialRequirement.Hash(pepper, args[2], password));
             CryptographicOperations.ZeroMemory(pepper);
             return Ok;
         }
@@ -56,8 +58,12 @@ internal static class CredentialCommands
             }
 
             string token = VaultTokens.Create();
-            output.WriteLine("Token (give it to the client; it is not stored anywhere): " + token);
-            output.WriteLine("TokenHash (put this in the configuration):                " + VaultTokens.Hash(pepper, token));
+            // The values start in the same column, whatever the length of the labels.
+            string tokenLabel = ServerMessages.CredentialTokenLabel.CurrentValue;
+            string hashLabel = ServerMessages.CredentialTokenHashLabel.Filled(nameof(TokenConfiguration.TokenHash));
+            int width = Math.Max(tokenLabel.Length, hashLabel.Length) + 1;
+            output.WriteLine(tokenLabel.PadRight(width) + token);
+            output.WriteLine(hashLabel.PadRight(width) + VaultTokens.Hash(pepper, token));
             CryptographicOperations.ZeroMemory(pepper);
             return Ok;
         }
@@ -72,7 +78,7 @@ internal static class CredentialCommands
         string? value = environment(variable);
         if (string.IsNullOrEmpty(value))
         {
-            error.WriteLine($"Set {variable} to the base64 pepper first (see 'pepper create').");
+            error.WriteLine(ServerMessages.CredentialPepperNotSet.Filled(variable, CommandLines.PepperCreate));
             return false;
         }
 
@@ -82,7 +88,7 @@ internal static class CredentialCommands
         }
         catch (FormatException)
         {
-            error.WriteLine($"{variable} is not valid base64; create a pepper with 'pepper create'.");
+            error.WriteLine(ServerMessages.CredentialPepperNotBase64.Filled(variable, CommandLines.PepperCreate));
             return false;
         }
 
@@ -90,7 +96,7 @@ internal static class CredentialCommands
         {
             CryptographicOperations.ZeroMemory(pepper);
             pepper = [];
-            error.WriteLine($"The pepper in {variable} must be at least {MinPepperBytes} bytes; create one with 'pepper create'.");
+            error.WriteLine(ServerMessages.CredentialPepperTooShort.Filled(variable, MinPepperBytes, CommandLines.PepperCreate));
             return false;
         }
 

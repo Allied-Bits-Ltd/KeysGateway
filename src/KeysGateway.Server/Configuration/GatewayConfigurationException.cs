@@ -9,6 +9,7 @@ using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Protection;
+using KeysGateway.Server.Translations;
 using KeysGateway.Storage;
 using KeysGateway.Storage.Sqlite;
 using KeysGateway.Vault;
@@ -23,7 +24,7 @@ public sealed class GatewayConfigurationException : Exception
     /// <summary>Initializes a new instance of the <see cref="GatewayConfigurationException"/> class.</summary>
     /// <param name="errors">The problems.</param>
     public GatewayConfigurationException(IReadOnlyList<string> errors)
-        : base("Invalid KeysGateway configuration:" + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(e => "  - " + e)))
+        : base(ServerMessages.ConfigurationInvalid.CurrentValue + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(e => "  - " + e)))
     {
         Errors = errors;
     }

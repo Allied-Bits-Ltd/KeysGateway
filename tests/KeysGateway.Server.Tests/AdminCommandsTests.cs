@@ -38,7 +38,7 @@ public sealed class AdminCommandsTests : IDisposable
         // check: a healthy store
         (code, output, _) = await RunAsync(Config(metaPath), "check", "--deep", "--json", Path.Combine(dir, "check.json"));
         Assert.True(code == AdminCommands.Ok, output);
-        Assert.Contains("0 error(s), 0 warning(s)", output, StringComparison.Ordinal);
+        Assert.Contains("verified: 0 errors, 0 warnings", output, StringComparison.Ordinal);
         Assert.Equal("pg-a", JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(dir, "check.json"), Ct)).RootElement[0].GetProperty("Namespace").GetString());
         string originalCheck = CheckValueIn(output, "root key check value ");
         Assert.Contains("(not pinned", output, StringComparison.Ordinal);
@@ -52,7 +52,7 @@ public sealed class AdminCommandsTests : IDisposable
         string rebuilt = Path.Combine(dir, "meta-rebuilt.db");
         (code, output, string error) = await RunAsync(Pinned(Config(Path.Combine(dir, "scratch.db")), originalCheck), "rebuild-metadata", "--namespace", "pg-a", "--target", rebuilt, "--listing-delay", "0");
         Assert.True(code == AdminCommands.Ok, output + error);
-        Assert.Contains("2 object(s) and 1 KV secret(s) recovered", output, StringComparison.Ordinal);
+        Assert.Contains("2 objects and 1 KV secret recovered", output, StringComparison.Ordinal);
         string rebuiltCheck = CheckValueIn(output, "Its check value is ");
         Assert.NotEqual(originalCheck, rebuiltCheck);
 

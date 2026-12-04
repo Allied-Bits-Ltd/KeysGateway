@@ -215,7 +215,7 @@ Verifies metadata MACs, indexes, names, and the links between metadata and mater
 Output per namespace:
 
 ```text
-namespace <ns>: <n> committed, <n> provisional object(s), <n> recovered, <n> name entr(ies), <n> KV secret(s) with <n> version(s), <n> material record(s), <n> verified: <n> error(s), <n> warning(s)
+namespace <ns>: <n> committed, <n> provisional objects, <n> recovered, <n> name entries, <n> KV secrets with <n> versions, <n> material records, <n> verified: <n> errors, <n> warnings
   root key check value <check-value> (not pinned: set it as RootKeyCheck of this namespace)
   ERROR   <CODE>               <subject>  <message>
 ```
@@ -247,7 +247,7 @@ the metadata store, and follow the procedure in [operations.md](operations.md#me
 Output:
 
 ```text
-namespace <ns>: <n> object(s) and <n> KV secret(s) recovered into <new.db> from <n> material record(s) (<n> listing passes); skipped <n> destroyed and <n> pending-deletion record(s); <n> failed verification; <n> conflict(s).
+namespace <ns>: <n> objects and <n> KV secrets recovered into <new.db> from <n> material records (<n> listing passes); skipped <n> destroyed and <n> pending-deletion records; <n> failed verification; <n> conflicts.
 Report: <file> (it lists names and paths; store it like the metadata).
 Every recovered object is marked Recovered and has its creation-time state, names and groups; later changes are lost.
 The rebuild created a new namespace root key. Its check value is <check-value>: set it as Namespaces:<ns>:RootKeyCheck.

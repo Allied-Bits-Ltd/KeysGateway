@@ -1,5 +1,6 @@
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Server.Configuration;
+using KeysGateway.Server.Translations;
 using KeysGateway.Vault;
 
 using Microsoft.Extensions.Primitives;
@@ -22,7 +23,7 @@ namespace KeysGateway.Server.Reload;
 /// connections, since the chain is checked at the handshake.</item>
 /// </list>
 /// </remarks>
-internal sealed partial class ConfigurationReloader : BackgroundService
+internal sealed class ConfigurationReloader : BackgroundService
 {
     private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(1);
 
@@ -76,7 +77,7 @@ internal sealed partial class ConfigurationReloader : BackgroundService
         if (fingerprint != startupFingerprint && fingerprint != warnedFingerprint)
         {
             warnedFingerprint = fingerprint;
-            LogNeedsRestart();
+            logger.LogConfigurationNeedsRestart();
         }
 
         ReloadableSettings settings;
@@ -86,7 +87,7 @@ internal sealed partial class ConfigurationReloader : BackgroundService
         }
         catch (GatewayConfigurationException ex)
         {
-            LogInvalid(string.Join(" | ", ex.Errors));
+            logger.LogConfigurationInvalid(Problems: string.Join(" | ", ex.Errors));
             return false;
         }
 
@@ -110,7 +111,7 @@ internal sealed partial class ConfigurationReloader : BackgroundService
         catch (ArgumentException ex)
         {
             // Part of the new settings may already be live, so both the old and the new certificates stay in use.
-            LogInvalid(ex.Message);
+            logger.LogConfigurationInvalid(Problems: ex.Message);
             lock (retired)
             {
                 live.AddRange(settings.Disposables);
@@ -129,7 +130,7 @@ internal sealed partial class ConfigurationReloader : BackgroundService
 
         Retire(previous);
 
-        LogReloaded(settings.Kmip?.ClientRules.Count ?? 0, settings.VaultTokens?.Count ?? 0);
+        logger.LogConfigurationReloaded(Rules: settings.Kmip?.ClientRules.Count ?? 0, Tokens: settings.VaultTokens?.Count ?? 0);
         return true;
     }
 
@@ -217,13 +218,4 @@ internal sealed partial class ConfigurationReloader : BackgroundService
             // Shutting down.
         }
     }
-
-    [LoggerMessage(EventId = 6001, Level = LogLevel.Information, Message = "Configuration reloaded: {Rules} KMIP client rule(s), {Tokens} Vault token(s)")]
-    private partial void LogReloaded(int rules, int tokens);
-
-    [LoggerMessage(EventId = 6002, Level = LogLevel.Error, Message = "The changed configuration is invalid and was not applied; the running settings stay: {Problems}")]
-    private partial void LogInvalid(string problems);
-
-    [LoggerMessage(EventId = 6003, Level = LogLevel.Warning, Message = "The configuration changed in settings that need a restart (stores, backends, namespaces, mounts, endpoints or limits); they take effect after the next restart")]
-    private partial void LogNeedsRestart();
 }

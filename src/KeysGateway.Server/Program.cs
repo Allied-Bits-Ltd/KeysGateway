@@ -227,9 +227,7 @@ if (localizationWarning is not null)
 
 foreach (string warning in runtime.Warnings)
 {
-#pragma warning disable CA1848, CA2254 // Start-up warnings are rare, pre-formatted and contain no secrets.
-    app.Logger.LogWarning("{Warning}", warning);
-#pragma warning restore CA1848, CA2254
+    app.Logger.LogStartupWarning(warning);
 }
 
 if (config.Health.Enabled && !string.IsNullOrEmpty(config.Health.Url))
@@ -250,9 +248,7 @@ if (config.Health.Enabled && !string.IsNullOrEmpty(config.Health.Url))
 
 if (config.Health.Enabled && !healthEndpoint)
 {
-#pragma warning disable CA1848 // A single start-up message.
-    app.Logger.LogWarning("The health endpoints are not served: the Vault API is disabled and Health:Url is not set.");
-#pragma warning restore CA1848
+    app.Logger.LogHealthEndpointNotServed(GatewayComposer.Setting(nameof(GatewayConfiguration.Health), nameof(HealthConfiguration.Url)));
 }
 
 if (healthEndpoint)

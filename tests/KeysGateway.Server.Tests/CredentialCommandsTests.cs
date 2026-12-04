@@ -24,6 +24,8 @@ public sealed class CredentialCommandsTests
         string[] lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         string token = lines[0][(lines[0].LastIndexOf(' ') + 1)..];
         string hash = lines[1][(lines[1].LastIndexOf(' ') + 1)..];
+        Assert.Equal(lines[0].LastIndexOf(' '), lines[1].LastIndexOf(' ')); // the values are aligned
+        Assert.StartsWith("TokenHash (put this in the configuration):", lines[1], StringComparison.Ordinal);
         Assert.Equal(VaultTokens.Hash(pepper, token), hash);
     }
 

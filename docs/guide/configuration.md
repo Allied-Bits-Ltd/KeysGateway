@@ -166,6 +166,7 @@ without a restart.
 | `RateLimit` | object | | Per-principal rate limit. See [`RateLimit`](#ratelimit). | no |
 | `Health` | object | | Health endpoints. See [`Health`](#health). | no |
 | `Cache` | object | | Plaintext cache. See [`Cache`](#cache). | no |
+| `Localization` | object | | The language of the messages. See [`Localization`](#localization). | no |
 
 Time spans use the .NET format `[d.]hh:mm:ss`, for example `00:00:30` for 30 seconds.
 
@@ -576,6 +577,19 @@ Destroy evicts the object at once on the instance that destroyed it. Validation:
 (off) to 5 minutes."
 
 The ciphertext cache of each material store is set separately with `Backends:<name>:Store:CacheCapacity`.
+
+Reload: no.
+
+### `Localization`
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `Culture` | string | empty | The language of logs, errors, health problems, configuration errors and command output, for example `de` or `de-AT`. Empty means English. |
+| `LocalizeProtocolMessages` | bool | `false` | Also translate the descriptive texts sent to clients (KMIP Result Messages, the gateway's own Vault error descriptions). Off: clients receive English. |
+
+Protocol strings that clients match on, codes, event IDs and configuration paths are never translated. An invalid culture,
+or one without a translation, is logged as a warning (event 5301) and the messages stay in English. The `admin`,
+`token`, `pepper` and `kmip-credential` commands read the same setting. See [Localization](localization.md).
 
 Reload: no.
 

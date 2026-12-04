@@ -7,6 +7,7 @@ using KeysGateway.Core.Admin;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Server.Configuration;
+using KeysGateway.Server.Translations;
 using KeysGateway.Storage;
 using KeysGateway.Storage.Sqlite;
 
@@ -27,27 +28,8 @@ internal static class AdminCommands
     public const int Usage = 2;
     public const int Review = 3;
 
-    public const string Help = """
-        Administration commands (offline; they read the server's configuration):
-
-          admin backup --out <directory>
-              Online backup of every SQLite metadata store and SQLite material store. Cloud material stores rely on the
-              backend's own backup and replication. Restore by stopping the gateway and copying a backup file over the
-              database file (remove its -wal and -shm files first).
-
-          admin check [--namespace <ns>]... [--deep] [--json <file>]
-              Verifies metadata MACs, indexes and the links between metadata and material. --deep also decrypts every
-              live material record (needs KEK unwrap rights; one unwrap per record).
-
-          admin rebuild-metadata --namespace <ns> --target <new.db> [--report <file>] [--listing-delay <seconds>] [--passes <n>]
-              Last resort after losing the metadata store: re-creates the namespace's metadata from the material records
-              into a new, empty SQLite file. Review the report, then point MetadataStores:<name>:Path at the new file.
-
-          Configuration overrides can be given as --KeysGateway:<key> <value>, and --contentRoot <dir> selects the
-          directory that holds appsettings.json.
-
-        Exit codes: 0 ok; 1 failed or errors found; 2 usage/configuration error; 3 done, but review the result.
-        """;
+    /// <summary>Gets the usage text of the admin commands.</summary>
+    public static string Help => ServerMessages.AdminHelp.CurrentValue.ReplaceLineEndings();
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -81,12 +63,12 @@ internal static class AdminCommands
                 "backup" => ["--out"],
                 "check" => ["--namespace", "--json", "--deep"],
                 "rebuild-metadata" => ["--namespace", "--target", "--report", "--listing-delay", "--passes"],
-                _ => throw new AdminUsageException($"Unknown admin command '{args[0]}'."),
+                _ => throw new AdminUsageException(ServerMessages.AdminUnknownCommand.Filled(args[0])),
             });
         }
         catch (AdminUsageException ex)
         {
-            await error.WriteLineAsync(ex.Message + Environment.NewLine + "Run 'admin help' for usage.").ConfigureAwait(false);
+            await error.WriteLineAsync(ex.Message + Environment.NewLine + ServerMessages.AdminRunHelp.Filled(CommandLines.AdminHelp)).ConfigureAwait(false);
             return Usage;
         }
 
@@ -135,11 +117,11 @@ internal static class AdminCommands
         {
             if (store is SqliteMetadataStore sqlite)
             {
-                failures += await TryBackupAsync($"metadata store '{name}'", Path.Combine(directory, $"admin-metadata-{name}-{stamp}.db"), sqlite.BackupToAsync, output, error, ct).ConfigureAwait(false);
+                failures += await TryBackupAsync(ServerMessages.AdminMetadataStore.Filled(name), Path.Combine(directory, $"admin-metadata-{name}-{stamp}.db"), sqlite.BackupToAsync, output, error, ct).ConfigureAwait(false);
             }
             else
             {
-                await output.WriteLineAsync($"metadata store '{name}': {Describe(store)}, not backed up by this command").ConfigureAwait(false);
+                await output.WriteLineAsync(ServerMessages.AdminNotBackedUp.Filled(ServerMessages.AdminMetadataStore.Filled(name), Describe(store))).ConfigureAwait(false);
             }
         }
 
@@ -147,11 +129,11 @@ internal static class AdminCommands
         {
             if ((store is Core.Storage.CachingMaterialStore cached ? cached.Inner : store) is SqliteMaterialStore sqlite)
             {
-                failures += await TryBackupAsync($"material store of backend '{name}'", Path.Combine(directory, $"admin-material-{name}-{stamp}.db"), sqlite.BackupToAsync, output, error, ct).ConfigureAwait(false);
+                failures += await TryBackupAsync(ServerMessages.AdminMaterialStore.Filled(name), Path.Combine(directory, $"admin-material-{name}-{stamp}.db"), sqlite.BackupToAsync, output, error, ct).ConfigureAwait(false);
             }
             else
             {
-                await output.WriteLineAsync($"material store of backend '{name}': {Describe(store)}, relies on the backend's own backup and replication").ConfigureAwait(false);
+                await output.WriteLineAsync(ServerMessages.AdminBackendBackup.Filled(ServerMessages.AdminMaterialStore.Filled(name), Describe(store))).ConfigureAwait(false);
             }
         }
 
@@ -163,12 +145,12 @@ internal static class AdminCommands
         try
         {
             await backup(file, ct).ConfigureAwait(false);
-            await output.WriteLineAsync($"{what}: backed up to {file}").ConfigureAwait(false);
+            await output.WriteLineAsync(ServerMessages.AdminBackedUp.Filled(what, file)).ConfigureAwait(false);
             return 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or StorageUnavailableException or Microsoft.Data.Sqlite.SqliteException)
         {
-            await error.WriteLineAsync($"{what}: backup failed: {ex.Message}").ConfigureAwait(false);
+            await error.WriteLineAsync(ServerMessages.AdminBackupFailed.Filled(what, ex.Message)).ConfigureAwait(false);
             return 1;
         }
     }
@@ -184,14 +166,19 @@ internal static class AdminCommands
         {
             ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(ns, options.Flag("--deep"), ct).ConfigureAwait(false);
             reports.Add(report);
-            await output.WriteLineAsync(
-                $"namespace {ns.Id.Value}: {(report.Objects.Count == 0 ? "0" : string.Join(", ", report.Objects.OrderBy(o => o.Key, StringComparer.Ordinal).Select(o => $"{o.Value} {o.Key.ToLowerInvariant()}")))} object(s), "
-                + $"{report.RecoveredObjects} recovered, {report.NameEntries} name entr(ies), {report.KvContainers} KV secret(s) with {report.KvVersions} version(s), "
-                + $"{report.MaterialRecords} material record(s){(report.Deep ? $", {report.MaterialVerified} verified" : string.Empty)}: "
-                + $"{report.Errors} error(s), {report.Warnings} warning(s)").ConfigureAwait(false);
+            string objects = report.Objects.Count == 0 ? "0" : string.Join(", ", report.Objects.OrderBy(o => o.Key, StringComparer.Ordinal).Select(o => $"{o.Value} {o.Key.ToLowerInvariant()}"));
+            int objectCount = report.Objects.Values.Sum();
+            await output.WriteLineAsync(report.Deep
+                ? ServerMessages.AdminCheckSummaryDeep.Filled(
+                    ns.Id.Value, objects, objectCount, report.RecoveredObjects, report.NameEntries, report.KvContainers, report.KvVersions, report.MaterialRecords, report.MaterialVerified, report.Errors, report.Warnings)
+                : ServerMessages.AdminCheckSummary.Filled(
+                    ns.Id.Value, objects, objectCount, report.RecoveredObjects, report.NameEntries, report.KvContainers, report.KvVersions, report.MaterialRecords, report.Errors, report.Warnings)).ConfigureAwait(false);
             if (report.RootKeyCheck is { } check)
             {
-                await output.WriteLineAsync($"  root key check value {check}{(ns.Options.RootKeyCheck is null ? " (not pinned: set it as RootKeyCheck of this namespace)" : " (pinned)")}").ConfigureAwait(false);
+                string line = ns.Options.RootKeyCheck is null
+                    ? ServerMessages.AdminRootKeyCheckNotPinned.Filled(check, nameof(NamespaceConfiguration.RootKeyCheck))
+                    : ServerMessages.AdminRootKeyCheckPinned.Filled(check);
+                await output.WriteLineAsync("  " + line).ConfigureAwait(false);
             }
 
             foreach (ConsistencyFinding f in report.Findings)
@@ -207,7 +194,7 @@ internal static class AdminCommands
 
         if (reports.Any(r => r.Errors > 0))
         {
-            await error.WriteLineAsync("Consistency errors found.").ConfigureAwait(false);
+            await error.WriteLineAsync(ServerMessages.AdminConsistencyErrors.CurrentValue).ConfigureAwait(false);
             return Failed;
         }
 
@@ -221,12 +208,12 @@ internal static class AdminCommands
         StringComparison pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (runtime.MetadataStores.Values.OfType<SqliteMetadataStore>().Any(s => string.Equals(s.DatabasePath, target, pathComparison)))
         {
-            throw new AdminUsageException("The target is a configured metadata store; rebuild into a new file.");
+            throw new AdminUsageException(ServerMessages.AdminTargetIsConfiguredStore.CurrentValue);
         }
 
         if (File.Exists(target) && new FileInfo(target).Length > 0)
         {
-            throw new AdminUsageException($"The target file '{target}' already exists; rebuild into a new file.");
+            throw new AdminUsageException(ServerMessages.AdminTargetExists.Filled(target));
         }
 
         MetadataRebuilder rebuilder = new(TimeProvider.System, loggers.CreateLogger("KeysGateway.Admin.Rebuild"))
@@ -243,21 +230,20 @@ internal static class AdminCommands
         }
         catch (Exception ex) when (ex is InvalidOperationException or GatewayException or StorageUnavailableException)
         {
-            await error.WriteLineAsync($"The rebuild failed: {ex.Message}").ConfigureAwait(false);
+            await error.WriteLineAsync(ServerMessages.AdminRebuildFailed.Filled(ex.Message)).ConfigureAwait(false);
             return Failed;
         }
 
         string reportPath = Path.GetFullPath(options.Single("--report") ?? target + ".rebuild-report.json");
         await WriteReportAsync(runtime, reportPath, JsonSerializer.Serialize(report, Json), ct).ConfigureAwait(false);
-        await output.WriteLineAsync(
-            $"namespace {ns.Id.Value}: {report.Objects.Count} object(s) and {report.KvSecrets.Count} KV secret(s) recovered into {target} "
-            + $"from {report.MaterialRecords} material record(s) ({report.ListingPasses} listing passes); "
-            + $"skipped {report.SkippedDestroyed.Count} destroyed and {report.SkippedPendingDeletion.Count} pending-deletion record(s); "
-            + $"{report.FailedVerification.Count} failed verification; {report.Conflicts.Count} conflict(s).").ConfigureAwait(false);
-        await output.WriteLineAsync($"Report: {reportPath} (it lists names and paths; store it like the metadata).").ConfigureAwait(false);
-        await output.WriteLineAsync("Every recovered object is marked Recovered and has its creation-time state, names and groups; later changes are lost.").ConfigureAwait(false);
-        await output.WriteLineAsync($"The rebuild created a new namespace root key. Its check value is {report.RootKeyCheck}: set it as Namespaces:{ns.Id.Value}:RootKeyCheck.").ConfigureAwait(false);
-        await output.WriteLineAsync("Next: review the report, run 'admin check' with MetadataStores:<name>:Path pointing at the new file, then switch the gateway to it.").ConfigureAwait(false);
+        await output.WriteLineAsync(ServerMessages.AdminRebuildSummary.Filled(
+            ns.Id.Value, report.Objects.Count, report.KvSecrets.Count, target, report.MaterialRecords, report.ListingPasses, report.SkippedDestroyed.Count, report.SkippedPendingDeletion.Count, report.FailedVerification.Count, report.Conflicts.Count)).ConfigureAwait(false);
+        await output.WriteLineAsync(ServerMessages.AdminRebuildReport.Filled(reportPath)).ConfigureAwait(false);
+        await output.WriteLineAsync(ServerMessages.AdminRebuildRecoveredState.CurrentValue).ConfigureAwait(false);
+        await output.WriteLineAsync(ServerMessages.AdminRebuildNewRootKey.Filled(
+            report.RootKeyCheck, GatewayComposer.Setting(nameof(GatewayConfiguration.Namespaces), ns.Id.Value, nameof(NamespaceConfiguration.RootKeyCheck)))).ConfigureAwait(false);
+        await output.WriteLineAsync(ServerMessages.AdminRebuildNext.Filled(
+            CommandLines.AdminCheck, GatewayComposer.Setting(nameof(GatewayConfiguration.MetadataStores), "<name>", nameof(MetadataStoreConfiguration.Path)))).ConfigureAwait(false);
         return report.FailedVerification.Count + report.Conflicts.Count == 0 ? Ok : Review;
     }
 
@@ -270,7 +256,7 @@ internal static class AdminCommands
             .Concat(runtime.MaterialStores.Values.Select(s => s is Core.Storage.CachingMaterialStore cached ? cached.Inner : s).OfType<SqliteMaterialStore>().Select(s => s.DatabasePath));
         if (stores.Any(s => full.StartsWith(s, comparison)))
         {
-            throw new AdminUsageException($"Refusing to write a report over a configured database: {full}");
+            throw new AdminUsageException(ServerMessages.AdminReportOverDatabase.Filled(full));
         }
 
         try
@@ -279,18 +265,18 @@ internal static class AdminCommands
         }
         catch (IOException ex) when (File.Exists(full))
         {
-            throw new AdminUsageException($"The report file already exists: {full}", ex);
+            throw new AdminUsageException(ServerMessages.AdminReportExists.Filled(full), ex);
         }
     }
 
     private static GatewayNamespace Namespace(GatewayRuntime runtime, string id)
         => NamespaceId.TryParse(id, out NamespaceId nsId) && runtime.Registry.Namespaces.FirstOrDefault(n => n.Id == nsId) is { } ns
             ? ns
-            : throw new AdminUsageException($"Namespace '{id}' is not configured.");
+            : throw new AdminUsageException(ServerMessages.AdminNamespaceNotConfigured.Filled(id));
 
     private static string Describe(object store) => store switch
     {
-        InMemoryMetadataStore or InMemoryMaterialStore => "in memory (development only)",
+        InMemoryMetadataStore or InMemoryMaterialStore => ServerMessages.AdminInMemoryStore.CurrentValue,
         Core.Storage.CachingMaterialStore c => Describe(c.Inner),
         IMaterialStore m => m.Capabilities.ProviderName,
         IMetadataStore m => m.Capabilities.ProviderName,
@@ -311,7 +297,7 @@ internal static class AdminCommands
                 string name = e.Current;
                 if (!allowed.Contains(name, StringComparer.Ordinal))
                 {
-                    throw new AdminUsageException($"Unknown option '{name}'.");
+                    throw new AdminUsageException(ServerMessages.AdminUnknownOption.Filled(name));
                 }
 
                 if (name == "--deep")
@@ -322,7 +308,7 @@ internal static class AdminCommands
 
                 if (!e.MoveNext())
                 {
-                    throw new AdminUsageException($"Option '{name}' needs a value.");
+                    throw new AdminUsageException(ServerMessages.AdminOptionNeedsValue.Filled(name));
                 }
 
                 if (!options.values.TryGetValue(name, out List<string>? list))
@@ -337,10 +323,10 @@ internal static class AdminCommands
             return options;
         }
 
-        public string Required(string name) => Single(name) ?? throw new AdminUsageException($"Option '{name}' is required.");
+        public string Required(string name) => Single(name) ?? throw new AdminUsageException(ServerMessages.AdminOptionRequired.Filled(name));
 
         public string? Single(string name) => values.TryGetValue(name, out List<string>? list)
-            ? list.Count == 1 ? list[0] : throw new AdminUsageException($"Option '{name}' is given more than once.")
+            ? list.Count == 1 ? list[0] : throw new AdminUsageException(ServerMessages.AdminOptionRepeated.Filled(name))
             : null;
 
         public List<string> All(string name) => values.TryGetValue(name, out List<string>? list) ? list : [];
@@ -356,7 +342,7 @@ internal static class AdminCommands
 
             return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int value) && value >= min && value <= max
                 ? value
-                : throw new AdminUsageException($"Option '{name}' must be a whole number from {min} to {max}.");
+                : throw new AdminUsageException(ServerMessages.AdminOptionNotNumber.Filled(name, min, max));
         }
     }
 

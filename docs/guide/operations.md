@@ -133,6 +133,9 @@ service manager it integrates with the service manager's logging.
 | 5101 | Information | `Material database backed up to {File}` | none |
 | 5102 | Error | `Backup of the material database {Database} FAILED ({Error}); it holds the only copy of the keys` | fix at once |
 | 5201, 5202 | Information, Error | `Readiness check {Check} ({Component}) ...` | see readiness |
+| 5301 | Warning | `KeysGateway:Localization:Culture: ...; the messages are in English.` | fix `Localization:Culture` |
+| 5302 | Warning | `{Warning}`: a start-up warning of the configuration (new empty SQLite database, plaintext cache on, unsafe or unreachable backend) | read the warning |
+| 5303 | Warning | `The health endpoints are not served: the Vault API is disabled and Health:Url is not set.` | set `Health:Url` or disable `Health` |
 | 6001 | Information | `Configuration reloaded: ...` | reload applied |
 | 6002 | Error | `The changed configuration is invalid and was not applied; the running settings stay: {Problems}` | fix the configuration |
 | 6003 | Warning | `The configuration changed in settings that need a restart ...` | restart when convenient |

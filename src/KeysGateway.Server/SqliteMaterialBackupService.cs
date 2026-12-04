@@ -1,6 +1,7 @@
 using System.Globalization;
 
 using KeysGateway.Server.Configuration;
+using KeysGateway.Server.Translations;
 
 namespace KeysGateway.Server;
 
@@ -8,7 +9,7 @@ namespace KeysGateway.Server;
 /// Backs up SQLite material stores on a schedule, keeps a bounded number of copies, and expires deleted records
 /// (the store holds the only copy of the keys). A backup failure is logged as an error on every attempt; the age of the last good backup is logged too.
 /// </summary>
-internal sealed partial class SqliteMaterialBackupService : BackgroundService
+internal sealed class SqliteMaterialBackupService : BackgroundService
 {
     private readonly IReadOnlyList<SqliteMaterialBackup> backups;
     private readonly ILogger<SqliteMaterialBackupService> logger;
@@ -53,19 +54,13 @@ internal sealed partial class SqliteMaterialBackupService : BackgroundService
             {
                 await backup.Store.PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
                 string file = await BackupOnceAsync(backup, DateTimeOffset.UtcNow, stoppingToken).ConfigureAwait(false);
-                LogBackedUp(file);
+                logger.LogMaterialBackedUp(File: file);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
             {
-                LogBackupFailed(backup.Store.DatabasePath, ex.GetType().Name);
+                logger.LogMaterialBackupFailed(Database: backup.Store.DatabasePath, Error: ex.GetType().Name);
             }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
     }
-
-    [LoggerMessage(EventId = 5101, Level = LogLevel.Information, Message = "Material database backed up to {File}")]
-    private partial void LogBackedUp(string file);
-
-    [LoggerMessage(EventId = 5102, Level = LogLevel.Error, Message = "Backup of the material database {Database} FAILED ({Error}); it holds the only copy of the keys")]
-    private partial void LogBackupFailed(string database, string error);
 }

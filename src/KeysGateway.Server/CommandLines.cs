@@ -1,0 +1,10 @@
+namespace KeysGateway.Server;
+
+/// <summary>The command lines that messages quote. They are typed as they are, whatever the language of the messages.</summary>
+internal static class CommandLines
+{
+    public const string AdminCheck = "admin check"; // fixed text: a command line
+    public const string AdminHelp = "admin help"; // fixed text: a command line
+    public const string PepperCreate = "pepper create"; // fixed text: a command line
+    public const string TokenCreate = "token create"; // fixed text: a command line
+}

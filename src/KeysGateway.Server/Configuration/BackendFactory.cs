@@ -6,6 +6,7 @@ using KeysGateway.Core.Protection;
 using KeysGateway.Core.Storage;
 using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Protection;
+using KeysGateway.Server.Translations;
 using KeysGateway.Storage;
 using KeysGateway.Storage.Sqlite;
 
@@ -31,7 +32,7 @@ internal static class BackendFactory
                 AzureCredentialConfiguration c = backend.AzureCredential;
                 if (production && !AzureCredentialFactory.IsProductionAllowed(c.Kind))
                 {
-                    errors.Add($"{where}: the Azure credential kind '{c.Kind}' is for development only; use ManagedIdentity, WorkloadIdentity or ClientCertificate.");
+                    errors.Add(ServerMessages.ConfigAzureCredentialDevelopmentOnly.Filled(where, c.Kind));
                 }
 
                 azureCredential = AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath);
@@ -49,7 +50,7 @@ internal static class BackendFactory
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException or IOException or UnauthorizedAccessException)
         {
-            errors.Add($"{where}:Store: {ex.Message}");
+            errors.Add(ServerMessages.ConfigProblem.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), ex.Message));
         }
 
         if (store is IDisposable disposableStore)
@@ -69,7 +70,7 @@ internal static class BackendFactory
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException)
         {
-            errors.Add($"{where}:Protector: {ex.Message}");
+            errors.Add(ServerMessages.ConfigProblem.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), ex.Message));
         }
 
         if (protector is IDisposable disposableProtector)
@@ -79,7 +80,7 @@ internal static class BackendFactory
 
         if (production && protector is not null && !protector.Capabilities.IsProductionGrade)
         {
-            errors.Add($"{where}: the protector '{protector.Capabilities.ProviderName}' is not production grade.");
+            errors.Add(ServerMessages.ConfigProtectorNotProductionGrade.Filled(where, protector.Capabilities.ProviderName));
         }
 
         return (store, protector);
@@ -90,13 +91,13 @@ internal static class BackendFactory
     {
         if (!s.AcknowledgeSingleCopy)
         {
-            errors.Add($"{where}:Store: SqliteMaterial keeps the only copy of the key material; set AcknowledgeSingleCopy to true to confirm.");
+            errors.Add(ServerMessages.ConfigSingleCopyNotAcknowledged.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.AcknowledgeSingleCopy)));
             return null;
         }
 
         if (string.IsNullOrWhiteSpace(s.Path))
         {
-            errors.Add($"{where}:Store: Path is required.");
+            errors.Add(ServerMessages.ConfigOptionRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.Path)));
             return null;
         }
 
@@ -104,19 +105,19 @@ internal static class BackendFactory
         string dbDir = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(s.Path)) ?? string.Empty;
         if (production && backupDir is null)
         {
-            errors.Add($"{where}:Store: BackupDirectory is required for SqliteMaterial in Production mode.");
+            errors.Add(ServerMessages.ConfigBackupDirectoryRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.BackupDirectory)));
             return null;
         }
 
         if (backupDir is not null && string.Equals(backupDir.TrimEnd('/', '\\'), dbDir.TrimEnd('/', '\\'), StringComparison.OrdinalIgnoreCase))
         {
-            errors.Add($"{where}:Store: BackupDirectory must not be the database's own directory.");
+            errors.Add(ServerMessages.ConfigBackupDirectoryIsDatabaseDirectory.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.BackupDirectory)));
             return null;
         }
 
         if (s.BackupRetention < 1 || s.BackupInterval < TimeSpan.FromMinutes(1))
         {
-            errors.Add($"{where}:Store: BackupRetention must be at least 1 and BackupInterval at least one minute.");
+            errors.Add(ServerMessages.ConfigInvalidBackupSchedule.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.BackupRetention), nameof(s.BackupInterval)));
             return null;
         }
 
@@ -137,14 +138,14 @@ internal static class BackendFactory
             case "InMemory":
                 if (production)
                 {
-                    errors.Add($"{where}: the InMemory material store is for development only.");
+                    errors.Add(ServerMessages.ConfigInMemoryMaterialStore.Filled(where));
                 }
 
                 return new InMemoryMaterialStore();
             case "AwsSecretsManager":
                 if (string.IsNullOrWhiteSpace(s.Region))
                 {
-                    errors.Add($"{where}:Store: Region is required.");
+                    errors.Add(ServerMessages.ConfigOptionRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.Region)));
                     return null;
                 }
 
@@ -157,13 +158,13 @@ internal static class BackendFactory
             case "AzureKeyVaultSecrets":
                 if (!Uri.TryCreate(s.VaultUri, UriKind.Absolute, out Uri? vault) || vault.Scheme != Uri.UriSchemeHttps)
                 {
-                    errors.Add($"{where}:Store: VaultUri must be an https URI.");
+                    errors.Add(ServerMessages.ConfigVaultUriNotHttps.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.VaultUri)));
                     return null;
                 }
 
                 return new AzureKeyVaultSecretsMaterialStore(new AzureKeyVaultSecretsStoreOptions { VaultUri = vault, Prefix = s.Prefix ?? "kg" }, azureCredential());
             default:
-                errors.Add($"{where}:Store: unknown type '{s.Type}'.");
+                errors.Add(ServerMessages.ConfigUnknownType.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), s.Type));
                 return null;
         }
     }
@@ -181,7 +182,7 @@ internal static class BackendFactory
         string? b64 = environment(variable);
         if (string.IsNullOrEmpty(b64))
         {
-            errors.Add($"{where}:Protector: the development key environment variable '{variable}' is not set.");
+            errors.Add(ServerMessages.ConfigDevelopmentKeyNotSet.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), variable));
             return null;
         }
 
@@ -190,7 +191,7 @@ internal static class BackendFactory
         {
             if (!Convert.TryFromBase64String(b64, key, out int length) || length != 32)
             {
-                errors.Add($"{where}:Protector: the development key in '{variable}' must be 32 bytes, base64-encoded.");
+                errors.Add(ServerMessages.ConfigDevelopmentKeyInvalid.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), variable));
                 return null;
             }
 
@@ -211,20 +212,20 @@ internal static class BackendFactory
             case "Development":
                 if (production)
                 {
-                    errors.Add($"{where}: the Development protector is not production grade and is refused in Production mode.");
+                    errors.Add(ServerMessages.ConfigDevelopmentProtectorRefused.Filled(where));
                 }
 
                 return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors);
             case "AwsKms":
                 if (string.IsNullOrWhiteSpace(p.Region) || string.IsNullOrWhiteSpace(p.KeyId))
                 {
-                    errors.Add($"{where}:Protector: Region and KeyId are required.");
+                    errors.Add(ServerMessages.ConfigTwoOptionsRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), nameof(p.Region), nameof(p.KeyId)));
                     return null;
                 }
 
                 if (p.AllowedKeyArns.Any(a => !a.StartsWith("arn:", StringComparison.Ordinal) || !a.Contains(":key/", StringComparison.Ordinal)))
                 {
-                    errors.Add($"{where}:Protector: AllowedKeyArns must contain full KMS key ARNs (arn:...:key/...), not aliases or key ids.");
+                    errors.Add(ServerMessages.ConfigKeyArnsNotFull.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), nameof(p.AllowedKeyArns)));
                     return null;
                 }
 
@@ -232,7 +233,7 @@ internal static class BackendFactory
             case "AzureKeyVaultKey":
                 if (!Uri.TryCreate(p.KeyId, UriKind.Absolute, out Uri? keyId) || keyId.Scheme != Uri.UriSchemeHttps)
                 {
-                    errors.Add($"{where}:Protector: KeyId must be the https URI of a Key Vault key.");
+                    errors.Add(ServerMessages.ConfigKeyIdNotKeyVaultUri.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), nameof(p.KeyId)));
                     return null;
                 }
 
@@ -240,7 +241,7 @@ internal static class BackendFactory
                     new AzureKeyVaultKeyProtectorOptions { KeyId = keyId, Algorithm = p.Algorithm ?? "RSA-OAEP-256" },
                     azureCredential());
             default:
-                errors.Add($"{where}:Protector: unknown type '{p.Type}'.");
+                errors.Add(ServerMessages.ConfigUnknownType.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), p.Type));
                 return null;
         }
     }

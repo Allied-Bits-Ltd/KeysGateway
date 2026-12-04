@@ -12,6 +12,7 @@ using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Health;
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Protection;
+using KeysGateway.Server.Translations;
 using KeysGateway.Storage;
 using KeysGateway.Storage.Sqlite;
 using KeysGateway.Vault;
@@ -24,6 +25,9 @@ namespace KeysGateway.Server.Configuration;
 /// </summary>
 internal static class GatewayComposer
 {
+    private const string Kmip = nameof(GatewayConfiguration.Kmip);
+    private const string Vault = nameof(GatewayConfiguration.Vault);
+
     public static async Task<GatewayRuntime> BuildAsync(GatewayConfiguration config, Func<string, string?> environment, CancellationToken ct, bool checkHealth = true)
     {
         List<string> errors = [];
@@ -31,7 +35,7 @@ internal static class GatewayComposer
         bool production = config.IsProduction;
 
         Dictionary<string, IMetadataStore> metadataStores = new(StringComparer.Ordinal);
-        List<string> created = [];
+        List<(string Setting, string Path)> created = [];
         foreach ((string name, MetadataStoreConfiguration store) in config.MetadataStores)
         {
             switch (store.Type)
@@ -39,7 +43,7 @@ internal static class GatewayComposer
                 case "InMemory":
                     if (production)
                     {
-                        errors.Add($"MetadataStores:{name}: the InMemory store is for development only.");
+                        errors.Add(ServerMessages.ConfigInMemoryMetadataStore.Filled(Setting("MetadataStores", name)));
                     }
 
                     metadataStores[name] = new InMemoryMetadataStore();
@@ -49,7 +53,7 @@ internal static class GatewayComposer
                     {
                         if (!File.Exists(Path.GetFullPath(store.Path)))
                         {
-                            created.Add($"MetadataStores:{name} ({store.Path})");
+                            created.Add((Setting("MetadataStores", name), store.Path));
                         }
 
                         SqliteMetadataStore sqlite = await SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = store.Path }, ct).ConfigureAwait(false);
@@ -58,15 +62,15 @@ internal static class GatewayComposer
                     }
                     catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
                     {
-                        errors.Add($"MetadataStores:{name}: cannot open the SQLite database: {ex.Message}");
+                        errors.Add(ServerMessages.ConfigCannotOpenSqlite.Filled(Setting("MetadataStores", name), ex.Message));
                     }
 
                     break;
                 case "Sqlite":
-                    errors.Add($"MetadataStores:{name}: Path is required.");
+                    errors.Add(ServerMessages.ConfigOptionRequired.Filled(Setting("MetadataStores", name), nameof(store.Path)));
                     break;
                 default:
-                    errors.Add($"MetadataStores:{name}: unknown type '{store.Type}'.");
+                    errors.Add(ServerMessages.ConfigUnknownType.Filled(Setting("MetadataStores", name), store.Type));
                     break;
             }
         }
@@ -77,7 +81,7 @@ internal static class GatewayComposer
         {
             if (backend.Store.Type == "SqliteMaterial" && !string.IsNullOrWhiteSpace(backend.Store.Path) && !File.Exists(Path.GetFullPath(backend.Store.Path)))
             {
-                created.Add($"Backends:{name} ({backend.Store.Path})");
+                created.Add((Setting("Backends", name), backend.Store.Path));
             }
 
             (IMaterialStore? store, IKeyProtector? protector) = await BackendFactory.BuildAsync(name, backend, production, environment, errors, disposables, backups, ct).ConfigureAwait(false);
@@ -92,23 +96,23 @@ internal static class GatewayComposer
         {
             if (!NamespaceId.TryParse(id, out NamespaceId nsId))
             {
-                errors.Add($"Namespaces:{id}: invalid namespace identifier (lowercase letters, digits and single hyphens, 1-63 characters).");
+                errors.Add(ServerMessages.ConfigInvalidNamespaceId.Filled(Setting("Namespaces", id)));
                 continue;
             }
 
             if (!backends.TryGetValue(ns.Backend, out (IMaterialStore Store, IKeyProtector Protector) backend))
             {
-                errors.Add($"Namespaces:{id}: unknown or invalid backend '{ns.Backend}'.");
+                errors.Add(ServerMessages.ConfigUnknownBackend.Filled(Setting("Namespaces", id), ns.Backend));
                 continue;
             }
 
             if (!metadataStores.TryGetValue(ns.MetadataStore, out IMetadataStore? meta))
             {
-                errors.Add($"Namespaces:{id}: unknown or invalid metadata store '{ns.MetadataStore}'.");
+                errors.Add(ServerMessages.ConfigUnknownMetadataStore.Filled(Setting("Namespaces", id), ns.MetadataStore));
                 continue;
             }
 
-            DestroyPolicy? policy = ParseDestroyPolicy(ns.DestroyPolicy, $"Namespaces:{id}:DestroyPolicy", errors);
+            DestroyPolicy? policy = ParseDestroyPolicy(ns.DestroyPolicy, Setting("Namespaces", id, nameof(ns.DestroyPolicy)), errors);
             if (policy is null)
             {
                 continue;
@@ -118,7 +122,7 @@ internal static class GatewayComposer
             if (rootKeyCheck is not null
                 && (rootKeyCheck.Length != KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength || !rootKeyCheck.All(c => char.IsAsciiHexDigitLower(c) || char.IsAsciiDigit(c))))
             {
-                errors.Add($"Namespaces:{id}:RootKeyCheck must be the {KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength}-character lowercase hexadecimal value the gateway logs or 'admin check' prints.");
+                errors.Add(ServerMessages.ConfigInvalidRootKeyCheck.Filled(Setting("Namespaces", id, nameof(ns.RootKeyCheck)), KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength, CommandLines.AdminCheck));
                 continue;
             }
 
@@ -138,7 +142,7 @@ internal static class GatewayComposer
         KeysGateway.Core.Diagnostics.PrincipalRateLimiter? rateLimiter = null;
         if (config.RateLimit.PermitsPerSecond < 0 || (config.RateLimit.PermitsPerSecond > 0 && config.RateLimit.Burst < config.RateLimit.PermitsPerSecond))
         {
-            errors.Add("RateLimit: PermitsPerSecond must be 0 (off) or more, and Burst at least PermitsPerSecond.");
+            errors.Add(ServerMessages.ConfigInvalidRateLimit.Filled(nameof(config.RateLimit), nameof(config.RateLimit.PermitsPerSecond), nameof(config.RateLimit.Burst)));
         }
         else if (config.RateLimit.PermitsPerSecond > 0)
         {
@@ -149,7 +153,7 @@ internal static class GatewayComposer
         KeysGateway.Core.Storage.PlaintextCache? plaintextCache = null;
         if (config.Cache.PlaintextTtl < TimeSpan.Zero || config.Cache.PlaintextTtl > KeysGateway.Core.Storage.PlaintextCache.MaxTtl)
         {
-            errors.Add("Cache: PlaintextTtl must be from 0 (off) to 5 minutes.");
+            errors.Add(ServerMessages.ConfigInvalidPlaintextTtl.Filled(nameof(config.Cache), nameof(config.Cache.PlaintextTtl)));
         }
         else if (config.Cache.PlaintextTtl > TimeSpan.Zero)
         {
@@ -159,47 +163,47 @@ internal static class GatewayComposer
 
         if (config.ReconcileInterval < TimeSpan.FromSeconds(10) || config.ReconcileInterval > TimeSpan.FromDays(1))
         {
-            errors.Add("ReconcileInterval must be from 10 seconds to 1 day.");
+            errors.Add(ServerMessages.ConfigInvalidReconcileInterval.Filled(nameof(config.ReconcileInterval)));
         }
 
         if (config.Health.Interval < TimeSpan.FromSeconds(5) || config.Health.Interval > TimeSpan.FromHours(1))
         {
-            errors.Add("Health: Interval must be from 5 seconds to 1 hour.");
+            errors.Add(ServerMessages.ConfigInvalidHealthInterval.Filled(nameof(config.Health), nameof(config.Health.Interval)));
         }
 
         if (!string.IsNullOrEmpty(config.Health.Url))
         {
             if (!Uri.TryCreate(config.Health.Url, UriKind.Absolute, out Uri? healthUrl) || healthUrl.Scheme != Uri.UriSchemeHttp || EndpointAddress.Parse(healthUrl.Host) is null)
             {
-                errors.Add("Health: Url must be an http:// URL with an IP address, localhost, 0.0.0.0 or [::] (the probe endpoint carries no secrets).");
+                errors.Add(ServerMessages.ConfigInvalidHealthUrl.Filled(nameof(config.Health), nameof(config.Health.Url)));
             }
             else if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? vaultUrl) && vaultUrl.Port == healthUrl.Port)
             {
-                errors.Add("Health: Url must use a different port from the Vault API.");
+                errors.Add(ServerMessages.ConfigHealthPortConflict.Filled(nameof(config.Health), nameof(config.Health.Url)));
             }
         }
 
         if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? listen) && EndpointAddress.Parse(listen.Host) is null)
         {
-            errors.Add("Vault: Url must use an IP address, localhost, 0.0.0.0 or [::] as its host.");
+            errors.Add(ServerMessages.ConfigInvalidVaultHost.Filled(nameof(config.Vault), nameof(config.Vault.Url)));
         }
 
         List<string> warnings = [];
         if (production)
         {
             // A new, empty database in Production usually means a volume that is not mounted or a mistyped path.
-            warnings.AddRange(created.Select(c => $"Created a new, empty SQLite database for {c}. If this gateway already held keys, check that the right volume is mounted."));
+            warnings.AddRange(created.Select(c => ServerMessages.WarningNewSqliteDatabase.Filled(c.Setting, c.Path)));
         }
 
         HashSet<string> backupDirectories = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (SqliteMaterialBackup backup in backups.Where(b => !backupDirectories.Add(Path.GetFullPath(b.Directory))))
         {
-            errors.Add($"Backends:{backup.Backend}: BackupDirectory is used by another SqliteMaterial backend; give each backend its own.");
+            errors.Add(ServerMessages.ConfigSharedBackupDirectory.Filled(Setting("Backends", backup.Backend), nameof(MaterialStoreConfiguration.BackupDirectory)));
         }
 
         if (plaintextCache is not null)
         {
-            warnings.Add($"The plaintext cache is on (TTL {config.Cache.PlaintextTtl}): decrypted material stays in process memory for that long.");
+            warnings.Add(ServerMessages.WarningPlaintextCache.Filled(config.Cache.PlaintextTtl.ToString("c", System.Globalization.CultureInfo.InvariantCulture)));
         }
 
         if (errors.Count == 0 && checkHealth)
@@ -217,20 +221,20 @@ internal static class GatewayComposer
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    health = new BackendHealth(BackendHealthStatus.Degraded, check.GetType().Name, ["the health check timed out"]);
+                    health = new BackendHealth(BackendHealthStatus.Degraded, check.GetType().Name, [ServerMessages.HealthCheckTimedOut.CurrentValue]);
                 }
 
-                string detail = $"{health.Component}: {string.Join("; ", health.Problems)}";
+                string problems = string.Join("; ", health.Problems);
                 switch (health.Status)
                 {
                     case BackendHealthStatus.Unsafe when production:
-                        errors.Add("Unsafe backend (refused in Production mode): " + detail);
+                        errors.Add(ServerMessages.BackendUnsafeRefused.Filled(health.Component, problems));
                         break;
                     case BackendHealthStatus.Unsafe:
-                        warnings.Add("Unsafe backend (allowed only in Development mode): " + detail);
+                        warnings.Add(ServerMessages.BackendUnsafeAllowed.Filled(health.Component, problems));
                         break;
                     case BackendHealthStatus.Degraded:
-                        warnings.Add("Backend currently unreachable: " + detail);
+                        warnings.Add(ServerMessages.BackendUnreachable.Filled(health.Component, problems));
                         break;
                     default:
                         break;
@@ -303,11 +307,16 @@ internal static class GatewayComposer
         return node.ToJsonString();
     }
 
+    /// <summary>Joins the parts of a configuration path (<c>Namespaces:pg-a:RootKeyCheck</c>) for a message.</summary>
+    /// <param name="parts">The section names, entry names and option names.</param>
+    /// <returns>The path.</returns>
+    internal static string Setting(params string[] parts) => string.Join(':', parts);
+
     private static DestroyPolicy? ParseDestroyPolicy(DestroyPolicyConfiguration c, string where, List<string> errors)
     {
         if (c.Days < 0 || c.Days > 3650 || c.BackendRecoveryDays < 0 || c.BackendRecoveryDays > 90)
         {
-            errors.Add($"{where}: Days must be 0-3650 and BackendRecoveryDays 0-90.");
+            errors.Add(ServerMessages.ConfigInvalidDestroyPolicyDays.Filled(where, nameof(c.Days), nameof(c.BackendRecoveryDays)));
             return null;
         }
 
@@ -320,7 +329,7 @@ internal static class GatewayComposer
             case "Purge":
                 return DestroyPolicy.Purge;
             default:
-                errors.Add($"{where}: unknown Mode '{c.Mode}' (Grace, Immediate or Purge).");
+                errors.Add(ServerMessages.ConfigUnknownDestroyMode.Filled(where, nameof(c.Mode), c.Mode));
                 return null;
         }
     }
@@ -341,7 +350,7 @@ internal static class GatewayComposer
             }
             else
             {
-                errors.Add($"{where}: unknown permission '{name}'.");
+                errors.Add(ServerMessages.ConfigUnknownPermission.Filled(where, name));
             }
         }
 
@@ -352,7 +361,7 @@ internal static class GatewayComposer
     {
         if (string.IsNullOrWhiteSpace(certPath) || string.IsNullOrWhiteSpace(keyPath))
         {
-            errors.Add($"{where}: CertificatePath and CertificateKeyPath are required.");
+            errors.Add(ServerMessages.ConfigTwoOptionsRequired.Filled(where, nameof(KmipConfiguration.CertificatePath), nameof(KmipConfiguration.CertificateKeyPath)));
             return null;
         }
 
@@ -374,7 +383,7 @@ internal static class GatewayComposer
         }
         catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
         {
-            errors.Add($"{where}: cannot load the certificate: {ex.Message}");
+            errors.Add(ServerMessages.ConfigCannotLoadCertificate.Filled(where, ex.Message));
             return null;
         }
     }
@@ -385,12 +394,12 @@ internal static class GatewayComposer
         KmipServerOptions options = new() { Port = kmip.Port, MaxConnections = kmip.MaxConnections };
         if (kmip.Port is < 1 or > 65535)
         {
-            errors.Add($"Kmip:Port must be from 1 to 65535 (got {kmip.Port}).");
+            errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.Port)), 1, 65535, kmip.Port));
         }
 
         if (kmip.MaxConnections is < 1 or > 100000)
         {
-            errors.Add($"Kmip:MaxConnections must be from 1 to 100000 (got {kmip.MaxConnections}).");
+            errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.MaxConnections)), 1, 100000, kmip.MaxConnections));
         }
 
         if (Enum.TryParse(kmip.RevocationMode, ignoreCase: false, out X509RevocationMode revocation) && Enum.IsDefined(revocation))
@@ -399,19 +408,19 @@ internal static class GatewayComposer
         }
         else
         {
-            errors.Add($"Kmip: RevocationMode must be NoCheck, Online or Offline (got '{kmip.RevocationMode}').");
+            errors.Add(ServerMessages.ConfigInvalidRevocationMode.Filled(Kmip, nameof(kmip.RevocationMode), kmip.RevocationMode));
         }
 
         if (!IPAddress.TryParse(kmip.Address, out IPAddress? address))
         {
-            errors.Add($"Kmip:Address: invalid address '{kmip.Address}'.");
+            errors.Add(ServerMessages.ConfigInvalidAddress.Filled(Setting(Kmip, nameof(kmip.Address)), kmip.Address));
         }
         else
         {
             options.Address = address;
         }
 
-        options.ServerCertificate = LoadCertificate(kmip.CertificatePath, kmip.CertificateKeyPath, "Kmip", errors, disposables);
+        options.ServerCertificate = LoadCertificate(kmip.CertificatePath, kmip.CertificateKeyPath, Kmip, errors, disposables);
         foreach (string caPath in kmip.TrustedClientCaPaths)
         {
             try
@@ -422,20 +431,20 @@ internal static class GatewayComposer
             }
             catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
             {
-                errors.Add($"Kmip:TrustedClientCaPaths: cannot load '{caPath}': {ex.Message}");
+                errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(Setting(Kmip, nameof(kmip.TrustedClientCaPaths)), caPath, ex.Message));
             }
         }
 
         if (options.TrustedClientRoots.Count == 0)
         {
-            errors.Add("Kmip:TrustedClientCaPaths: at least one client CA is required (client certificates are mandatory).");
+            errors.Add(ServerMessages.ConfigNoClientCa.Filled(Setting(Kmip, nameof(kmip.TrustedClientCaPaths))));
         }
 
         foreach (ClientRuleConfiguration rule in kmip.ClientRules)
         {
             if (!NamespaceId.TryParse(rule.Namespace, out NamespaceId ns) || !known.Contains(ns))
             {
-                errors.Add($"Kmip:ClientRules:{rule.Name}: unknown namespace '{rule.Namespace}'.");
+                errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Kmip, nameof(kmip.ClientRules), rule.Name), rule.Namespace));
                 continue;
             }
 
@@ -443,7 +452,7 @@ internal static class GatewayComposer
             {
                 Name = rule.Name,
                 Namespace = ns,
-                Permissions = ParsePermissions(rule.Permissions, $"Kmip:ClientRules:{rule.Name}", errors),
+                Permissions = ParsePermissions(rule.Permissions, Setting(Kmip, nameof(kmip.ClientRules), rule.Name), errors),
                 SubjectCommonName = rule.SubjectCommonName,
                 SanDns = rule.SanDns,
                 SanUri = rule.SanUri,
@@ -470,7 +479,7 @@ internal static class GatewayComposer
 
             if (options.CredentialPepper.Length < 32)
             {
-                errors.Add($"Kmip: client-rule credentials need a base64 pepper of at least 32 bytes in '{kmip.CredentialPepperEnvironmentVariable}'.");
+                errors.Add(ServerMessages.ConfigCredentialPepperMissing.Filled(Kmip, 32, kmip.CredentialPepperEnvironmentVariable));
             }
         }
 
@@ -480,7 +489,7 @@ internal static class GatewayComposer
         }
         catch (ArgumentException ex)
         {
-            errors.Add("Kmip:ClientRules: " + ex.Message);
+            errors.Add(ServerMessages.ConfigProblem.Filled(Setting(Kmip, nameof(kmip.ClientRules)), ex.Message));
         }
 
         return options;
@@ -493,24 +502,24 @@ internal static class GatewayComposer
         X509Certificate2? cert = null;
         if (!Uri.TryCreate(vault.Url, UriKind.Absolute, out Uri? url) || url.Scheme is not ("https" or "http"))
         {
-            errors.Add($"Vault:Url: invalid URL '{vault.Url}'.");
+            errors.Add(ServerMessages.ConfigInvalidVaultUrl.Filled(Setting(Vault, nameof(vault.Url)), vault.Url));
         }
         else if (url.Scheme == "http")
         {
             if (production)
             {
-                errors.Add("Vault:Url: plain HTTP is refused in Production mode; use https.");
+                errors.Add(ServerMessages.ConfigPlainHttpRefused.Filled(Setting(Vault, nameof(vault.Url))));
             }
         }
         else
         {
-            cert = LoadCertificate(vault.CertificatePath, vault.CertificateKeyPath, "Vault", errors, disposables);
+            cert = LoadCertificate(vault.CertificatePath, vault.CertificateKeyPath, Vault, errors, disposables);
         }
 
         string? pepper = environment(vault.TokenPepperEnvironmentVariable);
         if (string.IsNullOrEmpty(pepper))
         {
-            errors.Add($"Vault: the token pepper environment variable '{vault.TokenPepperEnvironmentVariable}' is not set.");
+            errors.Add(ServerMessages.ConfigTokenPepperNotSet.Filled(Vault, vault.TokenPepperEnvironmentVariable));
         }
         else
         {
@@ -519,12 +528,12 @@ internal static class GatewayComposer
                 options.TokenPepper = Convert.FromBase64String(pepper);
                 if (options.TokenPepper.Length < 32)
                 {
-                    errors.Add("Vault: the token pepper must be at least 32 bytes.");
+                    errors.Add(ServerMessages.ConfigTokenPepperTooShort.Filled(Vault, 32));
                 }
             }
             catch (FormatException)
             {
-                errors.Add("Vault: the token pepper is not valid base64.");
+                errors.Add(ServerMessages.ConfigTokenPepperNotBase64.Filled(Vault));
             }
         }
 
@@ -534,19 +543,19 @@ internal static class GatewayComposer
             if (path.Length == 0 || path.StartsWith("sys", StringComparison.Ordinal) || path.StartsWith("auth", StringComparison.Ordinal)
                 || path.Split('/').Any(s => s.Length == 0 || s is "." or ".."))
             {
-                errors.Add($"Vault:Mounts:{m.Path}: invalid mount path.");
+                errors.Add(ServerMessages.ConfigInvalidMountPath.Filled(Setting(Vault, nameof(vault.Mounts), m.Path)));
                 continue;
             }
 
             if (!NamespaceId.TryParse(m.Namespace, out NamespaceId ns) || !known.Contains(ns))
             {
-                errors.Add($"Vault:Mounts:{m.Path}: unknown namespace '{m.Namespace}'.");
+                errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Vault, nameof(vault.Mounts), m.Path), m.Namespace));
                 continue;
             }
 
             if (!Enum.TryParse(m.WritePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
             {
-                errors.Add($"Vault:Mounts:{m.Path}: unknown write policy '{m.WritePolicy}'.");
+                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(Setting(Vault, nameof(vault.Mounts), m.Path), m.WritePolicy));
                 continue;
             }
 
@@ -557,13 +566,13 @@ internal static class GatewayComposer
         {
             if (!NamespaceId.TryParse(t.Namespace, out NamespaceId ns) || !known.Contains(ns))
             {
-                errors.Add($"Vault:Tokens:{t.Name}: unknown namespace '{t.Namespace}'.");
+                errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), t.Namespace));
                 continue;
             }
 
             if (t.TokenHash.Length != 64 || !t.TokenHash.All(char.IsAsciiHexDigit))
             {
-                errors.Add($"Vault:Tokens:{t.Name}: TokenHash must be 64 hexadecimal characters (see 'token create').");
+                errors.Add(ServerMessages.ConfigInvalidTokenHash.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), nameof(t.TokenHash), CommandLines.TokenCreate));
                 continue;
             }
 
@@ -572,7 +581,7 @@ internal static class GatewayComposer
                 Name = t.Name,
                 TokenHash = t.TokenHash.ToLowerInvariant(),
                 Namespace = ns,
-                Permissions = ParsePermissions(t.Permissions, $"Vault:Tokens:{t.Name}", errors),
+                Permissions = ParsePermissions(t.Permissions, Setting(Vault, nameof(vault.Tokens), t.Name), errors),
             };
             foreach (string mount in t.Mounts)
             {
