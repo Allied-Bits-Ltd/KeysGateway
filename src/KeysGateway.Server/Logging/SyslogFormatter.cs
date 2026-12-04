@@ -1,3 +1,4 @@
+// fixed-text file: syslog protocol syntax (RFC 5424 and the traditional local format), not messages
 using System.Globalization;
 using System.Text;
 

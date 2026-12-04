@@ -7,7 +7,7 @@ namespace KeysGateway.Server.Logging;
 internal sealed class SyslogOptions
 {
     /// <summary>The configuration section.</summary>
-    public const string SectionName = "Logging:Syslog";
+    public const string SectionName = "Logging:Syslog"; // fixed text: configuration path
 
     /// <summary>The default UDP and TCP port.</summary>
     public const int DefaultPort = 514;

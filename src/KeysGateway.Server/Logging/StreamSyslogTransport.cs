@@ -28,7 +28,7 @@ internal sealed class StreamSyslogTransport : SyslogTransport
         this.host = host;
         this.port = port;
         this.tls = tls;
-        Endpoint = string.Create(CultureInfo.InvariantCulture, $"{(tls is null ? "tcp" : "tls")}://{host}:{port}");
+        Endpoint = string.Create(CultureInfo.InvariantCulture, $"{(tls is null ? "tcp" : "tls")}://{host}:{port}"); // fixed text: endpoint URI
     }
 
     /// <inheritdoc/>
