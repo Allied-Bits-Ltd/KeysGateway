@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 using KeysGateway.Localization;
@@ -86,6 +87,68 @@ public sealed partial class LocalizationTests
                 .Where(m => m.Severity == ValidationSeverity.Error
                     || m.Code is ValidationCodes.PlaceholderMismatch or ValidationCodes.KeyMissingFromTranslation or ValidationCodes.KeyNotInDefault)
                 .Select(m => $"{Path.GetRelativePath(src, configuration)}: {m.Code} {m.Message}"));
+        }
+
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+    }
+
+    /// <summary>The event-ID ranges of the projects, as documented in docs/guide/operations.md (Logs and event IDs).</summary>
+    private static readonly Dictionary<string, (int First, int Last)[]> EventIdRanges = new(StringComparer.Ordinal)
+    {
+        ["KeysGateway.Core"] = [(1000, 1999), (9000, 9099)],
+        ["KeysGateway.Kmip"] = [(2000, 3999)],
+        ["KeysGateway.Vault"] = [(4000, 4999)],
+        ["KeysGateway.Server"] = [(5000, 6999)],
+        ["KeysGateway.Abstractions"] = [(7000, 7099)],
+        ["KeysGateway.Storage.Sql"] = [(7100, 7199)],
+        ["KeysGateway.Storage.Sqlite"] = [(7200, 7299)],
+        ["KeysGateway.Backends.Aws"] = [(8000, 8099)],
+        ["KeysGateway.Backends.Azure"] = [(8100, 8199)],
+    };
+
+    [Fact]
+    public void Every_log_message_has_a_unique_event_id_in_the_range_of_its_project()
+    {
+        string src = Path.Combine(RepositoryRoot(), "src");
+        List<string> problems = [];
+        Dictionary<int, string> owners = [];
+        List<string> configurations = Directory.EnumerateFiles(src, "*.cfg", SearchOption.AllDirectories)
+            .Where(f => Path.GetFileName(Path.GetDirectoryName(f)) == "Translations")
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        Assert.NotEmpty(configurations);
+        foreach (string configuration in configurations)
+        {
+            string project = Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(configuration)))!;
+            if (!EventIdRanges.TryGetValue(project, out (int First, int Last)[]? ranges))
+            {
+                problems.Add($"{project}: no event-ID range; add one to operations.md and to {nameof(EventIdRanges)}");
+                continue;
+            }
+
+            string defaultFile = File.ReadAllLines(configuration)
+                .Select(l => l.Split('=', 2))
+                .Single(p => p.Length == 2 && p[0].Trim() == "defaultFile")[1].Trim();
+            using JsonDocument arb = JsonDocument.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(configuration)!, defaultFile)));
+            foreach (JsonProperty entry in arb.RootElement.EnumerateObject().Where(p => p.Name.StartsWith('@') && p.Value.ValueKind == JsonValueKind.Object))
+            {
+                if (!entry.Value.TryGetProperty("x-log-event-id", out JsonElement idElement))
+                {
+                    continue;
+                }
+
+                int id = idElement.GetInt32();
+                string key = $"{project}/{entry.Name[1..]}";
+                if (!ranges.Any(r => id >= r.First && id <= r.Last))
+                {
+                    problems.Add($"{key}: event ID {id} is outside {string.Join(", ", ranges.Select(r => $"{r.First}-{r.Last}"))}");
+                }
+
+                if (!owners.TryAdd(id, key))
+                {
+                    problems.Add($"{key}: event ID {id} is also used by {owners[id]}");
+                }
+            }
         }
 
         Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));

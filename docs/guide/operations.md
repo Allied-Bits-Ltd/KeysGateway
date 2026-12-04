@@ -100,6 +100,24 @@ the level of this category above Information, or the events are dropped.
 The gateway writes no tokens, peppers, keys or secret values to its log. Under systemd (`Type=notify`) or the Windows
 service manager it integrates with the service manager's logging.
 
+Each project has its own range of event IDs. A test checks that every log message uses an ID from its project's range,
+and that no two messages share an ID:
+
+| Range | Project | Messages |
+|---|---|---|
+| 1000–1999 | `KeysGateway.Core` | objects, namespaces, KV, metadata rebuild |
+| 2000–3999 | `KeysGateway.Kmip` | KMIP operations (2xxx) and connections (3xxx) |
+| 4000–4999 | `KeysGateway.Vault` | Vault API |
+| 5000–6999 | `KeysGateway.Server` | reconciler, backup, readiness, start-up (5xxx); configuration reload (6xxx) |
+| 7000–7099 | `KeysGateway.Abstractions` | none yet |
+| 7100–7199 | `KeysGateway.Storage.Sql` | none yet |
+| 7200–7299 | `KeysGateway.Storage.Sqlite` | none yet |
+| 8000–8099 | `KeysGateway.Backends.Aws` | none yet |
+| 8100–8199 | `KeysGateway.Backends.Azure` | none yet |
+| 9000–9099 | `KeysGateway.Core` | audit (9001) |
+
+The events logged today:
+
 | Event | Level | Message (start) | What to do |
 |---|---|---|---|
 | 1001 | Information | `Registered object {ObjectId} ...` | none |
