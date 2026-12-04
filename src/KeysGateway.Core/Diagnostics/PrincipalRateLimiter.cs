@@ -32,6 +32,12 @@ public sealed class PrincipalRateLimiter : IDisposable
         limiter = PartitionedRateLimiter.Create<string, string>(key => RateLimitPartition.GetTokenBucketLimiter(key, _ => bucket), StringComparer.Ordinal);
     }
 
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material or secret values.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
     /// <summary>Gets the sustained rate per principal.</summary>
     public int PermitsPerSecond { get; }
 

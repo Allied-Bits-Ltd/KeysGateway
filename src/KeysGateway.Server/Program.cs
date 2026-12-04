@@ -10,6 +10,7 @@ using KeysGateway.Kmip.Ttlv;
 using KeysGateway.Server;
 using KeysGateway.Server.Configuration;
 using KeysGateway.Server.Health;
+using KeysGateway.Server.Logging;
 using KeysGateway.Server.Reload;
 using KeysGateway.Server.Translations;
 using KeysGateway.Vault;
@@ -80,13 +81,21 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 GatewayConfiguration config = new();
 builder.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(config);
 
+// The components built here log before the host exists: their events are held and replayed once it does.
+using DeferredLoggerFactory startupLoggers = new();
 GatewayRuntime runtime;
 try
 {
-    runtime = await GatewayComposer.BuildAsync(config, Environment.GetEnvironmentVariable, CancellationToken.None).ConfigureAwait(false);
+    runtime = await GatewayComposer.BuildAsync(config, Environment.GetEnvironmentVariable, CancellationToken.None, loggers: startupLoggers).ConfigureAwait(false);
 }
 catch (GatewayConfigurationException ex)
 {
+    // Write the held start-up events (they show how far the start-up came) through the configured providers.
+    using (WebApplication failed = builder.Build())
+    {
+        startupLoggers.Attach(failed.Services.GetRequiredService<ILoggerFactory>());
+    }
+
     Console.Error.WriteLine(ex.Message);
     return 1;
 }
@@ -220,6 +229,7 @@ builder.Services.AddHostedService(sp => new ConfigurationReloader(
     sp.GetRequiredService<ILogger<ConfigurationReloader>>()));
 
 WebApplication app = builder.Build();
+startupLoggers.Attach(app.Services.GetRequiredService<ILoggerFactory>());
 if (localizationWarning is not null)
 {
     app.Logger.LogLocalizationWarning(localizationWarning);

@@ -27,4 +27,10 @@ public sealed record AwsKmsProtectorOptions
     /// accepts only the configured key (resolved to its ARN) and these; automatic KMS rotation keeps the same ARN.
     /// </summary>
     public IReadOnlyList<string> AllowedKeyArns { get; init; } = [];
+
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material, secret values or credentials.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
 }

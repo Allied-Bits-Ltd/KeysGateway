@@ -75,7 +75,7 @@ internal static class AdminCommands
         GatewayRuntime runtime;
         try
         {
-            runtime = await GatewayComposer.BuildAsync(config, environment, ct, checkHealth: false).ConfigureAwait(false);
+            runtime = await GatewayComposer.BuildAsync(config, environment, ct, checkHealth: false, loggers: loggers).ConfigureAwait(false);
         }
         catch (GatewayConfigurationException ex)
         {

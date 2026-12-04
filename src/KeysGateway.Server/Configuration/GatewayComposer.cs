@@ -28,8 +28,10 @@ internal static class GatewayComposer
     private const string Kmip = nameof(GatewayConfiguration.Kmip);
     private const string Vault = nameof(GatewayConfiguration.Vault);
 
-    public static async Task<GatewayRuntime> BuildAsync(GatewayConfiguration config, Func<string, string?> environment, CancellationToken ct, bool checkHealth = true)
+    public static async Task<GatewayRuntime> BuildAsync(
+        GatewayConfiguration config, Func<string, string?> environment, CancellationToken ct, bool checkHealth = true, ILoggerFactory? loggers = null)
     {
+        loggers ??= Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance;
         List<string> errors = [];
         List<IDisposable> disposables = [];
         bool production = config.IsProduction;
@@ -46,7 +48,7 @@ internal static class GatewayComposer
                         errors.Add(ServerMessages.ConfigInMemoryMetadataStore.Filled(Setting("MetadataStores", name)));
                     }
 
-                    metadataStores[name] = new InMemoryMetadataStore();
+                    metadataStores[name] = new InMemoryMetadataStore { Logger = loggers.CreateLogger<InMemoryMetadataStore>() };
                     break;
                 case "Sqlite" when !string.IsNullOrWhiteSpace(store.Path):
                     try
@@ -56,7 +58,7 @@ internal static class GatewayComposer
                             created.Add((Setting("MetadataStores", name), store.Path));
                         }
 
-                        SqliteMetadataStore sqlite = await SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = store.Path }, ct).ConfigureAwait(false);
+                        SqliteMetadataStore sqlite = await SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = store.Path, Logger = loggers.CreateLogger<SqliteMetadataStore>() }, ct).ConfigureAwait(false);
                         disposables.Add(sqlite);
                         metadataStores[name] = sqlite;
                     }
@@ -84,7 +86,7 @@ internal static class GatewayComposer
                 created.Add((Setting("Backends", name), backend.Store.Path));
             }
 
-            (IMaterialStore? store, IKeyProtector? protector) = await BackendFactory.BuildAsync(name, backend, production, environment, errors, disposables, backups, ct).ConfigureAwait(false);
+            (IMaterialStore? store, IKeyProtector? protector) = await BackendFactory.BuildAsync(name, backend, production, environment, errors, disposables, backups, loggers, ct).ConfigureAwait(false);
             if (store is not null && protector is not null)
             {
                 backends[name] = (store, protector);
@@ -146,7 +148,10 @@ internal static class GatewayComposer
         }
         else if (config.RateLimit.PermitsPerSecond > 0)
         {
-            rateLimiter = new KeysGateway.Core.Diagnostics.PrincipalRateLimiter(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst);
+            rateLimiter = new KeysGateway.Core.Diagnostics.PrincipalRateLimiter(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst)
+            {
+                Logger = loggers.CreateLogger<KeysGateway.Core.Diagnostics.PrincipalRateLimiter>(),
+            };
             disposables.Add(rateLimiter);
         }
 
@@ -157,7 +162,10 @@ internal static class GatewayComposer
         }
         else if (config.Cache.PlaintextTtl > TimeSpan.Zero)
         {
-            plaintextCache = new KeysGateway.Core.Storage.PlaintextCache(config.Cache.PlaintextTtl, TimeProvider.System);
+            plaintextCache = new KeysGateway.Core.Storage.PlaintextCache(config.Cache.PlaintextTtl, TimeProvider.System)
+            {
+                Logger = loggers.CreateLogger<KeysGateway.Core.Storage.PlaintextCache>(),
+            };
             disposables.Add(plaintextCache);
         }
 

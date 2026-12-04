@@ -16,4 +16,10 @@ public sealed record SqliteMetadataStoreOptions
     /// with <see cref="StorageUnavailableException"/>, in milliseconds. Keep it below the request deadline.
     /// </summary>
     public int BusyTimeoutMilliseconds { get; init; } = DefaultBusyTimeoutMilliseconds;
+
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material, secret values or credentials.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
 }

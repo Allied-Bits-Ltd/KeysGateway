@@ -43,6 +43,12 @@ public sealed class DevelopmentKeyProtector : IKeyProtector, IDisposable
         this.keyId = keyId;
     }
 
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material or secret values.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
     /// <inheritdoc/>
     public ProtectorCapabilities Capabilities { get; } = new("development", 4096, WrapsLocally: true, BindsContext: true, IsProductionGrade: false);
 

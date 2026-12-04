@@ -10,6 +10,8 @@
   "@LogStartupWarning": { "x-log-level": "Warning", "x-log-event-id": 5302, "x-log-event-name": "StartupWarning", "placeholders": { "Warning": { "type": "String" } }, "description": "A start-up warning of the configuration, already formatted (for example WarningPlaintextCache or BackendUnreachable)." },
   "LogHealthEndpointNotServed": "The health endpoints are not served: the Vault API is disabled and {Setting} is not set.",
   "@LogHealthEndpointNotServed": { "x-log-level": "Warning", "x-log-event-id": 5303, "x-log-event-name": "HealthEndpointNotServed", "placeholders": { "Setting": { "type": "String" } } },
+  "LogStartupEventsDropped": "{Count} start-up log events were dropped: more than {Capacity} events were logged before the logging providers started.",
+  "@LogStartupEventsDropped": { "x-log-level": "Warning", "x-log-event-id": 5304, "x-log-event-name": "StartupEventsDropped", "placeholders": { "Count": { "type": "int" }, "Capacity": { "type": "int" } } },
   "ConfigurationInvalid": "Invalid KeysGateway configuration:",
   "@ConfigurationInvalid": { "description": "The first line of the list of configuration problems." },
   "ConfigProblem": "{Setting}: {Problem}",

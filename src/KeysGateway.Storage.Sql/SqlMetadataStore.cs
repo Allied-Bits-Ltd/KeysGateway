@@ -37,10 +37,12 @@ public class SqlMetadataStore : IMetadataStore
     /// <summary>Initializes a new instance of the <see cref="SqlMetadataStore"/> class.</summary>
     /// <param name="connectionFactory">Creates a new, unopened connection to the database.</param>
     /// <param name="dialect">The database dialect.</param>
-    public SqlMetadataStore(Func<DbConnection> connectionFactory, ISqlDialect dialect)
+    /// <param name="logger">The logger for diagnostics, or <see langword="null"/> for none.</param>
+    public SqlMetadataStore(Func<DbConnection> connectionFactory, ISqlDialect dialect, Microsoft.Extensions.Logging.ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(dialect);
+        Logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         this.connectionFactory = connectionFactory;
         this.dialect = dialect;
         pNs = dialect.ParameterName("ns");
@@ -62,6 +64,9 @@ public class SqlMetadataStore : IMetadataStore
 
     /// <summary>Gets the dialect.</summary>
     protected ISqlDialect Dialect => dialect;
+
+    /// <summary>Gets the logger for diagnostics (Debug and Trace). It never receives stored values.</summary>
+    protected Microsoft.Extensions.Logging.ILogger Logger { get; }
 
     /// <summary>
     /// Creates or upgrades the schema to the latest version (forward-only). Refuses a database whose schema is newer

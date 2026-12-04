@@ -41,9 +41,10 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     private readonly string connectionString;
     private readonly TimeProvider time;
 
-    private SqliteMaterialStore(string fullPath, int busyTimeoutMilliseconds, TimeProvider time)
+    private SqliteMaterialStore(string fullPath, int busyTimeoutMilliseconds, TimeProvider time, Microsoft.Extensions.Logging.ILogger logger)
     {
         DatabasePath = fullPath;
+        Logger = logger;
         this.time = time;
         connectionString = new SqliteConnectionStringBuilder
         {
@@ -57,6 +58,9 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
 
     /// <summary>Gets the full database path.</summary>
     public string DatabasePath { get; }
+
+    /// <summary>Gets the logger for diagnostics (Debug and Trace). It never receives stored values.</summary>
+    internal Microsoft.Extensions.Logging.ILogger Logger { get; }
 
     /// <inheritdoc/>
     public MaterialStoreCapabilities Capabilities { get; } = new("sqlite-material", 1024 * 1024, 0, 3650, SupportsPurge: true, IsDurableReplicated: false);
@@ -76,7 +80,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
 
         string fullPath = Path.GetFullPath(options.Path);
         SqlitePathGuard.EnsureLocal(fullPath);
-        SqliteMaterialStore store = new(fullPath, options.BusyTimeoutMilliseconds, time ?? TimeProvider.System);
+        SqliteMaterialStore store = new(fullPath, options.BusyTimeoutMilliseconds, time ?? TimeProvider.System, options.Logger);
         await using SqliteConnection connection = await store.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand wal = connection.CreateCommand();
         wal.CommandText = "PRAGMA journal_mode=WAL;"; // fixed text: SQL

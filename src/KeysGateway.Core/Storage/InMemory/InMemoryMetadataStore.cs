@@ -18,6 +18,12 @@ public sealed class InMemoryMetadataStore : IMetadataStore
     private readonly Lock sync = new();
     private readonly Dictionary<string, SortedDictionary<string, StoredDocument>> partitions = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material or secret values.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
     /// <inheritdoc/>
     public MetadataStoreCapabilities Capabilities => StoreCapabilities;
 

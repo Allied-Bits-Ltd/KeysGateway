@@ -21,7 +21,7 @@ namespace KeysGateway.Server.Configuration;
 internal static class BackendFactory
 {
     public static async Task<(IMaterialStore? Store, IKeyProtector? Protector)> BuildAsync(
-        string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, CancellationToken ct)
+        string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
     {
         string where = "Backends:" + name;
         TokenCredential? azureCredential = null;
@@ -45,8 +45,8 @@ internal static class BackendFactory
         try
         {
             store = backend.Store.Type == "SqliteMaterial"
-                ? await BuildSqliteMaterialAsync(where, backend.Store, production, errors, backups, ct).ConfigureAwait(false)
-                : BuildStore(where, backend, production, errors, AzureCredential);
+                ? await BuildSqliteMaterialAsync(where, backend.Store, production, errors, backups, loggers, ct).ConfigureAwait(false)
+                : BuildStore(where, backend, production, errors, AzureCredential, loggers);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException or IOException or UnauthorizedAccessException)
         {
@@ -60,13 +60,13 @@ internal static class BackendFactory
 
         if (store is not null && backend.Store.CacheCapacity > 0)
         {
-            store = new CachingMaterialStore(store, backend.Store.CacheCapacity);
+            store = new CachingMaterialStore(store, backend.Store.CacheCapacity) { Logger = loggers.CreateLogger<CachingMaterialStore>() };
         }
 
         IKeyProtector? protector = null;
         try
         {
-            protector = BuildProtector(where, backend, production, environment, errors, AzureCredential);
+            protector = BuildProtector(where, backend, production, environment, errors, AzureCredential, loggers);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException)
         {
@@ -87,7 +87,7 @@ internal static class BackendFactory
     }
 
     private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(
-        string where, MaterialStoreConfiguration s, bool production, List<string> errors, List<SqliteMaterialBackup> backups, CancellationToken ct)
+        string where, MaterialStoreConfiguration s, bool production, List<string> errors, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
     {
         if (!s.AcknowledgeSingleCopy)
         {
@@ -121,7 +121,7 @@ internal static class BackendFactory
             return null;
         }
 
-        SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path }, ct).ConfigureAwait(false);
+        SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path, Logger = loggers.CreateLogger<SqliteMaterialStore>() }, ct).ConfigureAwait(false);
         if (backupDir is not null)
         {
             backups.Add(new SqliteMaterialBackup(where["Backends:".Length..], store, backupDir, s.BackupInterval, s.BackupRetention));
@@ -130,7 +130,8 @@ internal static class BackendFactory
         return store;
     }
 
-    private static IMaterialStore? BuildStore(string where, BackendConfiguration backend, bool production, List<string> errors, Func<TokenCredential> azureCredential)
+    private static IMaterialStore? BuildStore(
+        string where, BackendConfiguration backend, bool production, List<string> errors, Func<TokenCredential> azureCredential, ILoggerFactory loggers)
     {
         MaterialStoreConfiguration s = backend.Store;
         switch (s.Type)
@@ -141,7 +142,7 @@ internal static class BackendFactory
                     errors.Add(ServerMessages.ConfigInMemoryMaterialStore.Filled(where));
                 }
 
-                return new InMemoryMaterialStore();
+                return new InMemoryMaterialStore { Logger = loggers.CreateLogger<InMemoryMaterialStore>() };
             case "AwsSecretsManager":
                 if (string.IsNullOrWhiteSpace(s.Region))
                 {
@@ -154,6 +155,7 @@ internal static class BackendFactory
                     Region = s.Region,
                     Prefix = s.Prefix ?? "keysgateway",
                     KmsKeyId = s.KmsKeyId,
+                    Logger = loggers.CreateLogger<AwsSecretsManagerMaterialStore>(),
                 });
             case "AzureKeyVaultSecrets":
                 if (!Uri.TryCreate(s.VaultUri, UriKind.Absolute, out Uri? vault) || vault.Scheme != Uri.UriSchemeHttps)
@@ -162,7 +164,7 @@ internal static class BackendFactory
                     return null;
                 }
 
-                return new AzureKeyVaultSecretsMaterialStore(new AzureKeyVaultSecretsStoreOptions { VaultUri = vault, Prefix = s.Prefix ?? "kg" }, azureCredential());
+                return new AzureKeyVaultSecretsMaterialStore(new AzureKeyVaultSecretsStoreOptions { VaultUri = vault, Prefix = s.Prefix ?? "kg", Logger = loggers.CreateLogger<AzureKeyVaultSecretsMaterialStore>() }, azureCredential());
             default:
                 errors.Add(ServerMessages.ConfigUnknownType.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), s.Type));
                 return null;
@@ -172,11 +174,11 @@ internal static class BackendFactory
     // Without DevelopmentKeyEnvironmentVariable the key is random and lives only as long as the process (tests and
     // throw-away runs). A variable that is named but unset or malformed is an error, not a silent random key: the
     // stored material would become unreadable at the next restart.
-    private static DevelopmentKeyProtector? BuildDevelopmentProtector(string where, string? variable, Func<string, string?> environment, List<string> errors)
+    private static DevelopmentKeyProtector? BuildDevelopmentProtector(string where, string? variable, Func<string, string?> environment, List<string> errors, ILogger logger)
     {
         if (string.IsNullOrEmpty(variable))
         {
-            return new DevelopmentKeyProtector();
+            return new DevelopmentKeyProtector { Logger = logger };
         }
 
         string? b64 = environment(variable);
@@ -195,7 +197,7 @@ internal static class BackendFactory
                 return null;
             }
 
-            return new DevelopmentKeyProtector(KeyMaterial.CopyFrom(key.AsSpan(0, length)), "dev-" + variable); // takes ownership
+            return new DevelopmentKeyProtector(KeyMaterial.CopyFrom(key.AsSpan(0, length)), "dev-" + variable) { Logger = logger }; // takes ownership
         }
         finally
         {
@@ -204,7 +206,7 @@ internal static class BackendFactory
     }
 
     private static IKeyProtector? BuildProtector(
-        string where, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, Func<TokenCredential> azureCredential)
+        string where, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, Func<TokenCredential> azureCredential, ILoggerFactory loggers)
     {
         ProtectorConfiguration p = backend.Protector;
         switch (p.Type)
@@ -215,7 +217,7 @@ internal static class BackendFactory
                     errors.Add(ServerMessages.ConfigDevelopmentProtectorRefused.Filled(where));
                 }
 
-                return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors);
+                return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors, loggers.CreateLogger<DevelopmentKeyProtector>());
             case "AwsKms":
                 if (string.IsNullOrWhiteSpace(p.Region) || string.IsNullOrWhiteSpace(p.KeyId))
                 {
@@ -229,7 +231,7 @@ internal static class BackendFactory
                     return null;
                 }
 
-                return new AwsKmsKeyProtector(new AwsKmsProtectorOptions { Region = p.Region, KeyId = p.KeyId, AllowedKeyArns = [.. p.AllowedKeyArns] });
+                return new AwsKmsKeyProtector(new AwsKmsProtectorOptions { Region = p.Region, KeyId = p.KeyId, AllowedKeyArns = [.. p.AllowedKeyArns], Logger = loggers.CreateLogger<AwsKmsKeyProtector>() });
             case "AzureKeyVaultKey":
                 if (!Uri.TryCreate(p.KeyId, UriKind.Absolute, out Uri? keyId) || keyId.Scheme != Uri.UriSchemeHttps)
                 {
@@ -238,7 +240,7 @@ internal static class BackendFactory
                 }
 
                 return new AzureKeyVaultKeyProtector(
-                    new AzureKeyVaultKeyProtectorOptions { KeyId = keyId, Algorithm = p.Algorithm ?? "RSA-OAEP-256" },
+                    new AzureKeyVaultKeyProtectorOptions { KeyId = keyId, Algorithm = p.Algorithm ?? "RSA-OAEP-256", Logger = loggers.CreateLogger<AzureKeyVaultKeyProtector>() },
                     azureCredential());
             default:
                 errors.Add(ServerMessages.ConfigUnknownType.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), p.Type));

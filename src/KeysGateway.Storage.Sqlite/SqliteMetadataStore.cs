@@ -23,7 +23,7 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
     /// <param name="options">The options.</param>
     /// <exception cref="ArgumentException">The path is empty or on a network file system.</exception>
     public SqliteMetadataStore(SqliteMetadataStoreOptions options)
-        : this(ResolvePath(options), options.BusyTimeoutMilliseconds)
+        : this(ResolvePath(options), options.BusyTimeoutMilliseconds, new SqliteDialect(options.BusyTimeoutMilliseconds), options.Logger)
     {
     }
 
@@ -31,22 +31,17 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
     /// <param name="options">The options.</param>
     /// <param name="dialect">The dialect.</param>
     internal SqliteMetadataStore(SqliteMetadataStoreOptions options, ISqlDialect dialect)
-        : this(ResolvePath(options), options.BusyTimeoutMilliseconds, dialect)
+        : this(ResolvePath(options), options.BusyTimeoutMilliseconds, dialect, options.Logger)
     {
     }
 
-    private SqliteMetadataStore(string fullPath, int busyTimeoutMilliseconds)
-        : this(fullPath, busyTimeoutMilliseconds, new SqliteDialect(busyTimeoutMilliseconds))
+    private SqliteMetadataStore(string fullPath, int busyTimeoutMilliseconds, ISqlDialect dialect, Microsoft.Extensions.Logging.ILogger logger)
+        : this(fullPath, BuildConnectionString(fullPath, busyTimeoutMilliseconds), dialect, logger)
     {
     }
 
-    private SqliteMetadataStore(string fullPath, int busyTimeoutMilliseconds, ISqlDialect dialect)
-        : this(fullPath, BuildConnectionString(fullPath, busyTimeoutMilliseconds), dialect)
-    {
-    }
-
-    private SqliteMetadataStore(string fullPath, string connectionString, ISqlDialect dialect)
-        : base(() => new SqliteConnection(connectionString), dialect)
+    private SqliteMetadataStore(string fullPath, string connectionString, ISqlDialect dialect, Microsoft.Extensions.Logging.ILogger logger)
+        : base(() => new SqliteConnection(connectionString), dialect, logger)
     {
         this.connectionString = connectionString;
         databasePath = fullPath;
