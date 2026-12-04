@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 
 using Amazon;
@@ -9,6 +10,8 @@ using KeysGateway.Backends.Aws.Translations;
 using KeysGateway.Health;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Backends.Aws;
 
@@ -57,6 +60,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
     private readonly AwsKmsProtectorOptions options;
     private readonly IAmazonKeyManagementService client;
     private readonly bool ownsClient;
+    private readonly ILogger logger;
     private Task<HashSet<string>>? allowedKeys;
 
     /// <summary>
@@ -90,11 +94,13 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
 
     private AwsKmsKeyProtector(AwsKmsProtectorOptions options, IAmazonKeyManagementService client, bool ownsClient)
     {
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(client);
         Validate(options);
         this.options = options;
         this.client = client;
         this.ownsClient = ownsClient;
+        logger = options.Logger;
     }
 
     /// <inheritdoc/>
@@ -122,7 +128,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
                 EncryptionAlgorithm = EncryptionAlgorithmSpec.SYMMETRIC_DEFAULT,
             };
 
-            EncryptResponse response = await CallAsync("Encrypt", t => client.EncryptAsync(request, t), MapWrapFailure, cancellationToken).ConfigureAwait(false);
+            EncryptResponse response = await CallAsync("Encrypt", request, options.KeyId, t => client.EncryptAsync(request, t), MapWrapFailure, cancellationToken).ConfigureAwait(false);
             if (response.CiphertextBlob is not { Length: > 0 } blob)
             {
                 throw new StorageUnavailableException(AwsMessages.KmsEmptyCiphertext.CurrentValue);
@@ -156,12 +162,23 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         if (options.KeyId.StartsWith("arn:", StringComparison.Ordinal) && options.KeyId.Contains(":key/", StringComparison.Ordinal))
         {
             allowed.Add(options.KeyId);
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogAwsKmsKeyIsArn(options.KeyId, string.Join(", ", allowed.Order(StringComparer.Ordinal)));
+            }
+
             return allowed;
         }
 
         DescribeKeyRequest request = new() { KeyId = options.KeyId };
-        DescribeKeyResponse response = await CallAsync("DescribeKey", t => client.DescribeKeyAsync(request, t), MapUnwrapFailure, ct).ConfigureAwait(false);
-        allowed.Add(response.KeyMetadata?.Arn ?? throw new CryptographicException(AwsMessages.KmsNoKeyArn.CurrentValue));
+        DescribeKeyResponse response = await CallAsync("DescribeKey", request, options.KeyId, t => client.DescribeKeyAsync(request, t), MapUnwrapFailure, ct).ConfigureAwait(false);
+        string arn = response.KeyMetadata?.Arn ?? throw new CryptographicException(AwsMessages.KmsNoKeyArn.CurrentValue);
+        allowed.Add(arn);
+        if (logger.IsEnabled(LogLevel.Debug))
+        {
+            logger.LogAwsKmsKeyResolved(options.KeyId, arn, string.Join(", ", allowed.Order(StringComparer.Ordinal)));
+        }
+
         return allowed;
     }
 
@@ -172,19 +189,24 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         ArgumentNullException.ThrowIfNull(context);
         if (!string.Equals(wrapped.ProviderName, ProviderName, StringComparison.Ordinal))
         {
+            logger.LogAwsKmsUnwrapMalformed("other-provider", wrapped.ProviderName, wrapped.Algorithm, wrapped.Ciphertext.Length);
             throw new CryptographicException(AwsMessages.KmsWrappedKeyFromOtherProvider.CurrentValue);
         }
 
         if (!string.Equals(wrapped.Algorithm, Algorithm, StringComparison.Ordinal) || string.IsNullOrEmpty(wrapped.KeyId) || wrapped.Ciphertext.IsEmpty)
         {
+            logger.LogAwsKmsUnwrapMalformed("malformed", wrapped.ProviderName, wrapped.Algorithm, wrapped.Ciphertext.Length);
             throw new CryptographicException(AwsMessages.KmsWrappedKeyMalformed.CurrentValue);
         }
 
         HashSet<string> allowed = await AllowedKeysAsync(cancellationToken).ConfigureAwait(false);
         if (!allowed.Contains(wrapped.KeyId))
         {
+            logger.LogAwsKmsUnwrapKeyRefused(wrapped.KeyId, nameof(AwsKmsProtectorOptions.AllowedKeyArns));
             throw new CryptographicException(AwsMessages.KmsWrappedKeyOtherKey.CurrentValue);
         }
+
+        logger.LogAwsKmsUnwrapKeyAllowed(wrapped.KeyId);
 
         using MemoryStream ciphertext = new(wrapped.Ciphertext.ToArray(), writable: false);
         DecryptRequest request = new()
@@ -195,7 +217,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
             EncryptionAlgorithm = EncryptionAlgorithmSpec.SYMMETRIC_DEFAULT,
         };
 
-        DecryptResponse response = await CallAsync("Decrypt", t => client.DecryptAsync(request, t), MapUnwrapFailure, cancellationToken).ConfigureAwait(false);
+        DecryptResponse response = await CallAsync("Decrypt", request, wrapped.KeyId, t => client.DecryptAsync(request, t), MapUnwrapFailure, cancellationToken).ConfigureAwait(false);
         MemoryStream? plaintext = response.Plaintext;
         if (plaintext is null)
         {
@@ -228,22 +250,26 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         string component = $"aws-kms:{options.KeyId}";
         DescribeKeyRequest request = new() { KeyId = options.KeyId };
         KeyMetadata? metadata;
+        long start = Stopwatch.GetTimestamp();
         try
         {
-            DescribeKeyResponse response = await CallAsync("DescribeKey", t => client.DescribeKeyAsync(request, t), MapWrapFailure, cancellationToken).ConfigureAwait(false);
+            DescribeKeyResponse response = await CallAsync("DescribeKey", request, options.KeyId, t => client.DescribeKeyAsync(request, t), MapWrapFailure, cancellationToken).ConfigureAwait(false);
             metadata = response.KeyMetadata;
         }
         catch (StorageUnavailableException ex) when (ex.InnerException is NotFoundException)
         {
+            logger.LogAwsKmsHealthFailed(options.KeyId, nameof(BackendHealthStatus.Unsafe), "not-found", AwsErrors.ElapsedMs(start));
             return new BackendHealth(BackendHealthStatus.Unsafe, component, [AwsMessages.KmsKeyNotFound.CurrentValue]);
         }
         catch (StorageUnavailableException ex)
         {
+            logger.LogAwsKmsHealthFailed(options.KeyId, nameof(BackendHealthStatus.Degraded), "unavailable", AwsErrors.ElapsedMs(start));
             return new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
         }
 
         if (metadata is null)
         {
+            logger.LogAwsKmsHealthFailed(options.KeyId, nameof(BackendHealthStatus.Degraded), "no-metadata", AwsErrors.ElapsedMs(start));
             return new BackendHealth(BackendHealthStatus.Degraded, component, [AwsMessages.KmsNoKeyMetadata.CurrentValue]);
         }
 
@@ -268,7 +294,21 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
             problems.Add(AwsMessages.KmsKeyMaterialExpires.CurrentValue);
         }
 
-        return new BackendHealth(problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe, component, problems);
+        BackendHealthStatus status = problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe;
+        if (logger.IsEnabled(LogLevel.Debug))
+        {
+            logger.LogAwsKmsHealth(
+                options.KeyId,
+                status.ToString(),
+                metadata.KeyState?.Value ?? string.Empty,
+                metadata.KeyUsage?.Value ?? string.Empty,
+                metadata.KeySpec?.Value ?? string.Empty,
+                metadata.ExpirationModel?.Value ?? string.Empty,
+                problems.Count,
+                AwsErrors.ElapsedMs(start));
+        }
+
+        return new BackendHealth(status, component, problems);
     }
 
     /// <inheritdoc/>
@@ -363,19 +403,68 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
             : new StorageUnavailableException(AwsErrors.Describe(Service, operation, ex), ex);
     }
 
-    private async Task<T> CallAsync<T>(
-        string operation, Func<CancellationToken, Task<T>> call, Func<string, AmazonServiceException, Exception> map, CancellationToken cancellationToken)
+    /// <summary>Describes a request for Trace logs: parameter names and non-secret values; plaintext and ciphertext only as lengths.</summary>
+    private static string DescribeRequest(AmazonWebServiceRequest request, int maxErrorRetry) => request switch
     {
+        EncryptRequest r => Invariant($"KeyId={r.KeyId}, EncryptionAlgorithm={r.EncryptionAlgorithm}, EncryptionContext=[{DescribeContext(r.EncryptionContext)}], PlaintextLength={r.Plaintext?.Length ?? 0}, MaxErrorRetry={maxErrorRetry}"), // fixed text: AWS parameter names
+        DecryptRequest r => Invariant($"KeyId={r.KeyId}, EncryptionAlgorithm={r.EncryptionAlgorithm}, EncryptionContext=[{DescribeContext(r.EncryptionContext)}], CiphertextBlobLength={r.CiphertextBlob?.Length ?? 0}, MaxErrorRetry={maxErrorRetry}"), // fixed text: AWS parameter names
+        DescribeKeyRequest r => Invariant($"KeyId={r.KeyId}, MaxErrorRetry={maxErrorRetry}"), // fixed text: AWS parameter names
+        _ => request.GetType().Name,
+    };
+
+    /// <summary>Describes a response for Trace logs; plaintext and ciphertext only as lengths.</summary>
+    private static string DescribeResponse(object response) => response switch
+    {
+        EncryptResponse r => Invariant($"KeyId={r.KeyId}, EncryptionAlgorithm={r.EncryptionAlgorithm}, CiphertextBlobLength={r.CiphertextBlob?.Length ?? 0}"), // fixed text: AWS field names
+        DecryptResponse r => Invariant($"KeyId={r.KeyId}, EncryptionAlgorithm={r.EncryptionAlgorithm}, PlaintextLength={r.Plaintext?.Length ?? 0}"), // fixed text: AWS field names
+        DescribeKeyResponse r => Invariant($"Arn={r.KeyMetadata?.Arn}, KeyState={r.KeyMetadata?.KeyState}, KeyUsage={r.KeyMetadata?.KeyUsage}, KeySpec={r.KeyMetadata?.KeySpec}, ExpirationModel={r.KeyMetadata?.ExpirationModel}"), // fixed text: AWS field names
+        _ => response.GetType().Name,
+    };
+
+    private static string DescribeContext(Dictionary<string, string>? context)
+        => context is null ? string.Empty : string.Join(",", context.Select(pair => pair.Key + "=" + pair.Value));
+
+    private static string Invariant(FormattableString value) => FormattableString.Invariant(value);
+
+    private async Task<T> CallAsync<T>(
+        string operation,
+        AmazonWebServiceRequest request,
+        string target,
+        Func<CancellationToken, Task<T>> call,
+        Func<string, AmazonServiceException, Exception> map,
+        CancellationToken cancellationToken)
+    {
+        if (logger.IsEnabled(LogLevel.Trace))
+        {
+            logger.LogAwsRequest(Service, operation, DescribeRequest(request, options.MaxErrorRetry));
+        }
+
+        long start = Stopwatch.GetTimestamp();
         try
         {
-            return await AwsErrors.WithDeadlineAsync(Service, operation, options.OperationTimeout, call, cancellationToken).ConfigureAwait(false);
+            T response = await AwsErrors.WithDeadlineAsync(Service, operation, options.OperationTimeout, call, cancellationToken).ConfigureAwait(false);
+            AwsErrors.LogSucceeded(logger, Service, operation, target, start, response);
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                logger.LogAwsResponse(Service, operation, DescribeResponse(response!));
+            }
+
+            return response;
         }
         catch (AmazonServiceException ex)
         {
-            throw map(operation, ex);
+            Exception mapped = map(operation, ex);
+            AwsErrors.LogFailed(logger, Service, operation, target, start, ex, mapped.GetType().Name);
+            throw mapped;
+        }
+        catch (StorageUnavailableException) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogAwsCallTimedOut(Service, operation, target, options.OperationTimeout.TotalMilliseconds);
+            throw;
         }
         catch (Exception ex) when (AwsErrors.IsTransport(ex))
         {
+            logger.LogAwsCallUnreachable(Service, operation, target, ex.GetType().Name, AwsErrors.ElapsedMs(start));
             throw new StorageUnavailableException(AwsMessages.ServiceUnreachable.Filled(Service, operation), ex);
         }
     }

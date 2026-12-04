@@ -1,0 +1,133 @@
+using System.Text;
+
+using KeysGateway.Storage.Sqlite;
+using KeysGateway.TestUtilities;
+
+using Microsoft.Extensions.Logging;
+
+namespace KeysGateway.Storage.Tests;
+
+public sealed class SqliteLoggingTests : IDisposable
+{
+    private const string BodySecret = "body-secret-3f9c1a";
+    private const string IndexSecret = "index-value-7d2e4b";
+    private const string PayloadSecret = "payload-secret-a81c55";
+
+    private static readonly MetaPartition Partition = new(NamespaceId.Parse("ns-log"));
+    private static readonly MaterialPartition MaterialPart = new(NamespaceId.Parse("ns-log"));
+
+    private readonly string directory = Path.Combine(Path.GetTempPath(), "kg-storage-log-tests", Guid.NewGuid().ToString("N"));
+    private readonly CollectingLoggerFactory logs = new();
+
+    public SqliteLoggingTests() => Directory.CreateDirectory(directory);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Metadata_operations_are_traced_by_statement_without_bodies_or_index_values()
+    {
+        ILogger logger = logs.CreateLogger("metadata");
+        using SqliteMetadataStore store = await SqliteMetadataStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = Path.Combine(directory, "meta.db"), Logger = logger }, Ct);
+        MetaKey key = new(Partition, "obj:logged");
+
+        ETag v1 = (await store.TryInsertAsync(key, Doc(BodySecret), Ct)).GetValueOrDefault();
+        Assert.Null(await store.TryInsertAsync(key, Doc(BodySecret), Ct));
+        Assert.NotNull(await store.GetAsync(key, Ct));
+        Assert.Null(await store.GetAsync(new MetaKey(Partition, "obj:missing"), Ct));
+        ETag? v2 = await store.TryReplaceAsync(key, Doc(BodySecret + "-2"), v1, Ct);
+        Assert.NotNull(v2);
+        Assert.Null(await store.TryReplaceAsync(key, Doc(BodySecret + "-3"), v1, Ct));
+        MetaFilter filter = new("obj:", new Dictionary<string, string>(StringComparer.Ordinal) { ["kind"] = IndexSecret });
+        int found = 0;
+        await foreach (MetaEntry entry in store.QueryAsync(Partition, filter, new MetaPage(null, 10), Ct))
+        {
+            found++;
+        }
+
+        Assert.Equal(1, found);
+        string path = Path.Combine(directory, "meta.bak");
+        await store.BackupToAsync(path, Ct);
+
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
+        int[] expected = [7100, 7101, 7102, 7110, 7111, 7112, 7113, 7114, 7115, 7116, 7117, 7200, 7201, 7202, 7203];
+        foreach (int id in expected)
+        {
+            Assert.Contains(entries, e => e.EventId == id);
+        }
+
+        Assert.Contains(entries, e => e.EventId == 7116 && e.Level == LogLevel.Trace && e.Message.Contains("[kind]", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 7112 && e.Message.Contains("ns-log/obj:logged", StringComparison.Ordinal));
+        AssertNoSecrets(entries);
+    }
+
+    [Fact]
+    public async Task Material_operations_are_logged_without_payloads()
+    {
+        ILogger logger = logs.CreateLogger("material");
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = Path.Combine(directory, "material.db"), Logger = logger }, Ct);
+        MaterialRecordId a = MaterialRecordId.New();
+        MaterialRecordId b = MaterialRecordId.New();
+        ProtectedRecord record = new(1, Encoding.ASCII.GetBytes(PayloadSecret));
+
+        await store.PutAsync(MaterialPart, a, record, Ct);
+        await store.PutAsync(MaterialPart, a, record, Ct); // idempotent retry
+        await Assert.ThrowsAsync<StorageConflictException>(() => store.PutAsync(MaterialPart, a, new ProtectedRecord(1, new byte[] { 1 }), Ct));
+        await store.PutAsync(MaterialPart, b, record, Ct);
+        Assert.NotNull(await store.GetAsync(MaterialPart, a, Ct));
+        Assert.NotNull(await store.ScheduleDeletionAsync(MaterialPart, a, DeletionMode.Window(30), Ct));
+        Assert.Null(await store.ScheduleDeletionAsync(MaterialPart, a, DeletionMode.Window(30), Ct));
+        Assert.Null(await store.GetAsync(MaterialPart, a, Ct));
+        Assert.True(await store.CancelDeletionAsync(MaterialPart, a, Ct));
+        await store.MarkDestroyedAsync(MaterialPart, a, Ct);
+        await store.ScheduleDeletionAsync(MaterialPart, b, DeletionMode.Purge, Ct);
+        await foreach (MaterialRecordInfo info in store.ListAsync(MaterialPart, Ct))
+        {
+            Assert.Equal(a, info.Id);
+        }
+
+        Assert.Equal(0, await store.PurgeExpiredAsync(Ct));
+        await store.BackupToAsync(Path.Combine(directory, "material.bak"), Ct);
+        Assert.Equal(Health.BackendHealthStatus.Healthy, (await store.CheckHealthAsync(Ct)).Status);
+
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
+        int[] expected = [7200, 7201, 7202, 7203, 7206, 7207, 7208, 7209, 7210, 7211, 7212, 7220, 7221, 7222, 7223];
+        foreach (int id in expected)
+        {
+            Assert.Contains(entries, e => e.EventId == id);
+        }
+
+        Assert.Contains(entries, e => e.EventId == 7221 && e.Message.Contains("pending-deletion", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 7220 && e.Message.Contains(PayloadSecret.Length + " bytes", StringComparison.Ordinal));
+        AssertNoSecrets(entries);
+    }
+
+    public void Dispose()
+    {
+        logs.Dispose();
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (IOException)
+        {
+            // Best effort: pooled connections may still hold the file briefly.
+        }
+    }
+
+    private static MetaDocument Doc(string body)
+        => new(Encoding.UTF8.GetBytes(body), new Dictionary<string, string>(StringComparer.Ordinal) { ["kind"] = IndexSecret });
+
+    private static void AssertNoSecrets(IReadOnlyList<CollectingLoggerFactory.LogEntry> entries)
+    {
+        string payloadBase64 = Convert.ToBase64String(Encoding.ASCII.GetBytes(PayloadSecret));
+        foreach (CollectingLoggerFactory.LogEntry entry in entries)
+        {
+            Assert.DoesNotContain(BodySecret, entry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(IndexSecret, entry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(PayloadSecret, entry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(payloadBase64, entry.Message, StringComparison.Ordinal);
+        }
+    }
+}

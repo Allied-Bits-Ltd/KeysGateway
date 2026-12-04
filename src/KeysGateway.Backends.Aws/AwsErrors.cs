@@ -1,9 +1,12 @@
+using System.Diagnostics;
 using System.Net;
 
 using Amazon.Runtime;
 
 using KeysGateway.Backends.Aws.Translations;
 using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Backends.Aws;
 
@@ -105,6 +108,40 @@ internal static class AwsErrors
 
         return code;
     }
+
+    /// <summary>Returns the milliseconds elapsed since a <see cref="Stopwatch"/> timestamp, for logs.</summary>
+    /// <param name="start">The start timestamp.</param>
+    /// <returns>The elapsed milliseconds, rounded to two decimals.</returns>
+    public static double ElapsedMs(long start) => Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
+
+    /// <summary>Logs a successful call (Debug).</summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="service">The service name.</param>
+    /// <param name="operation">The API operation.</param>
+    /// <param name="target">The secret name or key identifier.</param>
+    /// <param name="start">The start timestamp.</param>
+    /// <param name="response">The response, or <see langword="null"/>.</param>
+    public static void LogSucceeded(ILogger logger, string service, string operation, string target, long start, object? response)
+    {
+        if (!logger.IsEnabled(LogLevel.Debug))
+        {
+            return;
+        }
+
+        AmazonWebServiceResponse? web = response as AmazonWebServiceResponse;
+        logger.LogAwsCallSucceeded(service, operation, target, web is null ? 0 : (int)web.HttpStatusCode, ElapsedMs(start), web?.ResponseMetadata?.RequestId ?? string.Empty);
+    }
+
+    /// <summary>Logs a call that failed with a service error (Debug).</summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="service">The service name.</param>
+    /// <param name="operation">The API operation.</param>
+    /// <param name="target">The secret name or key identifier.</param>
+    /// <param name="start">The start timestamp.</param>
+    /// <param name="ex">The service exception.</param>
+    /// <param name="handling">What the gateway makes of it (an exception type name).</param>
+    public static void LogFailed(ILogger logger, string service, string operation, string target, long start, AmazonServiceException ex, string handling)
+        => logger.LogAwsCallFailed(service, operation, target, SafeCode(ex), (int)ex.StatusCode, ElapsedMs(start), ex.RequestId ?? string.Empty, handling);
 
     /// <summary>Converts an SDK timestamp to UTC.</summary>
     /// <param name="value">The timestamp.</param>

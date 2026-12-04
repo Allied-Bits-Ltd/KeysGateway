@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -11,6 +12,8 @@ using Amazon.SecretsManager.Model;
 using KeysGateway.Backends.Aws.Translations;
 using KeysGateway.Health;
 using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Backends.Aws;
 
@@ -93,6 +96,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     private readonly AwsSecretsManagerStoreOptions options;
     private readonly IAmazonSecretsManager client;
     private readonly bool ownsClient;
+    private readonly ILogger logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AwsSecretsManagerMaterialStore"/> class with credentials from the
@@ -125,11 +129,13 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
 
     private AwsSecretsManagerMaterialStore(AwsSecretsManagerStoreOptions options, IAmazonSecretsManager client, bool ownsClient)
     {
+        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(client);
         Validate(options);
         this.options = options;
         this.client = client;
         this.ownsClient = ownsClient;
+        logger = options.Logger;
     }
 
     /// <summary>Validates a secret name prefix.</summary>
@@ -193,7 +199,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
 
             try
             {
-                await CallAsync("CreateSecret", t => client.CreateSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
+                await CallAsync("CreateSecret", request, name, t => client.CreateSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
                 exists = false;
             }
             catch (ResourceExistsException)
@@ -203,10 +209,12 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             catch (InvalidRequestException ex)
             {
                 // The name is held by a secret scheduled for deletion (or the request is otherwise refused).
+                logger.LogAwsSmPutRefused(name, "scheduled-for-deletion");
                 throw new StorageConflictException(AwsMessages.SmRecordScheduledForDeletion.CurrentValue, ex);
             }
             catch (ResourceNotFoundException ex)
             {
+                logger.LogAwsSmPutRefused(name, "kms-key-missing");
                 throw new StorageUnavailableException(AwsMessages.SmCreateResourceMissing.Filled("CreateSecret", nameof(AwsSecretsManagerStoreOptions.KmsKeyId)), ex);
             }
         }
@@ -217,16 +225,21 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         }
 
         // The name exists: either a retry of this put whose first response was lost, or a genuine conflict.
+        logger.LogAwsSmPutExists(name);
         byte[]? existing = await ReadStoredAsync(name, cancellationToken).ConfigureAwait(false);
         if (existing is null)
         {
+            logger.LogAwsSmPutRefused(name, "unreadable");
             throw new StorageConflictException(AwsMessages.SmRecordExistsUnreadable.CurrentValue);
         }
 
         if (!CryptographicOperations.FixedTimeEquals(existing, stored))
         {
+            logger.LogAwsSmPutRefused(name, "different-content");
             throw new StorageConflictException(AwsMessages.SmRecordAlreadyExists.CurrentValue);
         }
+
+        logger.LogAwsSmPutRetry(name);
     }
 
     /// <inheritdoc/>
@@ -261,15 +274,24 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
 
         try
         {
-            DeleteSecretResponse response = await CallAsync("DeleteSecret", t => client.DeleteSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
-            return AwsErrors.ToUtc(response.DeletionDate);
+            DeleteSecretResponse response = await CallAsync("DeleteSecret", request, request.SecretId, t => client.DeleteSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
+            DateTimeOffset? date = AwsErrors.ToUtc(response.DeletionDate);
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogAwsSmDeletionScheduled(
+                    request.SecretId, mode.Kind.ToString(), (int)(request.RecoveryWindowInDays ?? 0), mode.WindowDays, date?.ToString("O", CultureInfo.InvariantCulture) ?? string.Empty);
+            }
+
+            return date;
         }
         catch (ResourceNotFoundException)
         {
+            logger.LogAwsSmDeletionSkipped(request.SecretId, mode.Kind.ToString(), "not-found");
             return null;
         }
         catch (InvalidRequestException ex)
         {
+            logger.LogAwsSmDeletionSkipped(request.SecretId, mode.Kind.ToString(), "already-scheduled");
             if (mode.Kind == DeletionKind.Window)
             {
                 return null; // already scheduled for deletion
@@ -285,20 +307,22 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         RestoreSecretRequest request = new() { SecretId = SecretName(partition, id) };
         try
         {
-            await CallAsync("RestoreSecret", t => client.RestoreSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
+            await CallAsync("RestoreSecret", request, request.SecretId, t => client.RestoreSecretAsync(request, t), cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
+        catch (AmazonServiceException ex) when (ex is ResourceNotFoundException or InvalidRequestException)
         {
+            logger.LogAwsSmRestoreSkipped(request.SecretId, AwsErrors.SafeCode(ex));
             return false;
         }
 
         // A purged secret can still be restored until Secrets Manager completes the forced deletion: purge it again.
         if (await IsMarkedPurgedAsync(request.SecretId, cancellationToken).ConfigureAwait(false))
         {
+            logger.LogAwsSmRestoreRepurged(request.SecretId, PurgedStage);
             DeleteSecretRequest purge = new() { SecretId = request.SecretId, ForceDeleteWithoutRecovery = true };
             try
             {
-                await CallAsync("DeleteSecret", t => client.DeleteSecretAsync(purge, t), cancellationToken).ConfigureAwait(false);
+                await CallAsync("DeleteSecret", purge, purge.SecretId, t => client.DeleteSecretAsync(purge, t), cancellationToken).ConfigureAwait(false);
             }
             catch (ResourceNotFoundException)
             {
@@ -317,12 +341,14 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     private async Task MarkPurgedAsync(string name, CancellationToken cancellationToken)
     {
         GetSecretValueResponse current;
+        GetSecretValueRequest read = new() { SecretId = name };
         try
         {
-            current = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = name }, t), cancellationToken).ConfigureAwait(false);
+            current = await CallAsync("GetSecretValue", read, name, t => client.GetSecretValueAsync(read, t), cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
+        catch (AmazonServiceException ex) when (ex is ResourceNotFoundException or InvalidRequestException)
         {
+            logger.LogAwsSmPurgeMarkSkipped(name, AwsErrors.SafeCode(ex));
             return;
         }
 
@@ -333,17 +359,23 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
 
         if (current.VersionStages?.Contains(PurgedStage, StringComparer.Ordinal) != true)
         {
+            logger.LogAwsSmStageAttached(name, PurgedStage, current.VersionId ?? string.Empty);
             UpdateSecretVersionStageRequest stage = new() { SecretId = name, VersionStage = PurgedStage, MoveToVersionId = current.VersionId };
-            await CallAsync("UpdateSecretVersionStage", t => client.UpdateSecretVersionStageAsync(stage, t), cancellationToken).ConfigureAwait(false);
+            await CallAsync("UpdateSecretVersionStage", stage, name, t => client.UpdateSecretVersionStageAsync(stage, t), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            logger.LogAwsSmStagePresent(name, PurgedStage);
         }
     }
 
     private async Task<bool> IsMarkedPurgedAsync(string name, CancellationToken cancellationToken)
     {
         GetSecretValueResponse current;
+        GetSecretValueRequest read = new() { SecretId = name };
         try
         {
-            current = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = name }, t), cancellationToken).ConfigureAwait(false);
+            current = await CallAsync("GetSecretValue", read, name, t => client.GetSecretValueAsync(read, t), cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
         {
@@ -369,10 +401,11 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
 
         try
         {
-            await CallAsync("TagResource", t => client.TagResourceAsync(request, t), cancellationToken).ConfigureAwait(false);
+            await CallAsync("TagResource", request, request.SecretId, t => client.TagResourceAsync(request, t), cancellationToken).ConfigureAwait(false);
 
             // Records are written once, so the current version is the only one.
-            GetSecretValueResponse current = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = request.SecretId }, t), cancellationToken).ConfigureAwait(false);
+            GetSecretValueRequest read = new() { SecretId = request.SecretId };
+            GetSecretValueResponse current = await CallAsync("GetSecretValue", read, request.SecretId, t => client.GetSecretValueAsync(read, t), cancellationToken).ConfigureAwait(false);
             if (current.SecretBinary is { } binary)
             {
                 ZeroBuffer(binary);
@@ -380,13 +413,19 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
 
             if (current.VersionStages?.Contains(DestroyedStage, StringComparer.Ordinal) != true)
             {
+                logger.LogAwsSmStageAttached(request.SecretId, DestroyedStage, current.VersionId ?? string.Empty);
                 UpdateSecretVersionStageRequest stage = new() { SecretId = request.SecretId, VersionStage = DestroyedStage, MoveToVersionId = current.VersionId };
-                await CallAsync("UpdateSecretVersionStage", t => client.UpdateSecretVersionStageAsync(stage, t), cancellationToken).ConfigureAwait(false);
+                await CallAsync("UpdateSecretVersionStage", stage, request.SecretId, t => client.UpdateSecretVersionStageAsync(stage, t), cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                logger.LogAwsSmStagePresent(request.SecretId, DestroyedStage);
             }
         }
         catch (ResourceNotFoundException)
         {
             // Nothing to tag: the record does not exist (any more).
+            logger.LogAwsSmMarkDestroyedMissing(request.SecretId);
         }
         catch (InvalidRequestException ex)
         {
@@ -408,7 +447,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
                 MaxResults = 100,
                 NextToken = next,
             };
-            ListSecretsResponse response = await CallAsync("ListSecrets", t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
+            ListSecretsResponse response = await CallAsync("ListSecrets", request, prefix, t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
             foreach (SecretListEntry entry in response.SecretList ?? [])
             {
                 // The name filter is a prefix match; re-check it and skip anything that is not one of our records.
@@ -438,19 +477,24 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             MaxResults = 1,
         };
 
+        long start = Stopwatch.GetTimestamp();
+        BackendHealth health;
         try
         {
-            await CallAsync("ListSecrets", t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
-            return new BackendHealth(BackendHealthStatus.Healthy, component, []);
+            await CallAsync("ListSecrets", request, options.Prefix + "/", t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
+            health = new BackendHealth(BackendHealthStatus.Healthy, component, []);
         }
         catch (StorageUnavailableException ex)
         {
-            return new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
+            health = new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
         }
         catch (AmazonServiceException ex)
         {
-            return new BackendHealth(BackendHealthStatus.Degraded, component, [AwsErrors.Describe(Service, "ListSecrets", ex)]);
+            health = new BackendHealth(BackendHealthStatus.Degraded, component, [AwsErrors.Describe(Service, "ListSecrets", ex)]);
         }
+
+        logger.LogAwsSmHealth(component, health.Status.ToString(), AwsErrors.ElapsedMs(start));
+        return health;
     }
 
     /// <inheritdoc/>
@@ -533,6 +577,22 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         return new StorageUnavailableException(message, ex);
     }
 
+    /// <summary>Describes a response for Trace logs; the secret value only as a length.</summary>
+    private static string DescribeResponse(object response) => response switch
+    {
+        CreateSecretResponse r => Invariant($"ARN={r.ARN}, VersionId={r.VersionId}"), // fixed text: AWS field names
+        GetSecretValueResponse r => Invariant($"ARN={r.ARN}, VersionId={r.VersionId}, VersionStages=[{string.Join(",", r.VersionStages ?? [])}], SecretBinaryLength={r.SecretBinary?.Length ?? 0}, CreatedDate={r.CreatedDate:O}"), // fixed text: AWS field names
+        DeleteSecretResponse r => Invariant($"ARN={r.ARN}, DeletionDate={r.DeletionDate:O}"), // fixed text: AWS field names
+        RestoreSecretResponse r => Invariant($"ARN={r.ARN}"), // fixed text: AWS field names
+        UpdateSecretVersionStageResponse r => Invariant($"ARN={r.ARN}"), // fixed text: AWS field names
+        ListSecretsResponse r => Invariant($"Entries={r.SecretList?.Count ?? 0}, NextTokenSet={!string.IsNullOrEmpty(r.NextToken)}"), // fixed text: AWS field names
+        _ => response.GetType().Name,
+    };
+
+    private static string DescribeTags(List<Tag>? tags) => tags is null ? string.Empty : string.Join(",", tags.Select(t => t.Key + "=" + t.Value));
+
+    private static string Invariant(FormattableString value) => FormattableString.Invariant(value);
+
     private string NamespacePrefix(MaterialPartition partition)
     {
         if (partition.Namespace.IsDefault)
@@ -563,16 +623,18 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         GetSecretValueResponse response;
         try
         {
-            response = await CallAsync("GetSecretValue", t => client.GetSecretValueAsync(request, t), cancellationToken).ConfigureAwait(false);
+            response = await CallAsync("GetSecretValue", request, name, t => client.GetSecretValueAsync(request, t), cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is ResourceNotFoundException or InvalidRequestException)
         {
             // InvalidRequestException: the secret is scheduled for deletion and its value cannot be retrieved.
+            logger.LogAwsSmReadRefused(name, ex is ResourceNotFoundException ? "not-found" : "scheduled-for-deletion");
             return null;
         }
 
-        if (response.VersionStages?.Exists(s => s is DestroyedStage or PurgedStage) == true)
+        if (response.VersionStages?.Find(s => s is DestroyedStage or PurgedStage) is { } label)
         {
+            logger.LogAwsSmReadRefused(name, label);
             if (response.SecretBinary is { } destroyed)
             {
                 ZeroBuffer(destroyed);
@@ -600,19 +662,59 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     /// Runs a call under the operation deadline and maps transient, throttling and authorization failures to
     /// <see cref="StorageUnavailableException"/>. Resource-state exceptions are left for the caller.
     /// </summary>
-    private async Task<T> CallAsync<T>(string operation, Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)
+    private async Task<T> CallAsync<T>(string operation, AmazonWebServiceRequest request, string target, Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)
     {
+        if (logger.IsEnabled(LogLevel.Trace))
+        {
+            logger.LogAwsRequest(Service, operation, DescribeRequest(request));
+        }
+
+        long start = Stopwatch.GetTimestamp();
         try
         {
-            return await AwsErrors.WithDeadlineAsync(Service, operation, options.OperationTimeout, call, cancellationToken).ConfigureAwait(false);
+            T response = await AwsErrors.WithDeadlineAsync(Service, operation, options.OperationTimeout, call, cancellationToken).ConfigureAwait(false);
+            AwsErrors.LogSucceeded(logger, Service, operation, target, start, response);
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                logger.LogAwsResponse(Service, operation, DescribeResponse(response!));
+            }
+
+            return response;
         }
         catch (AmazonServiceException ex) when (ex is not (ResourceNotFoundException or ResourceExistsException or InvalidRequestException))
         {
-            throw Translate(operation, ex);
+            StorageUnavailableException mapped = Translate(operation, ex);
+            AwsErrors.LogFailed(logger, Service, operation, target, start, ex, nameof(StorageUnavailableException));
+            throw mapped;
+        }
+        catch (AmazonServiceException ex)
+        {
+            // Resource-state errors: the caller decides (and logs its decision).
+            AwsErrors.LogFailed(logger, Service, operation, target, start, ex, ex.GetType().Name);
+            throw;
+        }
+        catch (StorageUnavailableException) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogAwsCallTimedOut(Service, operation, target, options.OperationTimeout.TotalMilliseconds);
+            throw;
         }
         catch (Exception ex) when (AwsErrors.IsTransport(ex))
         {
+            logger.LogAwsCallUnreachable(Service, operation, target, ex.GetType().Name, AwsErrors.ElapsedMs(start));
             throw new StorageUnavailableException(AwsMessages.ServiceUnreachable.Filled(Service, operation), ex);
         }
     }
+
+    /// <summary>Describes a request for Trace logs: parameter names and non-secret values; the secret value only as a length.</summary>
+    private string DescribeRequest(AmazonWebServiceRequest request) => request switch
+    {
+        CreateSecretRequest r => Invariant($"Name={r.Name}, KmsKeyId={r.KmsKeyId}, Tags=[{DescribeTags(r.Tags)}], SecretBinaryLength={r.SecretBinary?.Length ?? 0}, ClientRequestTokenSet={!string.IsNullOrEmpty(r.ClientRequestToken)}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        GetSecretValueRequest r => Invariant($"SecretId={r.SecretId}, VersionStage={r.VersionStage}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        DeleteSecretRequest r => Invariant($"SecretId={r.SecretId}, RecoveryWindowInDays={r.RecoveryWindowInDays}, ForceDeleteWithoutRecovery={r.ForceDeleteWithoutRecovery}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        RestoreSecretRequest r => Invariant($"SecretId={r.SecretId}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        UpdateSecretVersionStageRequest r => Invariant($"SecretId={r.SecretId}, VersionStage={r.VersionStage}, MoveToVersionId={r.MoveToVersionId}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        TagResourceRequest r => Invariant($"SecretId={r.SecretId}, Tags=[{DescribeTags(r.Tags)}], MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        ListSecretsRequest r => Invariant($"Filters=[{string.Join("; ", (r.Filters ?? []).Select(f => f.Key + "=" + string.Join("|", f.Values ?? [])))}], MaxResults={r.MaxResults}, IncludePlannedDeletion={r.IncludePlannedDeletion}, NextTokenSet={!string.IsNullOrEmpty(r.NextToken)}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        _ => request.GetType().Name,
+    };
 }
