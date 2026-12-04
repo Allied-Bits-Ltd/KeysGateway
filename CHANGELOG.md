@@ -28,6 +28,9 @@ The first release will be 1.0.0.
 - Localizable messages: logs, errors, health problems, configuration errors and command output come from
   translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
   stay English unless `Localization:LocalizeProtocolMessages` is on.
+- The token pepper can be read from a file (`Vault:TokenPepperFile`, `Kmip:CredentialPepperFile`) instead of an
+  environment variable; `pepper create --out <file>` writes a new owner-only file, and `token create` and
+  `kmip-credential create` accept `--pepper-file <file>`.
 
 ### Changed
 

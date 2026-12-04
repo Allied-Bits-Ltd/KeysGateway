@@ -30,6 +30,13 @@ public sealed class KmipConfiguration
     /// </summary>
     public string CredentialPepperEnvironmentVariable { get; set; } = "KEYSGATEWAY_TOKEN_PEPPER";
 
+    /// <summary>
+    /// Gets or sets a file that holds the base64 pepper for client-rule credential hashes. If set, the pepper is read
+    /// from this file and <see cref="CredentialPepperEnvironmentVariable"/> is ignored. A relative path is resolved
+    /// against the content root.
+    /// </summary>
+    public string? CredentialPepperFile { get; set; }
+
     /// <summary>Gets or sets the maximum number of connections.</summary>
     public int MaxConnections { get; set; } = 256;
 

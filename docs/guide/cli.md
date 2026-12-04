@@ -6,7 +6,7 @@ entry point is `dotnet /app/KeysGateway.Server.dll`, so the same arguments follo
 | Command | Purpose |
 |---|---|
 | `KeysGateway.Server` | run the gateway |
-| `KeysGateway.Server pepper create` | create a random token pepper |
+| `KeysGateway.Server pepper create [--out <file>]` | create a random token pepper, printed or written to a new owner-only file |
 | `KeysGateway.Server token create` | create a Vault token and its hash |
 | `KeysGateway.Server kmip-credential create <username>` | create a password and hash for a KMIP header credential |
 | `KeysGateway.Server admin <command>` | offline administration: `backup`, `check`, `rebuild-metadata`, `help` |
@@ -71,23 +71,36 @@ Arguments that are not one of the commands below start the gateway.
 ## pepper create
 
 ```text
-KeysGateway.Server pepper create
+KeysGateway.Server pepper create [--out <file>]
 ```
 
 Prints a new random pepper: 32 random bytes, base64-encoded, on one line. Exit code 0. It needs no configuration.
 
-Store the value in a secret store and give it to the gateway and the `admin` commands in `KEYSGATEWAY_TOKEN_PEPPER` (or
-the variable you configured). Every token hash and KMIP credential hash depends on it: a new pepper means new hashes
-for every token and credential.
+With `--out <file>`, nothing secret is printed: the pepper goes into a new file and the command prints only a message
+naming the file. The missing parent directories are created (mode 0700 on Linux and macOS), and the file is created
+exclusively, with mode 0600 on Linux and macOS; on Windows it inherits the ACL of its directory, so create it in a
+directory that only the service account and administrators can read. An existing file is never overwritten: the command
+fails with exit code 2.
+
+Store the value in a secret store and give it to the gateway and the `admin` commands in a file
+(`Vault:TokenPepperFile`) or in `KEYSGATEWAY_TOKEN_PEPPER` (or the variable you configured). Every token hash and KMIP
+credential hash depends on it: a new pepper means new hashes for every token and credential.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | pepper created |
+| 2 | with `--out`: the file exists, cannot be written, or the option has no value; nothing is written over an existing file |
 
 ## token create
 
 ```text
-KeysGateway.Server token create [<pepper-variable>]
+KeysGateway.Server token create [<pepper-variable>] [--pepper-file <file>]
 ```
 
 Creates a random Vault token and computes its hash with the pepper. `<pepper-variable>` is the name of the environment
-variable that holds the pepper; the default is `KEYSGATEWAY_TOKEN_PEPPER`. Use the same pepper as the gateway.
+variable that holds the pepper; the default is `KEYSGATEWAY_TOKEN_PEPPER`. With `--pepper-file <file>` the pepper is
+read from the file instead (a byte order mark and trailing whitespace are ignored) and the variable is not used. Use the
+same pepper as the gateway.
 
 Output (two lines; the token is shown only here):
 
@@ -103,16 +116,18 @@ The token is never stored by the gateway; if it is lost, create a new one.
 |---|---|
 | 0 | token created |
 | 2 | the pepper variable is not set, not valid base64, or shorter than 32 bytes (the message names the variable, never its value); nothing is printed on standard output |
+| 2 | with `--pepper-file`: the file cannot be read, is empty, is not valid base64, or holds fewer than 32 bytes (the message names the file, never its content); `--pepper-file` has no value |
 
 ## kmip-credential create
 
 ```text
-KeysGateway.Server kmip-credential create <username> [<pepper-variable>]
+KeysGateway.Server kmip-credential create <username> [<pepper-variable>] [--pepper-file <file>]
 ```
 
 Creates a random password for a KMIP header credential (a second factor on top of the client certificate) and computes
 its hash. `<pepper-variable>` defaults to `KEYSGATEWAY_TOKEN_PEPPER`; it must name the variable the gateway uses for
-`Kmip:CredentialPepperEnvironmentVariable`.
+`Kmip:CredentialPepperEnvironmentVariable`. With `--pepper-file <file>` the pepper is read from the file, as for
+`token create`; it must be the file the gateway uses for `Kmip:CredentialPepperFile`.
 
 Output:
 
@@ -130,6 +145,7 @@ and password. See [clients.md](clients.md#username-and-password-header-credentia
 | 0 | credential created |
 | 2 | the pepper variable is not set, not valid base64, or shorter than 32 bytes; nothing is printed on standard output |
 | 2 | the pepper variable is not set: `Set <variable> to the base64 pepper first (see 'pepper create').` |
+| 2 | with `--pepper-file`: the file cannot be read, is empty, is not valid base64, or holds fewer than 32 bytes |
 
 ## admin
 

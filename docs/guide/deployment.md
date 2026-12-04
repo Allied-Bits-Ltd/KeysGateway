@@ -237,15 +237,18 @@ openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out c
 The server binary creates these secrets itself. Run the commands in a terminal whose output is not logged: they print
 secrets once.
 
-**Token pepper.** A random 32-byte value in base64. The server reads it from `KEYSGATEWAY_TOKEN_PEPPER` (or the
-variable named by `Vault:TokenPepperEnvironmentVariable`). It is required whenever the Vault API is enabled.
+**Token pepper.** A random 32-byte value in base64. The server reads it from the file named by
+`Vault:TokenPepperFile` or, if no file is set, from `KEYSGATEWAY_TOKEN_PEPPER` (or the variable named by
+`Vault:TokenPepperEnvironmentVariable`). It is required whenever the Vault API is enabled.
 
 ```sh
-KeysGateway.Server pepper create
+KeysGateway.Server pepper create                          # prints it
+KeysGateway.Server pepper create --out <path-to-pepper>   # writes it to a new owner-only file, prints nothing secret
 ```
 
-Store the output in your secret store, and give it to the server as an environment variable. Changing it later
-invalidates every token hash and KMIP credential hash.
+Store the output in your secret store, and give it to the server as a file or an environment variable. A file is
+preferable (see the service sections below). Changing the pepper later invalidates every token hash and KMIP credential
+hash.
 
 **Vault tokens.** With the pepper in the environment:
 
@@ -317,14 +320,23 @@ icacls "C:\ProgramData\KeysGateway" /grant "NT SERVICE\KeysGateway:(OI)(CI)R"
 icacls "D:\KeysGatewayData" /grant "NT SERVICE\KeysGateway:(OI)(CI)M"
 ```
 
-Give the service its environment variables through the service's `Environment` registry value. Only the service sees
-them; administrators can read them in the registry.
+Give the service the token pepper in a file, not in the service's `Environment` registry value: that registry key is
+readable by `BUILTIN\Users`, so every local user could read the pepper there. Put the file in a directory that only
+`SYSTEM`, the Administrators and `NT SERVICE\KeysGateway` can read, and point `Vault:TokenPepperFile` at it:
 
 ```powershell
-New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\KeysGateway" -Name Environment -PropertyType MultiString `
-  -Value @("KEYSGATEWAY_TOKEN_PEPPER=<pepper>") -Force
-sc.exe start KeysGateway
+$dir = "C:\ProgramData\KeysGateway\secrets"
+New-Item -ItemType Directory -Force $dir | Out-Null
+icacls $dir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "NT SERVICE\KeysGateway:(OI)(CI)R"
+& "C:\Program Files\KeysGateway\KeysGateway.Server.exe" pepper create --out "$dir\token-pepper"
 ```
+
+Create the file after the directory ACL is set, so it inherits it. Then set `"Vault": { "TokenPepperFile": "C:\\ProgramData\\KeysGateway\\secrets\\token-pepper" }`
+in `appsettings.json` (or pass `--KeysGateway:Vault:TokenPepperFile=...` in the service's command line) and start the
+service with `sc.exe start KeysGateway`. These Windows commands have not yet been verified on a running service.
+
+Other environment variables (for example cloud credentials) can still be given to the service through its
+`Environment` registry value, but do not put secrets there.
 
 If the configuration is invalid, the service stops at once. The list of errors goes to standard error, before the
 service integration starts, so run the same command line in a console (with the same environment variables) to see it.
@@ -351,7 +363,20 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin keysgateway
 sudo install -d -o keysgateway -g keysgateway -m 0700 /var/lib/keysgateway
 ```
 
-`/etc/keysgateway/keysgateway.env`:
+The preferred way to give the service the pepper is a systemd credential. systemd copies the file into a private,
+memory-backed directory that only the service can read, and exposes it as `%d/token-pepper`; the file itself can stay
+readable by `root` only:
+
+```sh
+sudo install -d -m 0700 /etc/keysgateway/secrets
+sudo KeysGateway.Server pepper create --out /etc/keysgateway/secrets/token-pepper
+```
+
+The unit below uses `LoadCredential=` and passes the path with `--KeysGateway:Vault:TokenPepperFile`. The `LoadCredential`
+setup has not yet been verified on a running service.
+
+Alternatively, keep the pepper in an environment file (`/etc/keysgateway/keysgateway.env`, mode 0600, owned by `root`) and
+use `EnvironmentFile=` instead of `LoadCredential=`:
 
 ```sh
 KEYSGATEWAY_TOKEN_PEPPER=<pepper>
@@ -370,8 +395,8 @@ Type=notify
 User=keysgateway
 Group=keysgateway
 WorkingDirectory=/etc/keysgateway
-ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway
-EnvironmentFile=/etc/keysgateway/keysgateway.env
+LoadCredential=token-pepper:/etc/keysgateway/secrets/token-pepper
+ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=%d/token-pepper
 Restart=on-failure
 NoNewPrivileges=true
 
@@ -379,8 +404,9 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
-systemd reads the environment file as root before it starts the process, so the file can stay readable by root only.
-Start the service and follow its log:
+systemd reads the credential file as root before it starts the process, so the file can stay readable by root only. With
+the environment file instead, replace `LoadCredential=` by `EnvironmentFile=/etc/keysgateway/keysgateway.env` and drop
+the `--KeysGateway:Vault:TokenPepperFile` argument. Start the service and follow its log:
 
 ```sh
 sudo systemctl daemon-reload

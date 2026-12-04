@@ -32,7 +32,7 @@ This page is based on the gateway's threat model, the security review done befor
 | Metadata store (SQLite) | names, KV mount and paths, attributes, states and dates in clear inside each document; the wrapped root key; keyed MACs of the material; record identifiers | key material; DEKs; the unwrapped root key. Storage keys use keyed hashes, so a listing does not confirm guessed names |
 | Material store (Secrets Manager, Key Vault secrets, SQLite material) | one record per object or KV version: a cleartext header (namespace, object and record identifiers, kind, algorithm, length), the wrapped DEK and the AES-GCM ciphertext; store-side names and tags such as `kg:ns` | key material; names given at creation (they are inside the encrypted descriptor) |
 | KEK (AWS KMS key or Azure Key Vault key) | wrap and unwrap requests for 32-byte DEKs and root keys, with their context | the material records |
-| Configuration | token hashes, credential hashes, client rules, `RootKeyCheck` values, paths to certificates and keys | tokens, passwords and the pepper (the pepper comes from an environment variable) |
+| Configuration | token hashes, credential hashes, client rules, `RootKeyCheck` values, paths to certificates and keys | tokens, passwords and the pepper (the pepper comes from a file or an environment variable) |
 
 Reading plaintext needs read access to the material store **and** unwrap rights on the KEK. Every KMS `Decrypt` and Key
 Vault `UnwrapKey` call is visible in the cloud provider's own audit log (CloudTrail, Azure Monitor).
@@ -141,9 +141,17 @@ TLS 1.3 on Windows needs Windows Server 2022 or Windows 11.
 - **KMIP header credentials** are created with `KeysGateway.Server kmip-credential create <username>`. Only a peppered,
   length-prefixed HMAC of username and password is stored.
 - **The pepper** is a random secret of at least 32 bytes, in base64, created with `KeysGateway.Server pepper create`. It
-  is read from an environment variable: `Vault:TokenPepperEnvironmentVariable` and
-  `Kmip:CredentialPepperEnvironmentVariable`, both `KEYSGATEWAY_TOKEN_PEPPER` by default. It is never in the
-  configuration file. Without it, a leaked configuration does not let anyone test token guesses offline.
+  is read from a file (`Vault:TokenPepperFile`, `Kmip:CredentialPepperFile`) or, if no file is set, from an environment
+  variable (`Vault:TokenPepperEnvironmentVariable` and `Kmip:CredentialPepperEnvironmentVariable`, both
+  `KEYSGATEWAY_TOKEN_PEPPER` by default). Its value is never in the configuration file. Without it, a leaked
+  configuration does not let anyone test token guesses offline.
+- **Pepper file permissions.** Prefer the file. `KeysGateway.Server pepper create --out <file>` creates it exclusively
+  and with mode 0600 on Linux and macOS. On Windows a file inherits the ACL of its directory, so keep it in a directory
+  that only `SYSTEM`, the Administrators and the service account can read (see [Deployment](deployment.md)). Do not use the
+  service's `Environment` registry value for the pepper: that key can be read by every local user. Under systemd,
+  `LoadCredential=` gives the service a private copy that no other user can read. The pepper is read once at start-up
+  (and again for `Kmip:CredentialPepperFile` when it changes); a file that is world-readable, or a backup of it, exposes
+  every token hash to offline guessing.
 - **Rotation.** Add the new token hash, give the client the new token, then remove the old hash. The change applies
   without a restart. A configuration that fails validation is refused as a whole, and the previous set stays active.
 
@@ -234,7 +242,7 @@ Each item names the setting or behaviour it relies on.
 | 14 | Use a dedicated CA for gateway clients, or pin rules to key fingerprints. Turn on revocation checking if the CA publishes CRLs or OCSP. | `Kmip:TrustedClientCaPaths`, `SpkiSha256` / `CertificateSha256`, `Kmip:RevocationMode` |
 | 15 | Give each client host its own certificate and rule (pg_tde standbys included). | `Kmip:ClientRules` |
 | 16 | Use server certificates whose names match the address clients use. | `Kmip:CertificatePath`, `Vault:CertificatePath` |
-| 17 | Keep the pepper in your secret store and pass it as an environment variable. | `KEYSGATEWAY_TOKEN_PEPPER` (or the variable named in `Vault:TokenPepperEnvironmentVariable`) |
+| 17 | Keep the pepper in your secret store and give it to the service as a file only it can read (or as an environment variable). | `Vault:TokenPepperFile` (or `KEYSGATEWAY_TOKEN_PEPPER`, or the variable named in `Vault:TokenPepperEnvironmentVariable`) |
 | 18 | Keep the rate limit on. | `RateLimit:PermitsPerSecond`, `RateLimit:Burst` |
 | 19 | Keep the plaintext cache off unless KEK latency or availability needs it. | `Cache:PlaintextTtl: 00:00:00` |
 | 20 | Keep the audit category at Information or lower, and ship it to a log store that the gateway's host cannot alter. | `Logging:LogLevel:KeysGateway.Audit` |

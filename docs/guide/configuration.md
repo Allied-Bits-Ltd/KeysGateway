@@ -60,14 +60,19 @@ Configuration files hold no secrets. They hold only hashes, file paths and the n
 
 | Secret | Where it comes from |
 |---|---|
-| Vault token pepper | The environment variable named by `Vault:TokenPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`): base64, at least 32 bytes. Create it with `KeysGateway.Server pepper create`. Required whenever the Vault API is enabled, in both modes. |
-| KMIP credential pepper | The environment variable named by `Kmip:CredentialPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`, the same pepper). Required only if a client rule has a credential. |
+| Vault token pepper | The file named by `Vault:TokenPepperFile` (base64, at least 32 bytes; a UTF-8 byte order mark and trailing whitespace are ignored), or, if no file is set, the environment variable named by `Vault:TokenPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`). If both are set, the file is used and the gateway logs a start-up warning. Create it with `KeysGateway.Server pepper create` (`--out <file>` writes a new owner-only file). Required whenever the Vault API is enabled, in both modes. |
+| KMIP credential pepper | The file named by `Kmip:CredentialPepperFile`, or, if no file is set, the environment variable named by `Kmip:CredentialPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`, the same pepper). The file wins if both are set. Required only if a client rule has a credential. |
 | Vault tokens | Only their keyed hash is configured (`Vault:Tokens:TokenHash`). `KeysGateway.Server token create` prints the token once and its hash. |
 | KMIP client-rule passwords | Only their keyed hash is configured (`CredentialPasswordHash`). `KeysGateway.Server kmip-credential create <username>` prints the password once and its hash. |
 | TLS private keys | PEM files referenced by path (`CertificateKeyPath`). The key must not be encrypted; protect it with file permissions. |
 | Development key | The environment variable named by `Protector:DevelopmentKeyEnvironmentVariable`: base64, exactly 32 bytes. Development mode only. |
 | AWS credentials | The AWS SDK default credential chain: environment variables, shared profile, web identity (IRSA), ECS task role, EC2 instance profile. There are no AWS key settings. |
 | Azure credentials | A managed identity, workload identity or client certificate (`AzureCredential`). Client secrets are not supported. Workload identity reads its settings from the environment variables the Azure SDK defines (for example `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE`) unless `ClientId` and `TenantId` are set. |
+
+A pepper file is preferable to an environment variable: the file can be given to the service alone (see
+[Deployment](deployment.md)), while the environment of a service is visible to more accounts than its files. Keep the
+file in a directory only the service account and administrators can read; a relative path resolves against the content
+root. The messages about the file name its path, never its content.
 
 The token hashes and KMIP password hashes are HMAC-SHA-256 values keyed with the pepper. If you change the pepper,
 every configured `TokenHash` and `CredentialPasswordHash` stops matching, and you must create new tokens and passwords.
@@ -135,7 +140,7 @@ reloadable settings changes (checked every 30 seconds by last-write time), it re
 | `Kmip:CertificatePath`, `Kmip:CertificateKeyPath` | new KMIP connections use the new certificate |
 | `Kmip:TrustedClientCaPaths` | new KMIP connections are validated against the new CA set |
 | `Kmip:RevocationMode` | new KMIP connections are checked with the new mode |
-| `Kmip:CredentialPepperEnvironmentVariable` | the next request checks header credentials with the pepper from the newly named variable (the variable's value itself is read from the process environment, which does not change while it runs) |
+| `Kmip:CredentialPepperEnvironmentVariable`, `Kmip:CredentialPepperFile` | the next request checks header credentials with the pepper from the newly named variable or file. The variable's value itself is read from the process environment, which does not change while it runs; the file is read again, and a change of its content (last-write time) triggers a reload too |
 | `Kmip:ClientRules` | open KMIP connections re-match their certificate against the new rules at their next request; new connections use them at once |
 | `Vault:CertificatePath`, `Vault:CertificateKeyPath` | new TLS handshakes use the new certificate (only if the Vault API was started with `https`) |
 | `Vault:Tokens` | the next request uses the new token list |
@@ -394,7 +399,8 @@ The KMIP endpoint: TTLV over TLS 1.2 or 1.3 with mandatory client certificates.
 | `CertificateKeyPath` | string | none | Server private key, PEM, not encrypted. Required. | yes |
 | `TrustedClientCaPaths` | list of strings | empty | PEM files with the CA certificates that may issue client certificates. A file may hold several certificates. At least one CA is required. | yes |
 | `ClientRules` | list | empty | Map client certificates to namespaces and permissions. See [`Kmip:ClientRules`](#kmipclientrules). | yes |
-| `CredentialPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 pepper (at least 32 bytes) for client-rule credential hashes. Read only if a rule has a credential. | yes |
+| `CredentialPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 pepper (at least 32 bytes) for client-rule credential hashes. Read only if a rule has a credential, and only if `CredentialPepperFile` is not set. | yes |
+| `CredentialPepperFile` | string | none | File with the base64 pepper (at least 32 bytes) for client-rule credential hashes. If set, it is used instead of the environment variable. A relative path resolves against the content root. | yes |
 | `MaxConnections` | integer | `256` | Maximum number of open KMIP connections, 1 to 100000. | no |
 | `RevocationMode` | string | `NoCheck` | Revocation check of client certificates: `NoCheck`, `Online` (fetches the CRLs or OCSP responses named in the certificates) or `Offline` (the operating system's cached CRLs only). With `Online` or `Offline`, a certificate whose status cannot be determined is refused. | yes (new connections) |
 
@@ -474,7 +480,8 @@ HTTP/2.
 | `Url` | string | `https://0.0.0.0:8200` | Listen URL. The host must be an IP address, `localhost`, `0.0.0.0` or `[::]`. Production mode requires `https`. | no |
 | `CertificatePath` | string | none | TLS certificate, PEM. Required with `https`. | yes |
 | `CertificateKeyPath` | string | none | TLS private key, PEM, not encrypted. Required with `https`. | yes |
-| `TokenPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 token pepper, at least 32 bytes. Required in both modes. | no |
+| `TokenPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 token pepper, at least 32 bytes. Required in both modes unless `TokenPepperFile` is set. | no |
+| `TokenPepperFile` | string | none | File with the base64 token pepper, at least 32 bytes. If set, it is used and the environment variable is ignored (a start-up warning is logged if the variable is set too). A relative path resolves against the content root. | no |
 | `Mounts` | list | empty | KV v2 mounts. See [`Vault:Mounts`](#vaultmounts). | no |
 | `Tokens` | list | empty | Tokens. See [`Vault:Tokens`](#vaulttokens). | yes |
 

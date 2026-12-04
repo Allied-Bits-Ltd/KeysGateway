@@ -95,6 +95,90 @@ public sealed class GatewayComposerTests : IDisposable
     }
 
     [Fact]
+    public async Task Pepper_file_wins_over_the_variable_and_warns()
+    {
+        string file = Path.Combine(dir, "pepper");
+        await File.WriteAllTextAsync(file, Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray()) + "\r\n", Ct);
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.TokenPepperFile = file;
+        env["KEYSGATEWAY_TOKEN_PEPPER"] = "not base64 and ignored";
+
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
+
+        Assert.Equal(Enumerable.Repeat((byte)7, 32).ToArray(), runtime.Vault!.TokenPepper);
+        string warning = Assert.Single(runtime.Warnings);
+        Assert.Contains(file, warning, StringComparison.Ordinal);
+        Assert.Contains("KEYSGATEWAY_TOKEN_PEPPER", warning, StringComparison.Ordinal);
+        Assert.DoesNotContain("not base64", warning, StringComparison.Ordinal);
+        Dispose(runtime);
+    }
+
+    [Fact]
+    public async Task A_pepper_file_alone_needs_no_variable_and_no_warning()
+    {
+        string file = Path.Combine(dir, "pepper");
+        await File.WriteAllTextAsync(file, Convert.ToBase64String(new byte[32]), Ct);
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.TokenPepperFile = file;
+        config.Kmip.CredentialPepperFile = file;
+        config.Kmip.ClientRules[0].CredentialUsername = "sbb";
+        config.Kmip.ClientRules[0].CredentialPasswordHash = new string('0', 64);
+
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, _ => null, Ct);
+
+        Assert.Empty(runtime.Warnings);
+        Dispose(runtime);
+    }
+
+    [Theory]
+    [InlineData("", "is empty")]
+    [InlineData("not base64!", "not valid base64")]
+    [InlineData("AAAAAAAAAAAAAAAAAAAAAA==", "at least 32 bytes")]
+    public async Task A_bad_pepper_file_is_reported_without_its_content(string content, string expected)
+    {
+        string file = Path.Combine(dir, "pepper");
+        await File.WriteAllTextAsync(file, content, Ct);
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.TokenPepperFile = file;
+
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+
+        Assert.Contains(ex.Errors, e => e.Contains(expected, StringComparison.Ordinal));
+        if (content.Length > 0)
+        {
+            Assert.DoesNotContain(ex.Errors, e => e.Contains(content, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task A_missing_pepper_file_is_reported_with_its_path_and_the_variable_is_not_tried()
+    {
+        string file = Path.Combine(dir, "absent");
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.TokenPepperFile = file;
+
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+
+        Assert.Contains(ex.Errors, e => e.Contains(file, StringComparison.Ordinal));
+        Assert.DoesNotContain(ex.Errors, e => e.Contains("environment variable", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_short_credential_pepper_file_is_reported_with_its_path()
+    {
+        string file = Path.Combine(dir, "short");
+        await File.WriteAllTextAsync(file, "AAAAAAAAAAAAAAAAAAAAAA==", Ct);
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Kmip.CredentialPepperFile = file;
+        config.Kmip.ClientRules[0].CredentialUsername = "sbb";
+        config.Kmip.ClientRules[0].CredentialPasswordHash = new string('0', 64);
+
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+
+        Assert.Contains(ex.Errors, e => e.Contains(file, StringComparison.Ordinal) && e.Contains("at least 32 bytes", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Kmip_requires_certificates_and_client_cas()
     {
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");

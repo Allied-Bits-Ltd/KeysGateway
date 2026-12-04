@@ -25,6 +25,8 @@ public sealed class ConfigurationPathsTests
         config.Kmip.TrustedClientCaPaths.Add("certs/ca2.pem");
         config.Vault.CertificatePath = "certs/vault.pem";
         config.Vault.CertificateKeyPath = "certs/vault.key";
+        config.Vault.TokenPepperFile = "secrets/token-pepper";
+        config.Kmip.CredentialPepperFile = "secrets/credential-pepper";
 
         ConfigurationPaths.Resolve(config, Root);
 
@@ -37,6 +39,8 @@ public sealed class ConfigurationPathsTests
         Assert.Equal([Path.Combine(Root, "certs", "ca1.pem"), Path.Combine(Root, "certs", "ca2.pem")], config.Kmip.TrustedClientCaPaths);
         Assert.Equal(Path.Combine(Root, "certs", "vault.pem"), config.Vault.CertificatePath);
         Assert.Equal(Path.Combine(Root, "certs", "vault.key"), config.Vault.CertificateKeyPath);
+        Assert.Equal(Path.Combine(Root, "secrets", "token-pepper"), config.Vault.TokenPepperFile);
+        Assert.Equal(Path.Combine(Root, "secrets", "credential-pepper"), config.Kmip.CredentialPepperFile);
     }
 
     [Theory]

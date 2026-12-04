@@ -8,9 +8,10 @@ using KeysGateway.Vault;
 namespace KeysGateway.Server;
 
 /// <summary>
-/// The credential commands: <c>pepper create</c>, <c>token create [variable]</c> and
-/// <c>kmip-credential create &lt;username&gt; [variable]</c>. The pepper is read from an environment variable and is
-/// checked as the server checks it (base64, at least 32 bytes), so a hash the server cannot use is never printed.
+/// The credential commands: <c>pepper create [--out file]</c>, <c>token create [variable] [--pepper-file file]</c> and
+/// <c>kmip-credential create &lt;username&gt; [variable] [--pepper-file file]</c>. The pepper is read from a file or an
+/// environment variable and is checked as the server checks it (base64, at least 32 bytes), so a hash the server cannot
+/// use is never printed.
 /// </summary>
 internal static class CredentialCommands
 {
@@ -18,6 +19,8 @@ internal static class CredentialCommands
     public const int Usage = 2;
     public const string DefaultPepperVariable = "KEYSGATEWAY_TOKEN_PEPPER";
     public const int MinPepperBytes = 32;
+    public const string OutOption = "--out";
+    public const string PepperFileOption = "--pepper-file";
 
     /// <summary>Runs a credential command.</summary>
     /// <param name="args">The command line.</param>
@@ -29,30 +32,44 @@ internal static class CredentialCommands
     {
         if (args.Length >= 2 && args[0] == "pepper" && args[1] == "create")
         {
-            output.WriteLine(Convert.ToBase64String(RandomNumberGenerator.GetBytes(MinPepperBytes)));
-            return Ok;
+            return CreatePepper(args[2..], output, error);
         }
 
         if (args.Length >= 3 && args[0] == "kmip-credential" && args[1] == "create")
         {
-            string variable = args.Length >= 4 ? args[3] : DefaultPepperVariable;
-            if (!TryReadPepper(variable, environment, error, out byte[] pepper))
+            if (!TryTakeOption(args[2..], PepperFileOption, error, out string? pepperFile, out string[] rest))
+            {
+                return Usage;
+            }
+
+            if (rest.Length == 0)
+            {
+                return Usage;
+            }
+
+            string variable = rest.Length >= 2 ? rest[1] : DefaultPepperVariable;
+            if (!TryReadPepper(pepperFile, variable, environment, error, out byte[] pepper))
             {
                 return Usage;
             }
 
             string password = VaultTokens.Create();
-            output.WriteLine(nameof(ClientRuleConfiguration.CredentialUsername) + ":     " + args[2]);
+            output.WriteLine(nameof(ClientRuleConfiguration.CredentialUsername) + ":     " + rest[0]);
             output.WriteLine(ServerMessages.CredentialPasswordLabel.CurrentValue + " " + password);
-            output.WriteLine(nameof(ClientRuleConfiguration.CredentialPasswordHash) + ": " + KmipCredentialRequirement.Hash(pepper, args[2], password));
+            output.WriteLine(nameof(ClientRuleConfiguration.CredentialPasswordHash) + ": " + KmipCredentialRequirement.Hash(pepper, rest[0], password));
             CryptographicOperations.ZeroMemory(pepper);
             return Ok;
         }
 
         if (args.Length >= 2 && args[0] == "token" && args[1] == "create")
         {
-            string variable = args.Length >= 3 ? args[2] : DefaultPepperVariable;
-            if (!TryReadPepper(variable, environment, error, out byte[] pepper))
+            if (!TryTakeOption(args[2..], PepperFileOption, error, out string? pepperFile, out string[] rest))
+            {
+                return Usage;
+            }
+
+            string variable = rest.Length >= 1 ? rest[0] : DefaultPepperVariable;
+            if (!TryReadPepper(pepperFile, variable, environment, error, out byte[] pepper))
             {
                 return Usage;
             }
@@ -71,24 +88,102 @@ internal static class CredentialCommands
         return null;
     }
 
-    // The messages name the variable, never its value.
-    private static bool TryReadPepper(string variable, Func<string, string?> environment, TextWriter error, out byte[] pepper)
+    // pepper create [--out file]: without a file the pepper is printed; with one it goes only into a new file.
+    private static int CreatePepper(string[] args, TextWriter output, TextWriter error)
     {
-        pepper = [];
-        string? value = environment(variable);
-        if (string.IsNullOrEmpty(value))
+        if (!TryTakeOption(args, OutOption, error, out string? file, out _))
         {
-            error.WriteLine(ServerMessages.CredentialPepperNotSet.Filled(variable, CommandLines.PepperCreate));
-            return false;
+            return Usage;
+        }
+
+        string pepper = Convert.ToBase64String(RandomNumberGenerator.GetBytes(MinPepperBytes));
+        if (file is null)
+        {
+            output.WriteLine(pepper);
+            return Ok;
         }
 
         try
         {
-            pepper = Convert.FromBase64String(value);
+            SecretFiles.WriteNew(file, pepper);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            // CreateNew fails with an IOException if the file exists; say that rather than a general failure.
+            error.WriteLine(File.Exists(file)
+                ? ServerMessages.PepperFileExists.Filled(file)
+                : ServerMessages.PepperFileNotWritten.Filled(file, ex.GetType().Name));
+            return Usage;
+        }
+
+        output.WriteLine(ServerMessages.PepperFileWritten.Filled(file));
+        return Ok;
+    }
+
+    // Takes "--name value" out of the arguments; the other arguments keep their order.
+    private static bool TryTakeOption(string[] args, string name, TextWriter error, out string? value, out string[] rest)
+    {
+        value = null;
+        List<string> others = [];
+        int index = 0;
+        while (index < args.Length)
+        {
+            if (args[index] != name)
+            {
+                others.Add(args[index]);
+            }
+            else if (index + 1 < args.Length)
+            {
+                index++;
+                value = args[index];
+            }
+            else
+            {
+                error.WriteLine(ServerMessages.CredentialOptionNeedsValue.Filled(name));
+                rest = [];
+                return false;
+            }
+
+            index++;
+        }
+
+        rest = [.. others];
+        return true;
+    }
+
+    // The pepper file wins over the variable. The messages name the file or the variable, never the value.
+    private static bool TryReadPepper(string? file, string variable, Func<string, string?> environment, TextWriter error, out byte[] pepper)
+    {
+        pepper = [];
+        string? value;
+        if (file is not null)
+        {
+            value = SecretFiles.ReadSecret(file, out string? problem);
+            if (problem is not null)
+            {
+                error.WriteLine(problem);
+                return false;
+            }
+        }
+        else
+        {
+            value = environment(variable);
+            if (string.IsNullOrEmpty(value))
+            {
+                error.WriteLine(ServerMessages.CredentialPepperNotSet.Filled(variable, CommandLines.PepperCreate));
+                return false;
+            }
+        }
+
+        try
+        {
+            pepper = Convert.FromBase64String(value!);
         }
         catch (FormatException)
         {
-            error.WriteLine(ServerMessages.CredentialPepperNotBase64.Filled(variable, CommandLines.PepperCreate));
+            error.WriteLine(file is null
+                ? ServerMessages.CredentialPepperNotBase64.Filled(variable, CommandLines.PepperCreate)
+                : ServerMessages.CredentialPepperFileNotBase64.Filled(file, CommandLines.PepperCreate));
             return false;
         }
 
@@ -96,7 +191,9 @@ internal static class CredentialCommands
         {
             CryptographicOperations.ZeroMemory(pepper);
             pepper = [];
-            error.WriteLine(ServerMessages.CredentialPepperTooShort.Filled(variable, MinPepperBytes, CommandLines.PepperCreate));
+            error.WriteLine(file is null
+                ? ServerMessages.CredentialPepperTooShort.Filled(variable, MinPepperBytes, CommandLines.PepperCreate)
+                : ServerMessages.CredentialPepperFileTooShort.Filled(file, MinPepperBytes, CommandLines.PepperCreate));
             return false;
         }
 

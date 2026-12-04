@@ -184,10 +184,10 @@ internal sealed class ConfigurationReloader : BackgroundService
         }
     }
 
-    // Last-write times of every certificate and CA file the reloadable settings read.
+    // Last-write times of every certificate, CA and pepper file the reloadable settings read.
     private static string FileStamp(GatewayConfiguration config)
     {
-        IEnumerable<string?> files = [config.Kmip.CertificatePath, config.Kmip.CertificateKeyPath, .. config.Kmip.TrustedClientCaPaths, config.Vault.CertificatePath, config.Vault.CertificateKeyPath];
+        IEnumerable<string?> files = [config.Kmip.CertificatePath, config.Kmip.CertificateKeyPath, .. config.Kmip.TrustedClientCaPaths, config.Vault.CertificatePath, config.Vault.CertificateKeyPath, config.Kmip.CredentialPepperFile];
         return string.Join("|", files.Where(f => !string.IsNullOrEmpty(f)).Select(f => f + "@" + (File.Exists(f) ? File.GetLastWriteTimeUtc(f).Ticks : 0)));
     }
 

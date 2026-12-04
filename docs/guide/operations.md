@@ -185,7 +185,7 @@ These settings change without a restart:
 
 | Area | Settings |
 |---|---|
-| KMIP | `CertificatePath`, `CertificateKeyPath` (the server certificate), `TrustedClientCaPaths`, `RevocationMode`, `ClientRules`, `CredentialPepperEnvironmentVariable` |
+| KMIP | `CertificatePath`, `CertificateKeyPath` (the server certificate), `TrustedClientCaPaths`, `RevocationMode`, `ClientRules`, `CredentialPepperEnvironmentVariable`, `CredentialPepperFile` |
 | Vault | `CertificatePath`, `CertificateKeyPath` (when the Vault API runs on HTTPS), `Tokens` |
 
 Triggers:

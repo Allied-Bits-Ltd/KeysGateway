@@ -32,6 +32,8 @@ internal static class ConfigurationPaths
 
         config.Vault.CertificatePath = Resolve(config.Vault.CertificatePath, baseDirectory);
         config.Vault.CertificateKeyPath = Resolve(config.Vault.CertificateKeyPath, baseDirectory);
+        config.Vault.TokenPepperFile = Resolve(config.Vault.TokenPepperFile, baseDirectory);
+        config.Kmip.CredentialPepperFile = Resolve(config.Kmip.CredentialPepperFile, baseDirectory);
     }
 
     private static string? Resolve(string? path, string baseDirectory) =>

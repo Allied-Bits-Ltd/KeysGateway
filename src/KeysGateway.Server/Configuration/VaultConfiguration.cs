@@ -18,6 +18,12 @@ public sealed class VaultConfiguration
     /// <summary>Gets or sets the environment variable that holds the base64 token pepper (default KEYSGATEWAY_TOKEN_PEPPER).</summary>
     public string TokenPepperEnvironmentVariable { get; set; } = "KEYSGATEWAY_TOKEN_PEPPER";
 
+    /// <summary>
+    /// Gets or sets a file that holds the base64 token pepper. If set, the pepper is read from this file and
+    /// <see cref="TokenPepperEnvironmentVariable"/> is ignored. A relative path is resolved against the content root.
+    /// </summary>
+    public string? TokenPepperFile { get; set; }
+
     /// <summary>Gets the KV mounts.</summary>
     public List<MountConfiguration> Mounts { get; } = [];
 

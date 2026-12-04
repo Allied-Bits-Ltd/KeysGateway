@@ -136,8 +136,9 @@ internal static class GatewayComposer
         }
 
         HashSet<NamespaceId> known = [.. namespaces.Select(n => n.Id)];
-        KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, known, environment, errors, disposables) : null;
-        (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, known, production, environment, errors, disposables) : (null, null);
+        List<string> warnings = [];
+        KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, known, environment, errors, warnings, disposables) : null;
+        (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, known, production, environment, errors, warnings, disposables) : (null, null);
 
         KeysGateway.Core.Diagnostics.PrincipalRateLimiter? rateLimiter = null;
         if (config.RateLimit.PermitsPerSecond < 0 || (config.RateLimit.PermitsPerSecond > 0 && config.RateLimit.Burst < config.RateLimit.PermitsPerSecond))
@@ -188,7 +189,6 @@ internal static class GatewayComposer
             errors.Add(ServerMessages.ConfigInvalidVaultHost.Filled(nameof(config.Vault), nameof(config.Vault.Url)));
         }
 
-        List<string> warnings = [];
         if (production)
         {
             // A new, empty database in Production usually means a volume that is not mounted or a mistyped path.
@@ -270,8 +270,9 @@ internal static class GatewayComposer
         List<string> errors = [];
         List<IDisposable> disposables = [];
         HashSet<NamespaceId> namespaces = [.. known];
-        KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, namespaces, environment, errors, disposables) : null;
-        (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, namespaces, config.IsProduction, environment, errors, disposables) : (null, null);
+        List<string> warnings = []; // the pepper warnings are reported at start-up only
+        KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, namespaces, environment, errors, warnings, disposables) : null;
+        (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, namespaces, config.IsProduction, environment, errors, warnings, disposables) : (null, null);
         if (errors.Count > 0)
         {
             foreach (IDisposable d in disposables)
@@ -294,7 +295,7 @@ internal static class GatewayComposer
     public static string RestartFingerprint(GatewayConfiguration config)
     {
         JsonObject node = JsonSerializer.SerializeToNode(config)!.AsObject();
-        foreach (string reloadable in (string[])["CertificatePath", "CertificateKeyPath", "TrustedClientCaPaths", "RevocationMode", "ClientRules", "CredentialPepperEnvironmentVariable"])
+        foreach (string reloadable in (string[])["CertificatePath", "CertificateKeyPath", "TrustedClientCaPaths", "RevocationMode", "ClientRules", "CredentialPepperEnvironmentVariable", "CredentialPepperFile"])
         {
             node["Kmip"]?.AsObject().Remove(reloadable);
         }
@@ -388,8 +389,31 @@ internal static class GatewayComposer
         }
     }
 
+    // The pepper file wins over the environment variable; a problem with the file is added to the errors (the variable is
+    // then not tried), and a variable that is set as well is reported as a warning.
+    private static string? ReadPepper(string setting, string? file, string variable, Func<string, string?> environment, List<string> errors, List<string> warnings)
+    {
+        if (string.IsNullOrEmpty(file))
+        {
+            return environment(variable);
+        }
+
+        if (!string.IsNullOrEmpty(environment(variable)))
+        {
+            warnings.Add(ServerMessages.ConfigPepperFileAndVariable.Filled(setting, file, variable));
+        }
+
+        string? secret = SecretFiles.ReadSecret(file, out string? problem);
+        if (problem is not null)
+        {
+            errors.Add(ServerMessages.ConfigProblem.Filled(setting, problem));
+        }
+
+        return secret;
+    }
+
     private static KmipServerOptions BuildKmip(
-        KmipConfiguration kmip, HashSet<NamespaceId> known, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables)
+        KmipConfiguration kmip, HashSet<NamespaceId> known, Func<string, string?> environment, List<string> errors, List<string> warnings, List<IDisposable> disposables)
     {
         KmipServerOptions options = new() { Port = kmip.Port, MaxConnections = kmip.MaxConnections };
         if (kmip.Port is < 1 or > 65535)
@@ -467,7 +491,7 @@ internal static class GatewayComposer
 
         if (kmip.ClientRules.Any(r => r.CredentialUsername is not null || r.CredentialPasswordHash is not null))
         {
-            string? pepper = environment(kmip.CredentialPepperEnvironmentVariable);
+            string? pepper = ReadPepper(Setting(Kmip, nameof(kmip.CredentialPepperFile)), kmip.CredentialPepperFile, kmip.CredentialPepperEnvironmentVariable, environment, errors, warnings);
             try
             {
                 options.CredentialPepper = string.IsNullOrEmpty(pepper) ? [] : Convert.FromBase64String(pepper);
@@ -479,7 +503,15 @@ internal static class GatewayComposer
 
             if (options.CredentialPepper.Length < 32)
             {
-                errors.Add(ServerMessages.ConfigCredentialPepperMissing.Filled(Kmip, 32, kmip.CredentialPepperEnvironmentVariable));
+                if (string.IsNullOrEmpty(kmip.CredentialPepperFile))
+                {
+                    errors.Add(ServerMessages.ConfigCredentialPepperMissing.Filled(Kmip, 32, kmip.CredentialPepperEnvironmentVariable));
+                }
+                else if (pepper is not null)
+                {
+                    // A file that could not be read has been reported already.
+                    errors.Add(ServerMessages.ConfigCredentialPepperFileInvalid.Filled(Kmip, 32, kmip.CredentialPepperFile));
+                }
             }
         }
 
@@ -496,7 +528,7 @@ internal static class GatewayComposer
     }
 
     private static (VaultApiOptions? Options, X509Certificate2? Certificate) BuildVault(
-        VaultConfiguration vault, HashSet<NamespaceId> known, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables)
+        VaultConfiguration vault, HashSet<NamespaceId> known, bool production, Func<string, string?> environment, List<string> errors, List<string> warnings, List<IDisposable> disposables)
     {
         VaultApiOptions options = new();
         X509Certificate2? cert = null;
@@ -516,10 +548,14 @@ internal static class GatewayComposer
             cert = LoadCertificate(vault.CertificatePath, vault.CertificateKeyPath, Vault, errors, disposables);
         }
 
-        string? pepper = environment(vault.TokenPepperEnvironmentVariable);
+        string? pepper = ReadPepper(Setting(Vault, nameof(vault.TokenPepperFile)), vault.TokenPepperFile, vault.TokenPepperEnvironmentVariable, environment, errors, warnings);
         if (string.IsNullOrEmpty(pepper))
         {
-            errors.Add(ServerMessages.ConfigTokenPepperNotSet.Filled(Vault, vault.TokenPepperEnvironmentVariable));
+            // A file that could not be read has been reported already.
+            if (string.IsNullOrEmpty(vault.TokenPepperFile))
+            {
+                errors.Add(ServerMessages.ConfigTokenPepperNotSet.Filled(Vault, vault.TokenPepperEnvironmentVariable));
+            }
         }
         else
         {
