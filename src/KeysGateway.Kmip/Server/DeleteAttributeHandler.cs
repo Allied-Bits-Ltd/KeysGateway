@@ -67,14 +67,23 @@ public sealed class DeleteAttributeHandler(ManagedObjectService service) : IKmip
             }
             else
             {
-                int at = current is null ? index : set.IndexOf(name, current.Value);
-                removed = set.Remove(name, at, version);
+                index = current is null ? index : set.IndexOf(name, current.Value);
+                removed = set.Remove(name, index, version);
             }
 
             return set.Store(obj);
         }
 
         await service.UpdateAttributesAsync(context.Principal, uid, Change, cancellationToken).ConfigureAwait(false);
+        if (all)
+        {
+            context.Logger.LogAttributeDeletingAll(uid, context.Principal.Id, name);
+        }
+        else
+        {
+            KmipHandlerLog.AttributeChange(context, Operation, uid, name, index);
+        }
+
         context.IdPlaceholder = uid;
         return version.IsV2 || removed is null
             ? KmipAttributeRequests.Payload(uid)

@@ -1,5 +1,6 @@
 using System.Globalization;
 
+using KeysGateway.Kmip.Protocol;
 using KeysGateway.Kmip.Translations;
 
 namespace KeysGateway.Kmip.Ttlv;
@@ -60,4 +61,10 @@ public sealed class TtlvFormatException : Exception
     /// Gets the byte offset at which the problem was detected.
     /// </summary>
     public long Offset { get; }
+
+    /// <summary>
+    /// Gets the tag of the innermost item being decoded when the problem was detected, or <see langword="null"/> if its
+    /// header could not be read.
+    /// </summary>
+    public KmipTag? Tag { get; internal set; }
 }

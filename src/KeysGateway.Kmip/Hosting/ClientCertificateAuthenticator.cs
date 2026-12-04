@@ -3,7 +3,11 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 using KeysGateway.Core.Security;
+using KeysGateway.Kmip.Server;
 using KeysGateway.Kmip.Translations;
+
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 // Helpers are ordered by flow.
 #pragma warning disable SA1204
@@ -52,6 +56,9 @@ public sealed class ClientCertificateAuthenticator
         this.options = options;
     }
 
+    /// <summary>Gets the logger for chain validation and client-rule matching (Debug and Trace only).</summary>
+    public ILogger Logger { get; init; } = NullLogger.Instance;
+
     /// <summary>
     /// Validates the certificate chain with custom root trust only (no OS store, no downloads) and checks that the
     /// certificate may be used for client authentication.
@@ -64,6 +71,11 @@ public sealed class ClientCertificateAuthenticator
         ArgumentNullException.ThrowIfNull(certificate);
         if (options.TrustedClientRoots.Count == 0)
         {
+            if (Logger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.LogNoTrustedRoots(certificate.Thumbprint, certificate.Subject);
+            }
+
             return false; // no trust anchors configured: nothing is trusted
         }
 
@@ -88,7 +100,21 @@ public sealed class ClientCertificateAuthenticator
         // CRLs or OCSP responses; trust still comes from the configured roots only.
         chain.ChainPolicy.DisableCertificateDownloads = options.RevocationMode != X509RevocationMode.Online;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid(ClientAuthOid));
-        return chain.Build(certificate);
+        bool valid = chain.Build(certificate);
+        if (Logger.IsEnabled(LogLevel.Debug))
+        {
+            if (valid)
+            {
+                Logger.LogChainValid(certificate.Thumbprint, certificate.Subject, options.RevocationMode);
+            }
+            else
+            {
+                string status = string.Join(",", chain.ChainStatus.Select(s => s.Status).Distinct());
+                Logger.LogChainInvalid(certificate.Thumbprint, certificate.Subject, status, options.RevocationMode);
+            }
+        }
+
+        return valid;
     }
 
     /// <summary>Returns the principal of the first matching client rule, or <see langword="null"/>.</summary>
@@ -126,19 +152,64 @@ public sealed class ClientCertificateAuthenticator
 
         foreach (KmipClientRule rule in options.ClientRules)
         {
-            if ((rule.SubjectCommonName is null || string.Equals(rule.SubjectCommonName, cn, StringComparison.Ordinal))
-                && (rule.SanDns is null || dns.Contains(rule.SanDns, StringComparer.OrdinalIgnoreCase))
-                && (rule.SanUri is null || uris.Contains(rule.SanUri, StringComparer.Ordinal))
-                && (rule.SanEmail is null || emails.Contains(rule.SanEmail, StringComparer.OrdinalIgnoreCase))
-                && (rule.Issuer is null || string.Equals(rule.Issuer, certificate.Issuer, StringComparison.Ordinal))
-                && (rule.CertificateSha256 is null || string.Equals(Normalize(rule.CertificateSha256), certSha, StringComparison.Ordinal))
-                && (rule.SpkiSha256 is null || string.Equals(Normalize(rule.SpkiSha256), spkiSha, StringComparison.Ordinal)))
+            bool[] criteria =
+            [
+                rule.SubjectCommonName is null || string.Equals(rule.SubjectCommonName, cn, StringComparison.Ordinal),
+                rule.SanDns is null || dns.Contains(rule.SanDns, StringComparer.OrdinalIgnoreCase),
+                rule.SanUri is null || uris.Contains(rule.SanUri, StringComparer.Ordinal),
+                rule.SanEmail is null || emails.Contains(rule.SanEmail, StringComparer.OrdinalIgnoreCase),
+                rule.Issuer is null || string.Equals(rule.Issuer, certificate.Issuer, StringComparison.Ordinal),
+                rule.CertificateSha256 is null || string.Equals(Normalize(rule.CertificateSha256), certSha, StringComparison.Ordinal),
+                rule.SpkiSha256 is null || string.Equals(Normalize(rule.SpkiSha256), spkiSha, StringComparison.Ordinal),
+            ];
+            if (criteria.All(c => c))
             {
-                return (new GatewayPrincipal(rule.Name, rule.Namespace, rule.Permissions, rule.CredentialUsername is null ? "mtls" : "mtls+password"), rule);
+                GatewayPrincipal principal = new(rule.Name, rule.Namespace, rule.Permissions, rule.CredentialUsername is null ? "mtls" : "mtls+password");
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogClientRuleMatched(certificate.Thumbprint, rule.Name, CriteriaNames(rule, _ => true), rule.Namespace.Value, principal.AuthenticationMethod);
+                }
+
+                return (principal, rule);
+            }
+
+            if (Logger.IsEnabled(LogLevel.Trace))
+            {
+                Logger.LogClientRuleMismatch(rule.Name, certificate.Thumbprint, CriteriaNames(rule, i => !criteria[i]));
             }
         }
 
+        if (Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogClientRuleNoMatch(
+                certificate.Thumbprint,
+                options.ClientRules.Count,
+                KmipHandlerLog.Value(cn),
+                KmipHandlerLog.List(dns),
+                KmipHandlerLog.List(uris),
+                KmipHandlerLog.List(emails),
+                certificate.Issuer,
+                certSha,
+                spkiSha);
+        }
+
         return null;
+    }
+
+    // The option names of the rule's criteria, filtered by their position (as in Match).
+    private static string CriteriaNames(KmipClientRule rule, Func<int, bool> include)
+    {
+        (string Name, bool Set)[] all =
+        [
+            (nameof(KmipClientRule.SubjectCommonName), rule.SubjectCommonName is not null),
+            (nameof(KmipClientRule.SanDns), rule.SanDns is not null),
+            (nameof(KmipClientRule.SanUri), rule.SanUri is not null),
+            (nameof(KmipClientRule.SanEmail), rule.SanEmail is not null),
+            (nameof(KmipClientRule.Issuer), rule.Issuer is not null),
+            (nameof(KmipClientRule.CertificateSha256), rule.CertificateSha256 is not null),
+            (nameof(KmipClientRule.SpkiSha256), rule.SpkiSha256 is not null),
+        ];
+        return string.Join(",", all.Where((c, i) => c.Set && include(i)).Select(c => c.Name));
     }
 
     // The subject's CN attribute (OID 2.5.4.3) only. GetNameInfo(SimpleName) falls back to OU, O, e-mail and SAN

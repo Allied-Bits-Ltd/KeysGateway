@@ -35,8 +35,10 @@ public sealed class TtlvItemTests
     public void Accessor_for_wrong_type_throws()
     {
         TtlvItem item = TtlvItem.Integer(KmipTag.BatchCount, 1);
-        Assert.Throws<InvalidOperationException>(() => item.TextValue);
-        Assert.Throws<InvalidOperationException>(() => item.EnumerationValue);
+        TtlvWrongTypeException text = Assert.Throws<TtlvWrongTypeException>(() => item.TextValue);
+        Assert.IsAssignableFrom<InvalidOperationException>(text);
+        Assert.Equal((KmipTag.BatchCount, TtlvType.Integer, TtlvType.TextString), (text.Tag, text.Actual, text.Expected));
+        Assert.Throws<TtlvWrongTypeException>(() => item.EnumerationValue);
     }
 
     [Fact]

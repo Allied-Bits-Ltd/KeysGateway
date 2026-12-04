@@ -3,6 +3,8 @@ using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.Localization;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -34,6 +36,11 @@ public sealed class QueryHandler : IKmipOperationHandler
             }
 
             functions.Add((KmipQueryFunction)item.EnumerationValue);
+        }
+
+        if (context.Logger.IsEnabled(LogLevel.Debug))
+        {
+            context.Logger.LogQueryRequested(context.Principal.Id, KmipHandlerLog.List(functions.Select(f => f.ToString())));
         }
 
         List<TtlvItem> children = [];

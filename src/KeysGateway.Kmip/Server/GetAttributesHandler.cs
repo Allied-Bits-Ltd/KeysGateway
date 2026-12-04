@@ -6,6 +6,8 @@ using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.Localization;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -42,10 +44,21 @@ public sealed class GetAttributesHandler(ManagedObjectService service) : IKmipOp
 
         // Requested attributes that the object does not have are simply absent from the response (the specification's
         // behaviour); they are not an error.
-        IEnumerable<KmipAttributeEntry> selected = requested.Count == 0 ? all : all.Where(a => requested.Contains(a.Name));
+        List<KmipAttributeEntry> selected = requested.Count == 0 ? [.. all] : [.. all.Where(a => requested.Contains(a.Name))];
+        if (context.Logger.IsEnabled(LogLevel.Debug))
+        {
+            string names = requested.Count == 0 ? KmipMessages.DetailAll.CurrentValue : KmipHandlerLog.List(requested);
+            context.Logger.LogAttributesRequested(Operation, uid, context.Principal.Id, names, selected.Count, all.Count);
+        }
+
         context.IdPlaceholder = uid;
         List<TtlvItem> children = [TtlvItem.TextString(KmipTag.UniqueIdentifier, uid)];
         children.AddRange(KmipAttributes.Encode(selected, context.Version));
+        if (context.Logger.IsEnabled(LogLevel.Trace))
+        {
+            context.Logger.LogAttributesEncoded(Operation, uid, children.Count - 1, context.Version.ToString());
+        }
+
         return TtlvItem.Structure(KmipTag.ResponsePayload, children);
     }
 }
