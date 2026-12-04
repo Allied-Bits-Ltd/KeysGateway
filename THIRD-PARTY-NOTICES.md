@@ -8,7 +8,7 @@ This file lists every runtime dependency; each one was approved by the project o
 | Component | Used by | License | Status |
 |---|---|---|---|
 | .NET runtime and base class libraries | all | MIT | in use |
-| `Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Hosting.Abstractions`, `Microsoft.Extensions.Logging.Abstractions`, `Microsoft.Extensions.Options` | Core, Kmip, Vault | MIT | in use |
+| `Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Hosting.Abstractions`, `Microsoft.Extensions.Logging.Abstractions`, `Microsoft.Extensions.Options` | all (logging); Core, Kmip, Vault (the others) | MIT | in use |
 | ASP.NET Core shared framework (`Microsoft.AspNetCore.App`) | Vault, Server | MIT | in use |
 | `AWSSDK.KeyManagementService`, `AWSSDK.SecretsManager`, `AWSSDK.SecurityToken` | Backends.Aws | Apache-2.0 | in use |
 | `Azure.Identity`, `Azure.Security.KeyVault.Keys`, `Azure.Security.KeyVault.Secrets` | Backends.Azure | MIT | in use |
