@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
 
@@ -43,7 +45,7 @@ public static class EnvelopeRecord
         ArgumentNullException.ThrowIfNull(protector);
         if (header.LengthBytes != material.Length)
         {
-            throw new ArgumentException("The header length does not match the material.", nameof(header));
+            throw new ArgumentException(CoreMessages.HeaderLengthMismatch.CurrentValue, nameof(header));
         }
 
         using KeyMaterial dek = KeyMaterial.Generate(32);
@@ -101,7 +103,7 @@ public static class EnvelopeRecord
         Parsed parsed = Parse(record);
         if (expected is not null && parsed.Header != expected)
         {
-            throw Integrity("The material record does not belong to this object.");
+            throw Integrity(new LocalizedMessage(c => CoreMessages.RecordWrongObject.GetValue(c)));
         }
 
         KeyMaterial dek;
@@ -111,7 +113,7 @@ public static class EnvelopeRecord
         }
         catch (CryptographicException ex)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "The data key could not be unwrapped.", ex);
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.DataKeyUnwrapFailed.GetValue(c)), ex);
         }
 
         using (dek)
@@ -123,21 +125,21 @@ public static class EnvelopeRecord
                 aes.Decrypt(parsed.Nonce, parsed.Ciphertext, parsed.Tag, plaintext, Aad(parsed.Header, parsed.Wrapped));
                 if (plaintext.Length < 4)
                 {
-                    throw Integrity("The material record is malformed.");
+                    throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
                 }
 
                 int descriptorLength = (int)Math.Min(BinaryPrimitives.ReadUInt32BigEndian(plaintext), int.MaxValue);
                 if (descriptorLength > plaintext.Length - 4)
                 {
-                    throw Integrity("The material record is malformed.");
+                    throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
                 }
 
                 SealedDescriptor descriptor = JsonSerializer.Deserialize<SealedDescriptor>(plaintext.AsSpan(4, descriptorLength), CoreJson.Options)
-                    ?? throw Integrity("The material record is malformed.");
+                    ?? throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
                 int offset = 4 + descriptorLength;
                 if (plaintext.Length - offset != parsed.Header.LengthBytes)
                 {
-                    throw Integrity("The material length does not match the record header.");
+                    throw Integrity(new LocalizedMessage(c => CoreMessages.MaterialLengthMismatch.GetValue(c)));
                 }
 
                 KeyMaterial material = KeyMaterial.CopyFrom(plaintext.AsSpan(offset));
@@ -145,11 +147,11 @@ public static class EnvelopeRecord
             }
             catch (AuthenticationTagMismatchException ex)
             {
-                throw new GatewayException(GatewayError.IntegrityFailure, "The material record failed authentication.", ex);
+                throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RecordAuthenticationFailed.GetValue(c)), ex);
             }
             catch (JsonException ex)
             {
-                throw new GatewayException(GatewayError.IntegrityFailure, "The material record is malformed.", ex);
+                throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)), ex);
             }
             finally
             {
@@ -161,9 +163,9 @@ public static class EnvelopeRecord
     private static ProtectionContext Context(EnvelopeHeader header)
         => NamespaceId.TryParse(header.Namespace, out NamespaceId ns) && ObjectId.TryParse(header.ObjectId, out _)
             ? new ProtectionContext(ns, "obj:" + header.ObjectId)
-            : throw Integrity("The material record header is invalid.");
+            : throw Integrity(new LocalizedMessage(c => CoreMessages.RecordHeaderInvalid.GetValue(c)));
 
-    private static GatewayException Integrity(string message) => new(GatewayError.IntegrityFailure, message);
+    private static GatewayException Integrity(LocalizedMessage message) => new(GatewayError.IntegrityFailure, message);
 
     // The AAD covers the header and the identity of the wrapping key, so every byte of the record is authenticated
     // (the wrapped key itself is authenticated by the protector).
@@ -174,7 +176,7 @@ public static class EnvelopeRecord
     {
         if (data.Length > ushort.MaxValue)
         {
-            throw new ArgumentException("Block too large.", nameof(data));
+            throw new ArgumentException(CoreMessages.BlockTooLarge.CurrentValue, nameof(data));
         }
 
         Span<byte> len = stackalloc byte[2];
@@ -196,7 +198,7 @@ public static class EnvelopeRecord
         ArgumentNullException.ThrowIfNull(record);
         if (record.FormatVersion != FormatVersion)
         {
-            throw Integrity("Unsupported material record format.");
+            throw Integrity(new LocalizedMessage(c => CoreMessages.RecordFormatUnsupported.GetValue(c)));
         }
 
         Reader r = new(record.Payload);
@@ -204,11 +206,11 @@ public static class EnvelopeRecord
         {
             if (!r.Take(4).SequenceEqual(Magic))
             {
-                throw Integrity("The material record is malformed.");
+                throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
             }
 
             EnvelopeHeader header = JsonSerializer.Deserialize<EnvelopeHeader>(r.Block16().Span, CoreJson.Options)
-                ?? throw Integrity("The material record is malformed.");
+                ?? throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
             string provider = Encoding.UTF8.GetString(r.Block16().Span);
             string keyId = Encoding.UTF8.GetString(r.Block16().Span);
             string algorithm = Encoding.UTF8.GetString(r.Block16().Span);
@@ -218,14 +220,14 @@ public static class EnvelopeRecord
             ReadOnlyMemory<byte> ciphertext = r.Block32();
             if (!r.AtEnd)
             {
-                throw Integrity("The material record is malformed.");
+                throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
             }
 
             return new Parsed(header, new WrappedKey(provider, keyId, algorithm, wrapped.ToArray()), nonce.ToArray(), tag.ToArray(), ciphertext.ToArray());
         }
         catch (JsonException ex)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "The material record is malformed.", ex);
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)), ex);
         }
     }
 
@@ -243,7 +245,7 @@ public static class EnvelopeRecord
         {
             if (count < 0 || count > data.Length - position)
             {
-                throw Integrity("The material record is malformed.");
+                throw Integrity(new LocalizedMessage(c => CoreMessages.RecordMalformed.GetValue(c)));
             }
 
             ReadOnlyMemory<byte> slice = data.Slice(position, count);

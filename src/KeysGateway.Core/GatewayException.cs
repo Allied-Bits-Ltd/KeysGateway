@@ -1,3 +1,4 @@
+using KeysGateway.Core.Translations;
 using KeysGateway.Localization;
 
 namespace KeysGateway.Core;
@@ -50,7 +51,7 @@ public sealed class GatewayException : Exception
 
     /// <summary>Initializes a new instance of the <see cref="GatewayException"/> class.</summary>
     public GatewayException()
-        : this(GatewayError.InvalidRequest, "The request failed.")
+        : this(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.RequestFailed.GetValue(c)))
     {
     }
 

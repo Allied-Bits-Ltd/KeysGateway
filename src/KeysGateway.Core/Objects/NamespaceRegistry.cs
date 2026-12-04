@@ -1,3 +1,5 @@
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
 
@@ -24,5 +26,5 @@ public sealed class NamespaceRegistry : INamespaceRegistry
     public GatewayNamespace GetNamespace(NamespaceId id)
         => namespaces.TryGetValue(id, out GatewayNamespace? ns)
             ? ns
-            : throw new GatewayException(GatewayError.PermissionDenied, "The namespace is not configured.");
+            : throw new GatewayException(GatewayError.PermissionDenied, new LocalizedMessage(c => CoreMessages.NamespaceNotConfigured.GetValue(c)));
 }

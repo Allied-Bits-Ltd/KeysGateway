@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using KeysGateway.Core.Translations;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Core.Storage.InMemory;
@@ -82,12 +83,12 @@ public sealed class InMemoryMetadataStore : IMetadataStore
         ArgumentNullException.ThrowIfNull(filter);
         if (partition.Namespace.IsDefault)
         {
-            throw new ArgumentException("The partition is uninitialized.", nameof(partition));
+            throw new ArgumentException(CoreMessages.PartitionUninitialized.CurrentValue, nameof(partition));
         }
 
         if (page.Limit < 1)
         {
-            throw new ArgumentException("The page is uninitialized.", nameof(page));
+            throw new ArgumentException(CoreMessages.PageUninitialized.CurrentValue, nameof(page));
         }
 
         return QueryIteratorAsync(partition, filter, page, cancellationToken);
@@ -150,7 +151,7 @@ public sealed class InMemoryMetadataStore : IMetadataStore
         {
             if (document.Index is null)
             {
-                throw new ArgumentException("The document index is required.", nameof(document));
+                throw new ArgumentException(CoreMessages.DocumentIndexRequired.CurrentValue, nameof(document));
             }
 
             return new StoredDocument(document.Body.ToArray(), CopyIndex(document.Index), version);
@@ -179,7 +180,7 @@ public sealed class InMemoryMetadataStore : IMetadataStore
             {
                 if (pair.Key is null || pair.Value is null)
                 {
-                    throw new ArgumentException("Index fields and values must not be null.", nameof(index));
+                    throw new ArgumentException(CoreMessages.IndexFieldsNull.CurrentValue, nameof(index));
                 }
 
                 copy.Add(pair.Key, pair.Value);

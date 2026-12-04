@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 
+using KeysGateway.Core.Translations;
 using KeysGateway.Protection;
 
 namespace KeysGateway.Core.Protection;
@@ -35,7 +36,7 @@ public sealed class DevelopmentKeyProtector : IKeyProtector, IDisposable
         ArgumentNullException.ThrowIfNull(key);
         if (key.Length != 32)
         {
-            throw new ArgumentException("The development key must be 256 bits.", nameof(key));
+            throw new ArgumentException(CoreMessages.DevelopmentKeyLengthInvalid.CurrentValue, nameof(key));
         }
 
         this.key = key;
@@ -67,13 +68,13 @@ public sealed class DevelopmentKeyProtector : IKeyProtector, IDisposable
         ArgumentNullException.ThrowIfNull(context);
         if (FailUnwrap)
         {
-            throw new CryptographicException("Simulated unwrap failure.");
+            throw new CryptographicException(CoreMessages.SimulatedUnwrapFailure.CurrentValue);
         }
 
         if (!string.Equals(wrapped.KeyId, keyId, StringComparison.Ordinal) || !string.Equals(wrapped.Algorithm, Algorithm, StringComparison.Ordinal)
             || wrapped.Ciphertext.Length < 28)
         {
-            throw new CryptographicException("The wrapped key does not belong to this protector.");
+            throw new CryptographicException(CoreMessages.WrappedKeyWrongProtector.CurrentValue);
         }
 
         ReadOnlySpan<byte> data = wrapped.Ciphertext.Span;

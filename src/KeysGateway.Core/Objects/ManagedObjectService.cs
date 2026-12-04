@@ -4,6 +4,8 @@ using System.Security.Cryptography;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
 
@@ -91,7 +93,7 @@ public sealed partial class ManagedObjectService : IDisposable
         };
 
         ETag? tag = await ns.Metadata.TryInsertAsync(objKey, Document(nsKeys, objKey, provisional), cancellationToken).ConfigureAwait(false)
-            ?? throw new GatewayException(GatewayError.Conflict, "Identifier collision; retry the request.");
+            ?? throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.IdentifierCollision.GetValue(c)));
 
         // Claim every name; on a duplicate, abandon this registration.
         List<int> generations = [];
@@ -123,7 +125,7 @@ public sealed partial class ManagedObjectService : IDisposable
         if (record.Payload.Length > ns.Material.Capabilities.MaxRecordSize)
         {
             await TryAbandonAsync(ns, nsKeys, objKey, provisional, tag.Value, now, cancellationToken).ConfigureAwait(false);
-            throw new GatewayException(GatewayError.TooLarge, "The material is too large for the configured backend.");
+            throw new GatewayException(GatewayError.TooLarge, new LocalizedMessage(c => CoreMessages.MaterialTooLarge.GetValue(c)));
         }
 
         await ns.Material.PutAsync(new MaterialPartition(ns.Id), recordId, record, cancellationToken).ConfigureAwait(false);
@@ -138,10 +140,10 @@ public sealed partial class ManagedObjectService : IDisposable
         if (await ns.Metadata.TryReplaceAsync(objKey, Document(nsKeys, objKey, committed), tag.Value, cancellationToken).ConfigureAwait(false) is null)
         {
             // Only the reconciler may change a Provisional document; it does so after the timeout.
-            throw new GatewayException(GatewayError.Conflict, "The registration was interrupted; retry the request.");
+            throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.RegistrationInterrupted.GetValue(c)));
         }
 
-        LogRegistered(principal.Id, ns.Id.Value, uid.Value, request.Kind);
+        logger.LogObjectRegistered(uid.Value, request.Kind, ns.Id.Value, principal.Id);
         return committed;
     }
 
@@ -263,17 +265,17 @@ public sealed partial class ManagedObjectService : IDisposable
             case ObjectState.Compromised:
                 if (!ns.Options.AllowGetWhenDeactivated)
                 {
-                    throw new GatewayException(GatewayError.WrongState, "The object's state does not permit retrieval.");
+                    throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.RetrievalNotPermitted.GetValue(c)));
                 }
 
                 break;
             default:
-                throw new GatewayException(GatewayError.ObjectDestroyed, "The object has been destroyed.");
+                throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.ObjectDestroyed.GetValue(c)));
         }
 
         if (!MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId) || obj.MaterialMac is null)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "The object's metadata is inconsistent.");
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMetadataInconsistent.GetValue(c)));
         }
 
         // The cached copy (off by default) is checked against the freshly read metadata like a decrypted one.
@@ -281,7 +283,7 @@ public sealed partial class ManagedObjectService : IDisposable
         {
             if (CryptographicOperations.FixedTimeEquals(MaterialMac(nsKeys, obj.Uid, cached.Span), Convert.FromBase64String(obj.MaterialMac)))
             {
-                LogMaterialRead(principal.Id, ns.Id.Value, obj.Uid);
+                logger.LogObjectMaterialRead(obj.Uid, ns.Id.Value, principal.Id);
                 return new ManagedObjectWithMaterial(obj, cached);
             }
 
@@ -290,17 +292,17 @@ public sealed partial class ManagedObjectService : IDisposable
         }
 
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, cancellationToken).ConfigureAwait(false)
-            ?? throw new GatewayException(GatewayError.IntegrityFailure, "The object's material record is missing or has been destroyed.");
+            ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMaterialMissing.GetValue(c)));
         (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, Header(ns, obj, recordId.Value), ns.Protector, cancellationToken).ConfigureAwait(false);
         if (!CryptographicOperations.FixedTimeEquals(MaterialMac(nsKeys, obj.Uid, material.Span), Convert.FromBase64String(obj.MaterialMac)))
         {
             material.Dispose();
-            throw new GatewayException(GatewayError.IntegrityFailure, "The object's material failed integrity verification.");
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMaterialIntegrityFailed.GetValue(c)));
         }
 
         plaintextCache?.Put(ns.Id, recordId.Value, material.Span);
 
-        LogMaterialRead(principal.Id, ns.Id.Value, obj.Uid);
+        logger.LogObjectMaterialRead(obj.Uid, ns.Id.Value, principal.Id);
         return new ManagedObjectWithMaterial(obj, material);
     }
 
@@ -405,35 +407,35 @@ public sealed partial class ManagedObjectService : IDisposable
     {
         if (request.Kind == ManagedObjectKind.None)
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "The object kind is required.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.ObjectKindRequired.GetValue(c)));
         }
 
         if (request.Material.Length == 0)
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "The material is empty.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.MaterialEmpty.GetValue(c)));
         }
 
         if (request.Names.Count > ns.Options.MaxNamesPerObject)
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "Too many names.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TooManyNames.GetValue(c)));
         }
 
         if (request.Names.Distinct(StringComparer.Ordinal).Count() != request.Names.Count)
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "Duplicate names in the request.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.DuplicateNamesInRequest.GetValue(c)));
         }
 
         foreach (string name in request.Names.Concat(request.Groups))
         {
             if (name.Length == 0 || name.Length > ns.Options.MaxNameLength)
             {
-                throw new GatewayException(GatewayError.InvalidRequest, "A name or group is empty or too long.");
+                throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.NameOrGroupInvalid.GetValue(c)));
             }
         }
 
         if (request.LengthBits is { } bits && bits != request.Material.Length * 8 && request.Kind == ManagedObjectKind.SymmetricKey)
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "The cryptographic length does not match the key material.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.CryptographicLengthMismatch.GetValue(c)));
         }
     }
 
@@ -450,7 +452,7 @@ public sealed partial class ManagedObjectService : IDisposable
             }
 
             MetaEntry existing = await ns.Metadata.GetAsync(indexKey, ct).ConfigureAwait(false)
-                ?? throw new GatewayException(GatewayError.IntegrityFailure, "A name index entry disappeared.");
+                ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.NameIndexEntryDisappeared.GetValue(c)));
             NameIndexEntry holder = SignedDocuments.Verify<NameIndexEntry>(nsKeys, indexKey, existing.Document.Body);
             if (string.Equals(holder.Uid, uid, StringComparison.Ordinal))
             {
@@ -458,7 +460,7 @@ public sealed partial class ManagedObjectService : IDisposable
                 // the name at a later generation in the meantime.
                 if (await HeldLaterAsync(ns, nsKeys, hash, g, uid, name, now, ct).ConfigureAwait(false))
                 {
-                    throw new GatewayException(GatewayError.DuplicateName, "The name is already in use in this namespace.");
+                    throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
                 }
 
                 return g;
@@ -477,10 +479,10 @@ public sealed partial class ManagedObjectService : IDisposable
                 continue;
             }
 
-            throw new GatewayException(GatewayError.DuplicateName, "The name is already in use in this namespace.");
+            throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
         }
 
-        throw new GatewayException(GatewayError.DuplicateName, "The name has too many generations.");
+        throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.NameTooManyGenerations.GetValue(c)));
     }
 
     private static async Task<bool> HeldLaterAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string hash, int generation, string uid, string name, DateTimeOffset now, CancellationToken ct)
@@ -544,12 +546,6 @@ public sealed partial class ManagedObjectService : IDisposable
         (ManagedObject? obj, _) = await ReadObjectAsync(ns, nsKeys, id, ct).ConfigureAwait(false);
         return obj is { Status: ObjectStatus.Committed }
             ? obj
-            : throw new GatewayException(GatewayError.ObjectNotFound, "The object does not exist.");
+            : throw new GatewayException(GatewayError.ObjectNotFound, new LocalizedMessage(c => CoreMessages.ObjectNotFound.GetValue(c)));
     }
-
-    [LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = "Registered object {ObjectId} ({Kind}) in namespace {Namespace} for {Principal}")]
-    private partial void LogRegistered(string principal, string @namespace, string objectId, ManagedObjectKind kind);
-
-    [LoggerMessage(EventId = 1002, Level = LogLevel.Information, Message = "Material of object {ObjectId} in namespace {Namespace} read by {Principal}")]
-    private partial void LogMaterialRead(string principal, string @namespace, string objectId);
 }

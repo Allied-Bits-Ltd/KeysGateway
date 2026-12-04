@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using KeysGateway.Core.Translations;
 
 namespace KeysGateway.Core.Storage;
 
@@ -34,7 +35,7 @@ public sealed class PlaintextCache : IDisposable
     {
         if (ttl <= TimeSpan.Zero || ttl > MaxTtl)
         {
-            throw new ArgumentOutOfRangeException(nameof(ttl), ttl, "The plaintext cache TTL must be more than 0 and at most 300 seconds.");
+            throw new ArgumentOutOfRangeException(nameof(ttl), ttl, CoreMessages.PlaintextCacheTtlOutOfRange.CurrentValue);
         }
 
         ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);

@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 
 using KeysGateway.Core.Objects;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
 
@@ -15,7 +17,7 @@ namespace KeysGateway.Core.Protection;
 /// gateway instance gets there first (create-if-absent), wrapped by the namespace key protector, and unwrapped once per
 /// process.
 /// </summary>
-public sealed partial class NamespaceKeyring : IDisposable
+public sealed class NamespaceKeyring : IDisposable
 {
     private const int MaxAttempts = 16;
     private static readonly ConcurrentDictionary<(string Namespace, string Check), bool> Reported = new();
@@ -65,7 +67,7 @@ public sealed partial class NamespaceKeyring : IDisposable
 
     private async Task<NamespaceKeys> LoadKeysAsync(GatewayNamespace ns, CancellationToken ct)
     {
-        MetaKey rootKey = new(new MetaPartition(ns.Id), "ns:root");
+        MetaKey rootKey = new(new MetaPartition(ns.Id), MetadataLayout.RootKey);
         ProtectionContext context = new(ns.Id, "ns-root");
         for (int attempt = 0; attempt < MaxAttempts; attempt++)
         {
@@ -86,7 +88,7 @@ public sealed partial class NamespaceKeyring : IDisposable
             byte[] body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(newDoc, CoreJson.Options);
             if (await ns.Metadata.TryInsertAsync(rootKey, new MetaDocument(body, new Dictionary<string, string>(StringComparer.Ordinal)), ct).ConfigureAwait(false) is not null)
             {
-                LogRootKeyCreated(ns.Id.Value, newWrapped.ProviderName);
+                logger.LogRootKeyCreated(ns.Id.Value, newWrapped.ProviderName);
                 NamespaceKeys created = new(ns.Id, fresh.Span);
                 ReportIfNotPinned(ns, created.CheckValue); // a pinned namespace never gets here
                 return created;
@@ -95,7 +97,7 @@ public sealed partial class NamespaceKeyring : IDisposable
             // Another instance created it first; read theirs.
         }
 
-        throw new GatewayException(GatewayError.Conflict, "The namespace root key could not be initialized.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.RootKeyInitializationFailed.GetValue(c)));
     }
 
     /// <summary>
@@ -112,7 +114,7 @@ public sealed partial class NamespaceKeyring : IDisposable
     internal static async Task<NamespaceKeys?> LoadExistingAsync(GatewayNamespace ns, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(ns);
-        MetaEntry? entry = await ns.Metadata.GetAsync(new MetaKey(new MetaPartition(ns.Id), "ns:root"), ct).ConfigureAwait(false);
+        MetaEntry? entry = await ns.Metadata.GetAsync(new MetaKey(new MetaPartition(ns.Id), MetadataLayout.RootKey), ct).ConfigureAwait(false);
         if (entry is null)
         {
             return ns.Options.RootKeyCheck is null ? null : throw MissingPinnedRoot();
@@ -132,13 +134,13 @@ public sealed partial class NamespaceKeyring : IDisposable
             keys.Dispose();
             throw new GatewayException(
                 GatewayError.IntegrityFailure,
-                "The namespace root key does not match the configured RootKeyCheck; the root key document may have been replaced.");
+                new LocalizedMessage(c => CoreMessages.RootKeyCheckMismatch.Filled(c, nameof(NamespaceOptions.RootKeyCheck))));
         }
     }
 
     private static GatewayException MissingPinnedRoot() => new(
         GatewayError.IntegrityFailure,
-        "The namespace root key document is missing although a RootKeyCheck is configured; no new root key is created.");
+        new LocalizedMessage(c => CoreMessages.RootKeyDocumentMissingWhilePinned.Filled(c, nameof(NamespaceOptions.RootKeyCheck))));
 
     private static async Task<NamespaceKeys> UnwrapRootAsync(GatewayNamespace ns, MetaEntry entry, CancellationToken ct)
     {
@@ -146,11 +148,11 @@ public sealed partial class NamespaceKeyring : IDisposable
         try
         {
             doc = System.Text.Json.JsonSerializer.Deserialize<RootKeyDocument>(entry.Document.Body.Span, CoreJson.Options)
-                ?? throw new GatewayException(GatewayError.IntegrityFailure, "The namespace root key document is malformed.");
+                ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)));
         }
         catch (System.Text.Json.JsonException ex)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "The namespace root key document is malformed.", ex);
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)), ex);
         }
 
         WrappedKey wrapped;
@@ -160,7 +162,7 @@ public sealed partial class NamespaceKeyring : IDisposable
         }
         catch (FormatException ex)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "The namespace root key document is malformed.", ex);
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)), ex);
         }
 
         try
@@ -170,7 +172,7 @@ public sealed partial class NamespaceKeyring : IDisposable
         }
         catch (CryptographicException ex)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "The namespace root key could not be unwrapped.", ex);
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyUnwrapFailed.GetValue(c)), ex);
         }
     }
 
@@ -190,7 +192,7 @@ public sealed partial class NamespaceKeyring : IDisposable
     {
         if (enforceRootKeyCheck && ns.Options.RootKeyCheck is null && Reported.TryAdd((ns.Id.Value, checkValue), true))
         {
-            LogRootKeyNotPinned(ns.Id.Value, checkValue);
+            logger.LogRootKeyNotPinned(ns.Id.Value, checkValue);
         }
     }
 
@@ -205,13 +207,4 @@ public sealed partial class NamespaceKeyring : IDisposable
             }
         }
     }
-
-    [LoggerMessage(EventId = 1011, Level = LogLevel.Information, Message = "Created namespace root key for {Namespace} with protector {Provider}")]
-    private partial void LogRootKeyCreated(string @namespace, string provider);
-
-    [LoggerMessage(
-        EventId = 1010,
-        Level = LogLevel.Warning,
-        Message = "The root key of namespace {Namespace} is not pinned. To detect a replaced root key document, set RootKeyCheck of this namespace to {CheckValue}")]
-    private partial void LogRootKeyNotPinned(string @namespace, string checkValue);
 }

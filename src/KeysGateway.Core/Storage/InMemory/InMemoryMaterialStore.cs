@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using KeysGateway.Core.Translations;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Core.Storage.InMemory;
@@ -53,7 +54,7 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         ArgumentNullException.ThrowIfNull(record);
         if (record.Payload.Length > MaxRecordSize)
         {
-            throw new ArgumentException("The record exceeds the maximum record size.", nameof(record));
+            throw new ArgumentException(CoreMessages.RecordTooLarge.CurrentValue, nameof(record));
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -70,7 +71,7 @@ public sealed class InMemoryMaterialStore : IMaterialStore
                     return Task.CompletedTask;
                 }
 
-                throw new StorageConflictException("A material record with this identifier already exists.");
+                throw new StorageConflictException(CoreMessages.RecordExists.CurrentValue);
             }
 
             records.Add(key, stored);
@@ -104,9 +105,9 @@ public sealed class InMemoryMaterialStore : IMaterialStore
             case DeletionKind.Window when mode.WindowDays is >= 0 and <= MaxDeletionWindowDays:
                 break;
             case DeletionKind.Window:
-                throw new ArgumentOutOfRangeException(nameof(mode), mode.WindowDays, "The deletion window is outside the supported range.");
+                throw new ArgumentOutOfRangeException(nameof(mode), mode.WindowDays, CoreMessages.DeletionWindowOutOfRange.CurrentValue);
             default:
-                throw new ArgumentException("Invalid deletion mode.", nameof(mode));
+                throw new ArgumentException(CoreMessages.DeletionModeInvalid.CurrentValue, nameof(mode));
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -193,13 +194,13 @@ public sealed class InMemoryMaterialStore : IMaterialStore
     }
 
     private static string Namespace(MaterialPartition partition)
-        => partition.Namespace.IsDefault ? throw new ArgumentException("The partition is uninitialized.", nameof(partition)) : partition.Namespace.Value;
+        => partition.Namespace.IsDefault ? throw new ArgumentException(CoreMessages.PartitionUninitialized.CurrentValue, nameof(partition)) : partition.Namespace.Value;
 
     private static (string Namespace, string Id) Key(MaterialPartition partition, MaterialRecordId id)
     {
         if (id.IsDefault)
         {
-            throw new ArgumentException("The record identifier is uninitialized.", nameof(id));
+            throw new ArgumentException(CoreMessages.RecordIdUninitialized.CurrentValue, nameof(id));
         }
 
         return (Namespace(partition), id.Value);

@@ -15,7 +15,7 @@ namespace KeysGateway.Core.Objects;
 internal static class MetadataLayout
 {
     /// <summary>The key of the namespace root key document.</summary>
-    public const string RootKey = "ns:root";
+    public const string RootKey = "ns:root"; // fixed text: metadata key name
 
     /// <summary>The key prefix of managed-object documents.</summary>
     public const string ObjectPrefix = "obj:";

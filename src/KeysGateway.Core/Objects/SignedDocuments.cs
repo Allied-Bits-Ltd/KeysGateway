@@ -3,6 +3,8 @@ using System.Text;
 using System.Text.Json;
 
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Core.Objects;
@@ -50,7 +52,7 @@ internal static class SignedDocuments
         }
         catch (JsonException ex)
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "A metadata document is malformed.", ex);
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.DocumentMalformed.GetValue(c)), ex);
         }
     }
 
@@ -63,5 +65,5 @@ internal static class SignedDocuments
         return input;
     }
 
-    private static GatewayException Corrupt() => new(GatewayError.IntegrityFailure, "A metadata document failed integrity verification.");
+    private static GatewayException Corrupt() => new(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.DocumentIntegrityFailed.GetValue(c)));
 }

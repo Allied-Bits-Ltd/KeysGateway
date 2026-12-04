@@ -6,6 +6,8 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Storage;
 
 using Microsoft.Extensions.Logging;
@@ -24,7 +26,7 @@ namespace KeysGateway.Core.Kv;
 /// then advances the container by compare-and-swap, so concurrent writers and check-and-set behave exactly once.</para>
 /// <para>Deleting a secret's metadata ends the container's generation; a later write starts a new generation.</para>
 /// </remarks>
-public sealed partial class KvService : IDisposable
+public sealed class KvService : IDisposable
 {
     private const int DefaultMaxVersions = 10;
     private const int MaxGenerations = 10000;
@@ -81,7 +83,7 @@ public sealed partial class KvService : IDisposable
         }
 
         KeyMaterial data = await ReadMaterialAsync(ctx, container, stored, cancellationToken).ConfigureAwait(false);
-        LogRead(principal.Id, mount.Path, wanted);
+        logger.LogKvRead(mount.Path, wanted, principal.Id);
         return new KvReadResult(meta, data, container.CustomMetadata);
     }
 
@@ -99,7 +101,7 @@ public sealed partial class KvService : IDisposable
         Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Create, cancellationToken).ConfigureAwait(false);
         if (data.IsEmpty)
         {
-            throw Invalid("No data provided.");
+            throw Invalid(new LocalizedMessage(c => CoreMessages.KvNoData.GetValue(c)));
         }
 
         for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
@@ -151,11 +153,11 @@ public sealed partial class KvService : IDisposable
                 await PurgeQuietlyAsync(ctx, old.RecordId, cancellationToken).ConfigureAwait(false);
             }
 
-            LogWritten(principal.Id, mount.Path, newVersion);
+            logger.LogKvWritten(mount.Path, newVersion, principal.Id);
             return Meta(stored);
         }
 
-        throw new GatewayException(GatewayError.Conflict, "Too many concurrent writes to this secret; retry the request.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentWrites.GetValue(c)));
     }
 
     /// <summary>Returns the metadata of a secret, or <see langword="null"/> if it does not exist.</summary>
@@ -227,7 +229,7 @@ public sealed partial class KvService : IDisposable
         ArgumentNullException.ThrowIfNull(versions);
         if (versions.Count == 0)
         {
-            throw Invalid("No versions provided.");
+            throw Invalid(new LocalizedMessage(c => CoreMessages.KvNoVersions.GetValue(c)));
         }
 
         (List<KvStoredVersion> destroyed, Context ctx, MetaKey key) = await UpdateVersionsAsync(
@@ -270,12 +272,12 @@ public sealed partial class KvService : IDisposable
             if (await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, deleted), tag, cancellationToken).ConfigureAwait(false) is not null)
             {
                 await RetireNowAsync(ctx, key, container.Versions.Where(v => !v.Destroyed), cancellationToken).ConfigureAwait(false);
-                LogMetadataDeleted(principal.Id, mount.Path);
+                logger.LogKvMetadataDeleted(mount.Path, principal.Id);
                 return;
             }
         }
 
-        throw new GatewayException(GatewayError.Conflict, "Too many concurrent changes to this secret; retry the request.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
     }
 
     /// <summary>Updates a secret's settings (Vault <c>POST metadata/</c>).</summary>
@@ -293,12 +295,12 @@ public sealed partial class KvService : IDisposable
         Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ModifyAttributes, cancellationToken).ConfigureAwait(false);
         if (maxVersions is < 0)
         {
-            throw Invalid("max_versions must not be negative.");
+            throw Invalid(new LocalizedMessage(c => CoreMessages.KvParameterNegative.Filled(c, "max_versions")));
         }
 
         if (customMetadata is { Count: > 64 } || customMetadata?.Any(p => p.Key.Length > 128 || p.Value.Length > 512) == true)
         {
-            throw Invalid("custom_metadata is too large (at most 64 keys, 128-character keys, 512-character values).");
+            throw Invalid(new LocalizedMessage(c => CoreMessages.KvCustomMetadataTooLarge.Filled(c, "custom_metadata")));
         }
 
         for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
@@ -323,7 +325,7 @@ public sealed partial class KvService : IDisposable
             }
         }
 
-        throw new GatewayException(GatewayError.Conflict, "Too many concurrent changes to this secret; retry the request.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
     }
 
     /// <summary>
@@ -384,31 +386,33 @@ public sealed partial class KvService : IDisposable
         string trimmed = path.Trim('/');
         if (trimmed.Length == 0)
         {
-            return allowEmpty ? string.Empty : throw Invalid("The secret path is empty.");
+            return allowEmpty ? string.Empty : throw Invalid(new LocalizedMessage(c => CoreMessages.KvPathEmpty.GetValue(c)));
         }
 
         if (trimmed.Length > 1024)
         {
-            throw Invalid("The secret path is too long.");
+            throw Invalid(new LocalizedMessage(c => CoreMessages.KvPathTooLong.GetValue(c)));
         }
 
         foreach (string segment in trimmed.Split('/'))
         {
             if (segment.Length == 0 || segment is "." or "..")
             {
-                throw Invalid("The secret path contains an empty or relative segment.");
+                throw Invalid(new LocalizedMessage(c => CoreMessages.KvPathRelativeSegment.GetValue(c)));
             }
         }
 
         if (trimmed.Any(char.IsControl))
         {
-            throw Invalid("The secret path contains control characters.");
+            throw Invalid(new LocalizedMessage(c => CoreMessages.KvPathControlCharacters.GetValue(c)));
         }
 
         return trimmed;
     }
 
     private static GatewayException Invalid(string message) => new(GatewayError.InvalidRequest, message);
+
+    private static GatewayException Invalid(LocalizedMessage message) => new(GatewayError.InvalidRequest, message);
 
     private static KvVersionMetadata Meta(KvStoredVersion v) => new(v.Version, v.Created, v.DeletionTime, v.Destroyed);
 
@@ -422,19 +426,19 @@ public sealed partial class KvService : IDisposable
         bool casRequired = mount.CasRequired || container?.CasRequired == true;
         if (casRequired && cas is null)
         {
-            throw Invalid("check-and-set parameter required for this call");
+            throw Invalid("check-and-set parameter required for this call"); // fixed text: Vault-compatible error that clients match on
         }
 
         if (cas is not null && cas.Value != current)
         {
-            throw Invalid("check-and-set parameter did not match the current version");
+            throw Invalid("check-and-set parameter did not match the current version"); // fixed text: Vault-compatible error that clients match on
         }
 
         if (mount.WritePolicy == KvWritePolicy.WriteOnce && container is not null && current >= 1
             && container.Versions.FirstOrDefault(v => v.Version == current) is { Destroyed: false })
         {
             // The secret already has a live (possibly soft-deleted) latest version. Database keys must never change.
-            throw Invalid("check-and-set parameter did not match the current version");
+            throw Invalid("check-and-set parameter did not match the current version"); // fixed text: Vault-compatible error that clients match on
         }
     }
 
@@ -465,7 +469,7 @@ public sealed partial class KvService : IDisposable
     {
         if (!ctx.Ns.Options.AllowDestroy)
         {
-            throw new GatewayException(GatewayError.PermissionDenied, "Destruction is disabled for this namespace.");
+            throw new GatewayException(GatewayError.PermissionDenied, new LocalizedMessage(c => CoreMessages.KvDestructionDisabled.GetValue(c)));
         }
     }
 
@@ -524,7 +528,7 @@ public sealed partial class KvService : IDisposable
             }
         }
 
-        throw new GatewayException(GatewayError.Conflict, "Too many concurrent changes to this secret; retry the request.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
     }
 
     private async Task<Context> OpenAsync(
@@ -535,7 +539,7 @@ public sealed partial class KvService : IDisposable
         principal.Demand(permission);
         if (principal.Namespace != mount.Namespace)
         {
-            throw new GatewayException(GatewayError.PermissionDenied, "permission denied");
+            throw new GatewayException(GatewayError.PermissionDenied, "permission denied"); // fixed text: Vault-compatible error that clients match on
         }
 
         string normalized = NormalizePath(path, allowEmptyPath);
@@ -561,7 +565,7 @@ public sealed partial class KvService : IDisposable
             KvContainer container = SignedDocuments.Verify<KvContainer>(ctx.Keys, key, entry.Document.Body);
             if (!string.Equals(container.Path, ctx.Path, StringComparison.Ordinal) || container.Generation != g)
             {
-                throw new GatewayException(GatewayError.IntegrityFailure, "A secret's metadata does not match its key.");
+                throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMetadataKeyMismatch.GetValue(c)));
             }
 
             (live, liveTag) = container.MetadataDeleted ? (null, default(ETag)) : (container, entry.ETag);
@@ -579,7 +583,7 @@ public sealed partial class KvService : IDisposable
         ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, data, ctx.Ns.Protector, ct).ConfigureAwait(false);
         if (record.Payload.Length > ctx.Ns.Material.Capabilities.MaxRecordSize)
         {
-            throw new GatewayException(GatewayError.TooLarge, "The secret is too large for the configured backend.");
+            throw new GatewayException(GatewayError.TooLarge, new LocalizedMessage(c => CoreMessages.KvSecretTooLarge.GetValue(c)));
         }
 
         await ctx.Ns.Material.PutAsync(new MaterialPartition(ctx.Ns.Id), recordId, record, ct).ConfigureAwait(false);
@@ -598,7 +602,7 @@ public sealed partial class KvService : IDisposable
     {
         if (!MaterialRecordId.TryParse(stored.RecordId, out MaterialRecordId recordId))
         {
-            throw new GatewayException(GatewayError.IntegrityFailure, "A secret's metadata is inconsistent.");
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMetadataInconsistent.GetValue(c)));
         }
 
         // The cached copy is checked against the (freshly read) metadata's MAC like a decrypted one.
@@ -614,14 +618,14 @@ public sealed partial class KvService : IDisposable
         }
 
         ProtectedRecord record = await ctx.Ns.Material.GetAsync(new MaterialPartition(ctx.Ns.Id), recordId, ct).ConfigureAwait(false)
-            ?? throw new GatewayException(GatewayError.IntegrityFailure, "A secret version's material record is missing or has been destroyed.");
+            ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMaterialMissing.GetValue(c)));
         EnvelopeHeader expected = new(ctx.Ns.Id.Value, stored.Uid, stored.RecordId, ManagedObjectKind.KvSecretVersion, string.Empty, stored.Length);
         (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ctx.Ns.Protector, ct).ConfigureAwait(false);
         if (!CryptographicOperations.FixedTimeEquals(MaterialMac(ctx.Keys, stored.Uid, material.Span), Convert.FromBase64String(stored.MaterialMac))
             || descriptor.KvVersion != stored.Version || !string.Equals(descriptor.KvPath, container.Path, StringComparison.Ordinal))
         {
             material.Dispose();
-            throw new GatewayException(GatewayError.IntegrityFailure, "A secret version failed integrity verification.");
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvVersionIntegrityFailed.GetValue(c)));
         }
 
         plaintextCache?.Put(ctx.Ns.Id, recordId.Value, material.Span);
@@ -663,7 +667,7 @@ public sealed partial class KvService : IDisposable
         }
         catch (StorageUnavailableException ex)
         {
-            LogRetireFailed(ctx.Mount.Path, ex.GetType().Name); // the destroy is committed; the reconciler retries the rest
+            logger.LogKvRetireFailed(ctx.Mount.Path, ex.GetType().Name); // the destroy is committed; the reconciler retries the rest
         }
     }
 
@@ -728,7 +732,7 @@ public sealed partial class KvService : IDisposable
                 }
                 catch (StorageUnavailableException ex)
                 {
-                    LogRetireFailed(container.Mount, ex.GetType().Name);
+                    logger.LogKvRetireFailed(container.Mount, ex.GetType().Name);
                 }
             }
 
@@ -795,21 +799,9 @@ public sealed partial class KvService : IDisposable
         }
         catch (Exception ex) when (ex is StorageConflictException or StorageUnavailableException)
         {
-            LogRetireFailed(ctx.Mount.Path, ex.GetType().Name);
+            logger.LogKvRetireFailed(ctx.Mount.Path, ex.GetType().Name);
         }
     }
-
-    [LoggerMessage(EventId = 1101, Level = LogLevel.Information, Message = "KV read {Mount} version {Version} by {Principal}")]
-    private partial void LogRead(string principal, string mount, int version);
-
-    [LoggerMessage(EventId = 1102, Level = LogLevel.Information, Message = "KV write {Mount} version {Version} by {Principal}")]
-    private partial void LogWritten(string principal, string mount, int version);
-
-    [LoggerMessage(EventId = 1103, Level = LogLevel.Warning, Message = "KV metadata deleted in {Mount} by {Principal}")]
-    private partial void LogMetadataDeleted(string principal, string mount);
-
-    [LoggerMessage(EventId = 1104, Level = LogLevel.Warning, Message = "KV material cleanup in {Mount} deferred: {Reason}")]
-    private partial void LogRetireFailed(string mount, string reason);
 
     private sealed record Context(GatewayNamespace Ns, NamespaceKeys Keys, KvMount Mount, string Path, string PathHash);
 }

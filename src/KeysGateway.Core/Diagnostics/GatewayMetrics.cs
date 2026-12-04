@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using KeysGateway.Core.Translations;
 
 namespace KeysGateway.Core.Diagnostics;
 
@@ -17,19 +18,19 @@ public static class GatewayMetrics
     private static readonly Meter Meter = new(MeterName, typeof(GatewayMetrics).Assembly.GetName().Version?.ToString(3));
 
     private static readonly Counter<long> Requests = Meter.CreateCounter<long>(
-        "keysgateway.requests", "{request}", "Protocol requests (KMIP batch items, Vault HTTP requests) by operation and outcome.");
+        "keysgateway.requests", "{request}", CoreMessages.MetricRequests.CurrentValue);
 
     private static readonly Histogram<double> Duration = Meter.CreateHistogram<double>(
-        "keysgateway.request.duration", "s", "Processing time of a protocol request, excluding network I/O.");
+        "keysgateway.request.duration", "s", CoreMessages.MetricRequestDuration.CurrentValue);
 
     private static readonly UpDownCounter<long> Connections = Meter.CreateUpDownCounter<long>(
-        "keysgateway.kmip.connections.active", "{connection}", "Open KMIP TLS connections.");
+        "keysgateway.kmip.connections.active", "{connection}", CoreMessages.MetricKmipConnections.CurrentValue);
 
     private static readonly Counter<long> Handshakes = Meter.CreateCounter<long>(
-        "keysgateway.tls.rejected", "{connection}", "TLS connections refused or dropped (handshake failure, cipher policy, connection limit).");
+        "keysgateway.tls.rejected", "{connection}", CoreMessages.MetricTlsRejected.CurrentValue);
 
     private static readonly Counter<long> RateLimited = Meter.CreateCounter<long>(
-        "keysgateway.ratelimit.rejected", "{request}", "Requests refused by the per-principal rate limit.");
+        "keysgateway.ratelimit.rejected", "{request}", CoreMessages.MetricRateLimitRejected.CurrentValue);
 
     /// <summary>Records one completed protocol request.</summary>
     /// <param name="protocol"><c>kmip</c> or <c>vault</c>.</param>

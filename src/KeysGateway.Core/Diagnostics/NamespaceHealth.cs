@@ -1,5 +1,6 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Translations;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Core.Diagnostics;
@@ -21,11 +22,11 @@ public static class NamespaceHealth
         try
         {
             using NamespaceKeys? keys = await NamespaceKeyring.LoadExistingAsync(ns, cancellationToken).ConfigureAwait(false);
-            return (true, keys is null ? "no root key yet (created on first use)" : "root key unwrapped");
+            return (true, keys is null ? CoreMessages.HealthNoRootKeyYet.CurrentValue : CoreMessages.HealthRootKeyUnwrapped.CurrentValue);
         }
         catch (StorageUnavailableException)
         {
-            return (false, "the metadata store is unavailable");
+            return (false, CoreMessages.HealthMetadataUnavailable.CurrentValue);
         }
         catch (GatewayException ex)
         {
@@ -35,7 +36,7 @@ public static class NamespaceHealth
         catch (Exception ex) when (ex is not OperationCanceledException)
 #pragma warning restore CA1031
         {
-            return (false, "the key protector failed: " + ex.GetType().Name);
+            return (false, CoreMessages.HealthKeyProtectorFailed.Filled(ex.GetType().Name));
         }
     }
 }

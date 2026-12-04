@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
 
@@ -33,12 +35,12 @@ public sealed partial class ManagedObjectService
         principal.Demand(GatewayPermissions.Create);
         if (!string.Equals(request.Algorithm, "AES", StringComparison.Ordinal))
         {
-            throw new GatewayException(GatewayError.NotSupported, "Only AES keys can be generated.");
+            throw new GatewayException(GatewayError.NotSupported, new LocalizedMessage(c => CoreMessages.OnlyAesKeysGenerated.GetValue(c)));
         }
 
         if (request.LengthBits is not (128 or 192 or 256))
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "AES keys are 128, 192 or 256 bits long.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.AesKeyLengthInvalid.GetValue(c)));
         }
 
         byte[] buffer = RandomNumberGenerator.GetBytes(request.LengthBits / 8);
@@ -79,8 +81,8 @@ public sealed partial class ManagedObjectService
         static ManagedObject Activate(ManagedObject obj, DateTimeOffset now) => obj.State switch
         {
             ObjectState.PreActive => obj with { State = ObjectState.Active, ActivationDate = now },
-            ObjectState.Destroyed or ObjectState.DestroyedCompromised => throw new GatewayException(GatewayError.ObjectDestroyed, "The object has been destroyed."),
-            _ => throw new GatewayException(GatewayError.WrongState, "Only a Pre-Active object can be activated."),
+            ObjectState.Destroyed or ObjectState.DestroyedCompromised => throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.ObjectDestroyed.GetValue(c))),
+            _ => throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.ActivateRequiresPreActive.GetValue(c))),
         };
 
         return ChangeAsync(principal, id, "activate", Activate, cancellationToken);
@@ -103,7 +105,7 @@ public sealed partial class ManagedObjectService
         principal.Demand(GatewayPermissions.Lifecycle);
         if (revocation.Message is { Length: > 1024 })
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "The revocation message is too long.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.RevocationMessageTooLong.GetValue(c)));
         }
 
         ManagedObject Revoke(ManagedObject obj, DateTimeOffset now)
@@ -115,7 +117,7 @@ public sealed partial class ManagedObjectService
                 {
                     ObjectState.PreActive or ObjectState.Active or ObjectState.Deactivated => ObjectState.Compromised,
                     ObjectState.Destroyed => ObjectState.DestroyedCompromised,
-                    _ => throw new GatewayException(GatewayError.WrongState, "The object is already compromised."),
+                    _ => throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.ObjectAlreadyCompromised.GetValue(c))),
                 };
                 return revoked with
                 {
@@ -128,8 +130,8 @@ public sealed partial class ManagedObjectService
             return obj.State switch
             {
                 ObjectState.Active => revoked with { State = ObjectState.Deactivated, DeactivationDate = now },
-                ObjectState.Destroyed or ObjectState.DestroyedCompromised => throw new GatewayException(GatewayError.ObjectDestroyed, "The object has been destroyed."),
-                _ => throw new GatewayException(GatewayError.WrongState, "Only an Active object can be revoked for a reason other than compromise."),
+                ObjectState.Destroyed or ObjectState.DestroyedCompromised => throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.ObjectDestroyed.GetValue(c))),
+                _ => throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.RevokeRequiresActive.GetValue(c))),
             };
         }
 
@@ -155,7 +157,7 @@ public sealed partial class ManagedObjectService
         GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
         if (!ns.Options.AllowDestroy)
         {
-            throw new GatewayException(GatewayError.PermissionDenied, "Destruction is not allowed in this namespace.");
+            throw new GatewayException(GatewayError.PermissionDenied, new LocalizedMessage(c => CoreMessages.DestructionNotAllowed.GetValue(c)));
         }
 
         DestroyPolicy policy = ns.Options.DestroyPolicy;
@@ -163,8 +165,8 @@ public sealed partial class ManagedObjectService
         {
             ObjectState.PreActive or ObjectState.Deactivated => Tombstone(obj, ObjectState.Destroyed, now, policy),
             ObjectState.Compromised => Tombstone(obj, ObjectState.DestroyedCompromised, now, policy),
-            ObjectState.Active => throw new GatewayException(GatewayError.WrongState, "An Active object cannot be destroyed; revoke it first."),
-            _ => throw new GatewayException(GatewayError.ObjectDestroyed, "The object has already been destroyed."),
+            ObjectState.Active => throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.DestroyActiveObject.GetValue(c))),
+            _ => throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.ObjectAlreadyDestroyed.GetValue(c))),
         };
 
         ManagedObject destroyed = await ChangeAsync(principal, id, "destroy", Destroy, cancellationToken).ConfigureAwait(false);
@@ -185,7 +187,7 @@ public sealed partial class ManagedObjectService
         }
         catch (StorageUnavailableException)
         {
-            LogMaterialRetirementDeferred(ns.Id.Value, destroyed.Uid);
+            logger.LogMaterialRetirementDeferred(destroyed.Uid, ns.Id.Value);
         }
 
         return destroyed;
@@ -214,12 +216,12 @@ public sealed partial class ManagedObjectService
             (ManagedObject? obj, ETag tag) = await ReadObjectAsync(ns, nsKeys, id, cancellationToken).ConfigureAwait(false);
             if (obj is not { Status: ObjectStatus.Committed })
             {
-                throw new GatewayException(GatewayError.ObjectNotFound, "The object does not exist.");
+                throw new GatewayException(GatewayError.ObjectNotFound, new LocalizedMessage(c => CoreMessages.ObjectNotFound.GetValue(c)));
             }
 
             if (obj.State is ObjectState.Destroyed or ObjectState.DestroyedCompromised)
             {
-                throw new GatewayException(GatewayError.ObjectDestroyed, "The attributes of a destroyed object cannot be changed.");
+                throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.DestroyedObjectAttributesUnchangeable.GetValue(c)));
             }
 
             DateTimeOffset now = time.GetUtcNow();
@@ -227,7 +229,7 @@ public sealed partial class ManagedObjectService
             ManagedObject changed = change(obj);
             if (changed.State != obj.State)
             {
-                throw new InvalidOperationException("An attribute change cannot set the state directly.");
+                throw new InvalidOperationException(CoreMessages.AttributeChangeSetsState.CurrentValue);
             }
 
             if (changed.ActivationDate != obj.ActivationDate || changed.DeactivationDate != obj.DeactivationDate)
@@ -242,7 +244,7 @@ public sealed partial class ManagedObjectService
                 || !string.Equals(changed.Algorithm, obj.Algorithm, StringComparison.Ordinal) || changed.LengthBits != obj.LengthBits
                 || changed.UsageMask != obj.UsageMask)
             {
-                throw new InvalidOperationException("An attribute change may only modify names, groups and protocol attributes.");
+                throw new InvalidOperationException(CoreMessages.AttributeChangeOutOfScope.CurrentValue);
             }
 
             ValidateNames(ns, changed);
@@ -259,12 +261,12 @@ public sealed partial class ManagedObjectService
             MetaKey key = ObjectKey(ns, obj.Uid);
             if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, updated), tag, cancellationToken).ConfigureAwait(false) is not null)
             {
-                LogChanged(principal.Id, ns.Id.Value, obj.Uid, "update attributes");
+                logger.LogObjectChanged(obj.Uid, ns.Id.Value, "update attributes", principal.Id); // fixed text: operation name in the log, like "activate" and "revoke"
                 return updated;
             }
         }
 
-        throw new GatewayException(GatewayError.Conflict, "The object is being modified concurrently; retry the request.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.ObjectModifiedConcurrently.GetValue(c)));
     }
 
     /// <summary>
@@ -322,7 +324,7 @@ public sealed partial class ManagedObjectService
             }
             catch (StorageUnavailableException)
             {
-                LogMaterialRetirementDeferred(ns.Id.Value, obj.Uid);
+                logger.LogMaterialRetirementDeferred(obj.Uid, ns.Id.Value);
             }
         }
 
@@ -394,7 +396,7 @@ public sealed partial class ManagedObjectService
             (ManagedObject? obj, ETag tag) = await ReadObjectAsync(ns, nsKeys, id, ct).ConfigureAwait(false);
             if (obj is not { Status: ObjectStatus.Committed })
             {
-                throw new GatewayException(GatewayError.ObjectNotFound, "The object does not exist.");
+                throw new GatewayException(GatewayError.ObjectNotFound, new LocalizedMessage(c => CoreMessages.ObjectNotFound.GetValue(c)));
             }
 
             DateTimeOffset now = time.GetUtcNow();
@@ -402,12 +404,12 @@ public sealed partial class ManagedObjectService
             MetaKey key = ObjectKey(ns, obj.Uid);
             if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, changed), tag, ct).ConfigureAwait(false) is not null)
             {
-                LogChanged(principal.Id, ns.Id.Value, obj.Uid, action);
+                logger.LogObjectChanged(obj.Uid, ns.Id.Value, action, principal.Id);
                 return changed;
             }
         }
 
-        throw new GatewayException(GatewayError.Conflict, "The object is being modified concurrently; retry the request.");
+        throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.ObjectModifiedConcurrently.GetValue(c)));
     }
 
     /// <summary>
@@ -420,12 +422,12 @@ public sealed partial class ManagedObjectService
         principal.Demand(GatewayPermissions.Lifecycle);
         if (changed.ActivationDate != current.ActivationDate && current.State != ObjectState.PreActive)
         {
-            throw new GatewayException(GatewayError.WrongState, "The Activation Date can only change while the object is Pre-Active.");
+            throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.ActivationDateRequiresPreActive.GetValue(c)));
         }
 
         if (changed.DeactivationDate != current.DeactivationDate && current.State is not (ObjectState.PreActive or ObjectState.Active))
         {
-            throw new GatewayException(GatewayError.WrongState, "The Deactivation Date can only change while the object is Pre-Active or Active.");
+            throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.DeactivationDateRequiresPreActiveOrActive.GetValue(c)));
         }
 
         // A Deactivation Date earlier than the Activation Date is allowed: it deactivates at once. Some clients
@@ -437,19 +439,19 @@ public sealed partial class ManagedObjectService
     {
         if (obj.Names.Count > ns.Options.MaxNamesPerObject)
         {
-            throw new GatewayException(GatewayError.InvalidRequest, "Too many names.");
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TooManyNames.GetValue(c)));
         }
 
         if (obj.Names.Distinct(StringComparer.Ordinal).Count() != obj.Names.Count)
         {
-            throw new GatewayException(GatewayError.DuplicateName, "The object already has this name.");
+            throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.ObjectAlreadyHasName.GetValue(c)));
         }
 
         foreach (string name in obj.Names.Concat(obj.Groups))
         {
             if (name.Length == 0 || name.Length > ns.Options.MaxNameLength)
             {
-                throw new GatewayException(GatewayError.InvalidRequest, "A name or group is empty or too long.");
+                throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.NameOrGroupInvalid.GetValue(c)));
             }
         }
     }
@@ -466,10 +468,4 @@ public sealed partial class ManagedObjectService
 
         return -1;
     }
-
-    [LoggerMessage(EventId = 1003, Level = LogLevel.Information, Message = "Object {ObjectId} in namespace {Namespace}: {Action} by {Principal}")]
-    private partial void LogChanged(string principal, string @namespace, string objectId, string action);
-
-    [LoggerMessage(EventId = 1004, Level = LogLevel.Warning, Message = "Retiring the material of destroyed object {ObjectId} in namespace {Namespace} is deferred: backend unavailable")]
-    private partial void LogMaterialRetirementDeferred(string @namespace, string objectId);
 }

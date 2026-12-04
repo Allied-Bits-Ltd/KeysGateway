@@ -1,3 +1,6 @@
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
+
 namespace KeysGateway.Core.Security;
 
 /// <summary>
@@ -15,7 +18,7 @@ public sealed record GatewayPrincipal(string Id, NamespaceId Namespace, GatewayP
     {
         if ((Permissions & required) != required)
         {
-            throw new GatewayException(GatewayError.PermissionDenied, "The client is not permitted to perform this operation.");
+            throw new GatewayException(GatewayError.PermissionDenied, new LocalizedMessage(c => CoreMessages.OperationNotPermitted.GetValue(c)));
         }
     }
 }

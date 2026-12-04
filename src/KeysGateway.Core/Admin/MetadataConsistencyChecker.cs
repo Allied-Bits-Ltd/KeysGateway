@@ -4,6 +4,8 @@ using System.Security.Cryptography;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Core.Admin;
@@ -45,7 +47,7 @@ public static class MetadataConsistencyChecker
             }
             catch (GatewayException ex)
             {
-                findings.Add(Error("ROOT_KEY_UNUSABLE", MetadataLayout.RootKey, ex.Message + " Nothing else can be verified."));
+                findings.Add(Error("ROOT_KEY_UNUSABLE", MetadataLayout.RootKey, CoreMessages.FindingRootKeyUnusable.Filled(ex.Message)));
                 return new ConsistencyReport { Namespace = ns.Id, Deep = deep, Findings = findings };
             }
 
@@ -64,11 +66,11 @@ public static class MetadataConsistencyChecker
         {
             if (entries.Count > 0)
             {
-                findings.Add(Error("ROOT_KEY_MISSING", MetadataLayout.RootKey, "The namespace has metadata but no root key document; nothing can be verified."));
+                findings.Add(Error("ROOT_KEY_MISSING", MetadataLayout.RootKey, CoreMessages.FindingRootKeyMissing.CurrentValue));
             }
             else
             {
-                findings.Add(new ConsistencyFinding(FindingSeverity.Info, "EMPTY", ns.Id.Value, "The namespace has no metadata yet."));
+                findings.Add(new ConsistencyFinding(FindingSeverity.Info, "EMPTY", ns.Id.Value, CoreMessages.FindingEmpty.CurrentValue));
             }
 
             return new ConsistencyReport { Namespace = ns.Id, Deep = deep, Findings = findings };
@@ -106,7 +108,7 @@ public static class MetadataConsistencyChecker
                 {
                     if (!key.EndsWith(string.Create(CultureInfo.InvariantCulture, $":g{name.Generation}"), StringComparison.Ordinal))
                     {
-                        findings.Add(Error("KEY_MISMATCH", key, "The name index entry's generation does not match its key."));
+                        findings.Add(Error("KEY_MISMATCH", key, CoreMessages.FindingNameIndexGenerationMismatch.CurrentValue));
                     }
 
                     names[key] = name;
@@ -122,7 +124,7 @@ public static class MetadataConsistencyChecker
             }
             else
             {
-                findings.Add(Warning("UNKNOWN_KEY", key, "A metadata key that no gateway component writes."));
+                findings.Add(Warning("UNKNOWN_KEY", key, CoreMessages.FindingUnknownKey.CurrentValue));
             }
         }
 
@@ -132,7 +134,7 @@ public static class MetadataConsistencyChecker
         {
             if (obj.NameGenerations.Count != obj.Names.Count)
             {
-                findings.Add(Error("NAME_GENERATIONS", MetadataLayout.ObjectPrefix + obj.Uid, "The object's name generations do not match its names."));
+                findings.Add(Error("NAME_GENERATIONS", MetadataLayout.ObjectPrefix + obj.Uid, CoreMessages.FindingNameGenerationsMismatch.CurrentValue));
                 continue;
             }
 
@@ -141,7 +143,7 @@ public static class MetadataConsistencyChecker
                 string nameKey = MetadataLayout.NameKey(ns.Id, MetadataLayout.NameHash(keys, obj.Names[i]), obj.NameGenerations[i]).Key;
                 if (!names.TryGetValue(nameKey, out NameIndexEntry? entry) || !string.Equals(entry.Uid, obj.Uid, StringComparison.Ordinal))
                 {
-                    findings.Add(Error("NAME_INDEX_MISSING", MetadataLayout.ObjectPrefix + obj.Uid, "A name of the object has no index entry pointing at it; Locate by that name will not find it."));
+                    findings.Add(Error("NAME_INDEX_MISSING", MetadataLayout.ObjectPrefix + obj.Uid, CoreMessages.FindingNameIndexMissing.CurrentValue));
                 }
 
                 if (obj.State is not (ObjectState.Destroyed or ObjectState.DestroyedCompromised))
@@ -159,14 +161,14 @@ public static class MetadataConsistencyChecker
 
         foreach (List<string> uids in holders.Values.Where(h => h.Count > 1))
         {
-            findings.Add(Error("DUPLICATE_NAME", string.Join(",", uids), "Several live objects hold the same name."));
+            findings.Add(Error("DUPLICATE_NAME", string.Join(",", uids), CoreMessages.FindingDuplicateName.CurrentValue));
         }
 
         foreach ((string key, NameIndexEntry entry) in names)
         {
             if (!objects.ContainsKey(entry.Uid))
             {
-                findings.Add(Error("NAME_DANGLING", key, "The name index entry points at an object that does not exist."));
+                findings.Add(Error("NAME_DANGLING", key, CoreMessages.FindingNameDangling.CurrentValue));
             }
         }
 
@@ -194,7 +196,7 @@ public static class MetadataConsistencyChecker
             string subject = MetadataLayout.ObjectPrefix + obj.Uid;
             if (!MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId) || obj.MaterialMac is null)
             {
-                findings.Add(Error("MATERIAL_POINTER", subject, "The committed object has no valid material pointer or material MAC."));
+                findings.Add(Error("MATERIAL_POINTER", subject, CoreMessages.FindingObjectMaterialPointer.CurrentValue));
                 continue;
             }
 
@@ -217,7 +219,7 @@ public static class MetadataConsistencyChecker
                     + string.Create(CultureInfo.InvariantCulture, $"#v{v.Version}");
                 if (!MaterialRecordId.TryParse(v.RecordId, out MaterialRecordId recordId))
                 {
-                    findings.Add(Error("MATERIAL_POINTER", subject, "The KV version has no valid material pointer."));
+                    findings.Add(Error("MATERIAL_POINTER", subject, CoreMessages.FindingKvMaterialPointer.CurrentValue));
                     continue;
                 }
 
@@ -230,13 +232,13 @@ public static class MetadataConsistencyChecker
         {
             if (!listed.TryGetValue(recordId, out MaterialRecordInfo? info))
             {
-                findings.Add(Error("MATERIAL_MISSING", subject, "The material record of a live object is missing from the material store."));
+                findings.Add(Error("MATERIAL_MISSING", subject, CoreMessages.FindingMaterialMissing.CurrentValue));
                 continue;
             }
 
             if (info.IsDestroyed || info.IsPendingDeletion)
             {
-                findings.Add(Error("MATERIAL_DELETED", subject, "The material record of a live object is destroyed or scheduled for deletion."));
+                findings.Add(Error("MATERIAL_DELETED", subject, CoreMessages.FindingMaterialDeleted.CurrentValue));
                 continue;
             }
 
@@ -256,7 +258,7 @@ public static class MetadataConsistencyChecker
 
         foreach (MaterialRecordInfo info in listed.Values.Where(i => !i.IsDestroyed && !i.IsPendingDeletion && !referenced.Contains(i.Id.Value)))
         {
-            findings.Add(Warning("MATERIAL_ORPHANED", info.Id.Value, "A material record that no metadata refers to (for example from an interrupted request); it can be purged after review."));
+            findings.Add(Warning("MATERIAL_ORPHANED", info.Id.Value, CoreMessages.FindingMaterialOrphaned.CurrentValue));
         }
 
         return new ConsistencyReport
@@ -317,12 +319,12 @@ public static class MetadataConsistencyChecker
     {
         if (entry.Key != MetadataLayout.ObjectKey(ns.Id, obj.Uid))
         {
-            findings.Add(Error("KEY_MISMATCH", entry.Key.Key, "The object document does not sit under its own identifier."));
+            findings.Add(Error("KEY_MISMATCH", entry.Key.Key, CoreMessages.FindingObjectKeyMismatch.CurrentValue));
         }
 
         if (!SameIndex(MetadataLayout.ObjectIndex(keys, obj), entry.Document.Index))
         {
-            findings.Add(Error("INDEX_MISMATCH", entry.Key.Key, "The stored index fields differ from the document; Locate filters may miss or wrongly include the object."));
+            findings.Add(Error("INDEX_MISMATCH", entry.Key.Key, CoreMessages.FindingObjectIndexMismatch.CurrentValue));
         }
     }
 
@@ -331,17 +333,17 @@ public static class MetadataConsistencyChecker
         MetaKey expected = MetadataLayout.KvContainerKey(ns.Id, MetadataLayout.KvPathHash(keys, container.Mount, container.Path), container.Generation);
         if (entry.Key != expected)
         {
-            findings.Add(Error("KEY_MISMATCH", entry.Key.Key, "The KV container does not sit under the key its mount, path and generation imply."));
+            findings.Add(Error("KEY_MISMATCH", entry.Key.Key, CoreMessages.FindingKvKeyMismatch.CurrentValue));
         }
 
         if (!SameIndex(MetadataLayout.KvIndex(keys, container), entry.Document.Index))
         {
-            findings.Add(Error("INDEX_MISMATCH", entry.Key.Key, "The stored folder index of the KV container differs from its path; LIST may miss it."));
+            findings.Add(Error("INDEX_MISMATCH", entry.Key.Key, CoreMessages.FindingKvIndexMismatch.CurrentValue));
         }
 
         if (container.Versions.Select(v => v.Version).Distinct().Count() != container.Versions.Count || container.Versions.Any(v => v.Version > container.CurrentVersion))
         {
-            findings.Add(Error("KV_VERSIONS", entry.Key.Key, "The KV container has duplicate versions or versions above its current version."));
+            findings.Add(Error("KV_VERSIONS", entry.Key.Key, CoreMessages.FindingKvVersions.CurrentValue));
         }
     }
 
@@ -351,14 +353,14 @@ public static class MetadataConsistencyChecker
     private static async Task VerifyObjectMaterialAsync(GatewayNamespace ns, NamespaceKeys keys, ManagedObject obj, MaterialRecordId recordId, CancellationToken ct)
     {
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, ct).ConfigureAwait(false)
-            ?? throw new GatewayException(GatewayError.IntegrityFailure, "The material record could not be read.");
+            ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.MaterialRecordUnreadable.GetValue(c)));
         EnvelopeHeader expected = new(ns.Id.Value, obj.Uid, recordId.Value, obj.Kind, obj.Algorithm, obj.MaterialLength);
         (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, ct).ConfigureAwait(false);
         using (material)
         {
             if (!CryptographicOperations.FixedTimeEquals(MetadataLayout.MaterialMac(keys, obj.Uid, material.Span), Convert.FromBase64String(obj.MaterialMac!)))
             {
-                throw new GatewayException(GatewayError.IntegrityFailure, "The material does not match the object's material MAC.");
+                throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.MaterialMacMismatch.GetValue(c)));
             }
         }
     }
@@ -366,7 +368,7 @@ public static class MetadataConsistencyChecker
     private static async Task VerifyKvMaterialAsync(GatewayNamespace ns, NamespaceKeys keys, KvContainer container, KvStoredVersion v, MaterialRecordId recordId, CancellationToken ct)
     {
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, ct).ConfigureAwait(false)
-            ?? throw new GatewayException(GatewayError.IntegrityFailure, "The material record could not be read.");
+            ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.MaterialRecordUnreadable.GetValue(c)));
         EnvelopeHeader expected = new(ns.Id.Value, v.Uid, recordId.Value, ManagedObjectKind.KvSecretVersion, string.Empty, v.Length);
         (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, ct).ConfigureAwait(false);
         using (material)
@@ -375,7 +377,7 @@ public static class MetadataConsistencyChecker
                 || descriptor.KvVersion != v.Version || !string.Equals(descriptor.KvPath, container.Path, StringComparison.Ordinal)
                 || !string.Equals(descriptor.KvMount, container.Mount, StringComparison.Ordinal))
             {
-                throw new GatewayException(GatewayError.IntegrityFailure, "The KV version's material does not match its metadata.");
+                throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMaterialMismatch.GetValue(c)));
             }
         }
     }

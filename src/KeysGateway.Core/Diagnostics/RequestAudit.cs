@@ -1,3 +1,5 @@
+using KeysGateway.Core.Translations;
+
 using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Core.Diagnostics;
@@ -12,7 +14,7 @@ namespace KeysGateway.Core.Diagnostics;
 /// mount and path (Vault); paths and names describe the database topology, so the audit sink needs the same protection
 /// as the metadata.
 /// </remarks>
-public sealed partial class RequestAudit
+public sealed class RequestAudit
 {
     /// <summary>The log category of audit events.</summary>
     public const string Category = "KeysGateway.Audit";
@@ -37,9 +39,5 @@ public sealed partial class RequestAudit
     /// <param name="outcome">The outcome category.</param>
     /// <param name="detail">The protocol-level result (for example a KMIP result reason or an HTTP status).</param>
     public void Record(string protocol, string principal, string remote, string ns, string operation, string target, string outcome, string detail)
-        => LogRequest(protocol, principal, remote, ns, operation, target, outcome, detail);
-
-    [LoggerMessage(EventId = 9001, Level = LogLevel.Information,
-        Message = "audit protocol={Protocol} principal={Principal} remote={Remote} namespace={Namespace} operation={Operation} target={Target} outcome={Outcome} detail={Detail}")]
-    private partial void LogRequest(string protocol, string principal, string remote, string @namespace, string operation, string target, string outcome, string detail);
+        => logger.LogRequestAudit(protocol, principal, remote, ns, operation, target, outcome, detail);
 }

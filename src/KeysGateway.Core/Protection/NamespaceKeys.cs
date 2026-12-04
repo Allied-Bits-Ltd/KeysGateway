@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using KeysGateway.Core.Translations;
 
 namespace KeysGateway.Core.Protection;
 
@@ -21,7 +22,7 @@ public sealed class NamespaceKeys : IDisposable
     {
         if (rootKey.Length != 32)
         {
-            throw new ArgumentException("The namespace root key must be 256 bits.", nameof(rootKey));
+            throw new ArgumentException(CoreMessages.RootKeyLengthInvalid.CurrentValue, nameof(rootKey));
         }
 
         byte[] salt = Encoding.UTF8.GetBytes("kg/1/ns:" + namespaceId.Value);

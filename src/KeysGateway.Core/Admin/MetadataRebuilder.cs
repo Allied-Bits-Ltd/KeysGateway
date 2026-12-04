@@ -1,6 +1,7 @@
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Translations;
 using KeysGateway.Storage;
 
 using Microsoft.Extensions.Logging;
@@ -33,7 +34,7 @@ namespace KeysGateway.Core.Admin;
 /// </list>
 /// <para>Every step is logged without material.</para>
 /// </remarks>
-public sealed partial class MetadataRebuilder
+public sealed class MetadataRebuilder
 {
     private readonly TimeProvider time;
     private readonly ILogger logger;
@@ -64,10 +65,10 @@ public sealed partial class MetadataRebuilder
         ArgumentNullException.ThrowIfNull(target);
         if (await HoldsDataAsync(target, cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException($"The target metadata store already holds data for namespace '{target.Id.Value}'. Rebuild into an empty store.");
+            throw new InvalidOperationException(CoreMessages.RebuildTargetNotEmpty.Filled(target.Id.Value));
         }
 
-        LogStarted(target.Id.Value);
+        logger.LogRebuildStarted(target.Id.Value);
         (List<MaterialRecordInfo> records, int passes) = await ListStableAsync(target, cancellationToken).ConfigureAwait(false);
 
         using NamespaceKeyring keyring = new(time, logger, enforceRootKeyCheck: false); // a new root key, on purpose
@@ -108,7 +109,7 @@ public sealed partial class MetadataRebuilder
                 }
                 else
                 {
-                    failed.Add(new RebuildIssue(info.Id.Value, "A KV version record without mount, path or version in its descriptor."));
+                    failed.Add(new RebuildIssue(info.Id.Value, CoreMessages.RebuildKvDescriptorIncomplete.CurrentValue));
                 }
             }
             else
@@ -122,10 +123,10 @@ public sealed partial class MetadataRebuilder
 
         foreach (RebuildIssue issue in failed)
         {
-            LogSkipped(target.Id.Value, issue.Subject, issue.Reason);
+            logger.LogRebuildSkipped(target.Id.Value, issue.Subject, issue.Reason);
         }
 
-        LogFinished(target.Id.Value, recovered.Count, secrets.Count, destroyed.Count + pending.Count, failed.Count, conflicts.Count);
+        logger.LogRebuildFinished(target.Id.Value, recovered.Count, secrets.Count, destroyed.Count + pending.Count, failed.Count, conflicts.Count);
         return new RebuildReport
         {
             Namespace = target.Id,
@@ -188,7 +189,7 @@ public sealed partial class MetadataRebuilder
             previous = ids;
         }
 
-        throw new InvalidOperationException("The material store listing did not stabilize; retry later or increase the number of passes.");
+        throw new InvalidOperationException(CoreMessages.RebuildListingUnstable.CurrentValue);
     }
 
     private static async Task<Candidate?> ReadAsync(GatewayNamespace ns, NamespaceKeys keys, MaterialRecordId id, List<RebuildIssue> failed, CancellationToken ct)
@@ -196,7 +197,7 @@ public sealed partial class MetadataRebuilder
         ProtectedRecord? record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), id, ct).ConfigureAwait(false);
         if (record is null)
         {
-            failed.Add(new RebuildIssue(id.Value, "The record disappeared after it was listed."));
+            failed.Add(new RebuildIssue(id.Value, CoreMessages.RebuildRecordDisappeared.CurrentValue));
             return null;
         }
 
@@ -209,7 +210,7 @@ public sealed partial class MetadataRebuilder
                 if (!string.Equals(header.Namespace, ns.Id.Value, StringComparison.Ordinal) || !string.Equals(header.RecordId, id.Value, StringComparison.Ordinal)
                     || !ObjectId.TryParse(header.ObjectId, out _))
                 {
-                    failed.Add(new RebuildIssue(id.Value, "The record header does not match its namespace or record identifier."));
+                    failed.Add(new RebuildIssue(id.Value, CoreMessages.RebuildHeaderMismatch.CurrentValue));
                     return null;
                 }
 
@@ -232,7 +233,7 @@ public sealed partial class MetadataRebuilder
         {
             if (group.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Skip(1).Any())
             {
-                conflicts.Add(new RebuildIssue(uid, "Several material records carry this object identifier with different material; the object was left out."));
+                conflicts.Add(new RebuildIssue(uid, CoreMessages.RebuildObjectConflict.CurrentValue));
                 continue;
             }
 
@@ -254,7 +255,7 @@ public sealed partial class MetadataRebuilder
                 }
                 else
                 {
-                    conflicts.Add(new RebuildIssue(c.Header.ObjectId, "A newer recovered object holds one of this object's names; the name was not given to this object."));
+                    conflicts.Add(new RebuildIssue(c.Header.ObjectId, CoreMessages.RebuildNameConflict.CurrentValue));
                 }
             }
 
@@ -282,7 +283,7 @@ public sealed partial class MetadataRebuilder
             MetaKey key = MetadataLayout.ObjectKey(ns.Id, obj.Uid);
             if (await ns.Metadata.TryInsertAsync(key, MetadataLayout.ObjectDocument(keys, key, obj), ct).ConfigureAwait(false) is null)
             {
-                throw new InvalidOperationException("The target metadata store changed during the rebuild; is a gateway using it?");
+                throw new InvalidOperationException(CoreMessages.RebuildTargetChanged.CurrentValue);
             }
 
             foreach (string name in names)
@@ -290,11 +291,11 @@ public sealed partial class MetadataRebuilder
                 MetaKey nameKey = MetadataLayout.NameKey(ns.Id, MetadataLayout.NameHash(keys, name), 1);
                 if (await ns.Metadata.TryInsertAsync(nameKey, MetadataLayout.NameDocument(keys, nameKey, new NameIndexEntry(obj.Uid, 1)), ct).ConfigureAwait(false) is null)
                 {
-                    throw new InvalidOperationException("The target metadata store changed during the rebuild; is a gateway using it?");
+                    throw new InvalidOperationException(CoreMessages.RebuildTargetChanged.CurrentValue);
                 }
             }
 
-            LogObjectRecovered(ns.Id.Value, obj.Uid, obj.Kind);
+            logger.LogRebuildObjectRecovered(ns.Id.Value, obj.Uid, obj.Kind);
             recovered.Add(new RecoveredObject(obj.Uid, obj.Kind, obj.State, names, c.RecordId));
         }
 
@@ -314,7 +315,7 @@ public sealed partial class MetadataRebuilder
                 // race; the winner cannot be told apart, so the earliest is kept and the choice reported.
                 if (byVersion.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Skip(1).Any())
                 {
-                    conflicts.Add(new RebuildIssue($"{mount}/{path}#v{byVersion.Key}", "Several records claim this KV version with different values; the earliest was kept. Verify it."));
+                    conflicts.Add(new RebuildIssue($"{mount}/{path}#v{byVersion.Key}", CoreMessages.RebuildKvVersionConflict.CurrentValue));
                 }
 
                 Candidate c = byVersion.OrderBy(x => x.Descriptor.Created).ThenBy(x => x.RecordId, StringComparer.Ordinal).First();
@@ -344,30 +345,15 @@ public sealed partial class MetadataRebuilder
             MetaKey key = MetadataLayout.KvContainerKey(ns.Id, MetadataLayout.KvPathHash(keys, mount, path), 1);
             if (await ns.Metadata.TryInsertAsync(key, MetadataLayout.KvDocument(keys, key, container), ct).ConfigureAwait(false) is null)
             {
-                throw new InvalidOperationException("The target metadata store changed during the rebuild; is a gateway using it?");
+                throw new InvalidOperationException(CoreMessages.RebuildTargetChanged.CurrentValue);
             }
 
-            LogKvRecovered(ns.Id.Value, mount, versions.Count);
+            logger.LogRebuildKvRecovered(ns.Id.Value, mount, versions.Count);
             recovered.Add(new RecoveredKvSecret(mount, path, [.. versions.Select(v => v.Version)]));
         }
 
         return recovered;
     }
-
-    [LoggerMessage(EventId = 1201, Level = LogLevel.Warning, Message = "Metadata rebuild of namespace {Namespace} started")]
-    private partial void LogStarted(string @namespace);
-
-    [LoggerMessage(EventId = 1202, Level = LogLevel.Information, Message = "Rebuild of {Namespace}: recovered object {ObjectId} ({Kind})")]
-    private partial void LogObjectRecovered(string @namespace, string objectId, ManagedObjectKind kind);
-
-    [LoggerMessage(EventId = 1203, Level = LogLevel.Information, Message = "Rebuild of {Namespace}: recovered a KV secret in mount {Mount} with {Versions} version(s)")]
-    private partial void LogKvRecovered(string @namespace, string mount, int versions);
-
-    [LoggerMessage(EventId = 1204, Level = LogLevel.Warning, Message = "Rebuild of {Namespace}: skipped material record {RecordId}: {Reason}")]
-    private partial void LogSkipped(string @namespace, string recordId, string reason);
-
-    [LoggerMessage(EventId = 1205, Level = LogLevel.Warning, Message = "Metadata rebuild of namespace {Namespace} finished: {Objects} object(s), {Secrets} KV secret(s), {Deleted} destroyed or pending record(s) skipped, {Failed} failed verification, {Conflicts} conflict(s)")]
-    private partial void LogFinished(string @namespace, int objects, int secrets, int deleted, int failed, int conflicts);
 
     private sealed record Candidate(string RecordId, EnvelopeHeader Header, SealedDescriptor Descriptor, string MaterialMac);
 }
