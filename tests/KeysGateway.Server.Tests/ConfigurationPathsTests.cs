@@ -40,12 +40,37 @@ public sealed class ConfigurationPathsTests
     }
 
     [Theory]
-    [InlineData(@"C:\x")]
-    [InlineData(@"\\server\share\x")]
     [InlineData("/x")]
     [InlineData("")]
     [InlineData(null)]
     public void Rooted_and_empty_paths_are_unchanged(string? value)
+    {
+        AssertUnchanged(value);
+    }
+
+    [Theory]
+    [InlineData(@"C:\x")]
+    [InlineData(@"\server\share\x")]
+    [InlineData("C:foo")]
+    [InlineData(@"\foo")]
+    public void Windows_rooted_paths_are_unchanged_on_Windows(string value)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows path syntax");
+        AssertUnchanged(value);
+    }
+
+    [Fact]
+    public void A_tilde_is_not_expanded_and_the_path_is_relative()
+    {
+        GatewayConfiguration config = new();
+        config.Kmip.CertificatePath = "~/x";
+
+        ConfigurationPaths.Resolve(config, Root);
+
+        Assert.Equal(Path.Combine(Root, "~", "x"), config.Kmip.CertificatePath);
+    }
+
+    private static void AssertUnchanged(string? value)
     {
         GatewayConfiguration config = new();
         config.Kmip.CertificatePath = value;

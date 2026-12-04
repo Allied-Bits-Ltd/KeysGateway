@@ -14,8 +14,6 @@ The first release will be 1.0.0.
 
 ### Added
 
-- Relative paths in the configuration resolve against the content root (`--contentRoot`), not the current directory.
-
 - KMIP server: KMIP 1.0–1.4 and 2.0 over TTLV, with mutual TLS.
 - Vault-compatible KV v2 API, with the `sys` calls that Vault clients make.
 - AWS backend: KMS key protector and Secrets Manager material store.
@@ -30,3 +28,7 @@ The first release will be 1.0.0.
 - Localizable messages: logs, errors, health problems, configuration errors and command output come from
   translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
   stay English unless `Localization:LocalizeProtocolMessages` is on.
+
+### Changed
+
+- Relative paths in the configuration resolve against the content root (`--contentRoot`), not the current directory.
