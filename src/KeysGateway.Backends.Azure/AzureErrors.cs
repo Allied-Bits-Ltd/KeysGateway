@@ -1,6 +1,7 @@
 using Azure;
 using Azure.Identity;
 
+using KeysGateway.Backends.Azure.Translations;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Backends.Azure;
@@ -61,23 +62,28 @@ internal static class AzureErrors
     public static Exception Map(Exception exception, string operation, CancellationToken cancellationToken) => exception switch
     {
         OperationCanceledException when !cancellationToken.IsCancellationRequested
-            => new StorageUnavailableException($"Azure Key Vault did not complete '{operation}' within the operation timeout."),
+            => new StorageUnavailableException(AzureMessages.CallTimedOut.Filled(operation)),
         RequestFailedException { Status: 401 or 403 } rfe
-            => new StorageUnavailableException($"Azure Key Vault denied access for '{operation}' (status {rfe.Status}). Check the gateway identity's permissions."),
+            => new StorageUnavailableException(AzureMessages.CallDenied.Filled(operation, rfe.Status)),
         RequestFailedException rfe when IsTransient(rfe.Status)
-            => new StorageUnavailableException($"Azure Key Vault is unavailable or throttling requests for '{operation}' (status {rfe.Status}{Code(rfe)})."),
+            => new StorageUnavailableException(AzureMessages.CallUnavailable.Filled(operation, StatusDetail(rfe))),
         RequestFailedException rfe
-            => new InvalidOperationException($"Azure Key Vault rejected '{operation}' (status {rfe.Status}{Code(rfe)})."),
+            => new InvalidOperationException(AzureMessages.CallRejected.Filled(operation, StatusDetail(rfe))),
         AuthenticationFailedException or CredentialUnavailableException
-            => new StorageUnavailableException($"Authentication to Azure failed for '{operation}'."),
-        _ => new StorageUnavailableException($"Azure Key Vault could not be reached for '{operation}'."),
+            => new StorageUnavailableException(AzureMessages.AuthenticationFailed.Filled(operation)),
+        _ => new StorageUnavailableException(AzureMessages.VaultUnreachable.Filled(operation)),
     };
 
-    /// <summary>Formats the service error code for a message. Error codes are short service identifiers, never data.</summary>
+    /// <summary>
+    /// Formats the HTTP status and the service error code for a message. Error codes are short service identifiers,
+    /// never data.
+    /// </summary>
     /// <param name="exception">The exception.</param>
-    /// <returns>The formatted code, or an empty string.</returns>
-    public static string Code(RequestFailedException exception)
-        => string.IsNullOrEmpty(exception.ErrorCode) ? string.Empty : ", " + SafeCode(exception.ErrorCode);
+    /// <returns>The status, with the code if there is one.</returns>
+    public static string StatusDetail(RequestFailedException exception)
+        => string.IsNullOrEmpty(exception.ErrorCode)
+            ? AzureMessages.StatusDetail.Filled(exception.Status)
+            : AzureMessages.StatusDetailWithCode.Filled(exception.Status, SafeCode(exception.ErrorCode));
 
     private static string SafeCode(string code)
     {

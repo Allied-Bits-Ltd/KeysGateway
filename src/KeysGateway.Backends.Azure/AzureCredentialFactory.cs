@@ -1,6 +1,8 @@
 using Azure.Core;
 using Azure.Identity;
 
+using KeysGateway.Backends.Azure.Translations;
+
 namespace KeysGateway.Backends.Azure;
 
 /// <summary>
@@ -74,10 +76,14 @@ public static class AzureCredentialFactory
             return new DefaultAzureCredential();
         }
 
-        throw new ArgumentException(
-            $"Unknown Azure credential kind. Supported: {AzureCredentialKinds.ManagedIdentity}, {AzureCredentialKinds.WorkloadIdentity}, "
-            + $"{AzureCredentialKinds.ClientCertificate}, {AzureCredentialKinds.AzureCli}, {AzureCredentialKinds.Default}.",
-            nameof(kind));
+        string supported = string.Join(
+            ", ",
+            AzureCredentialKinds.ManagedIdentity,
+            AzureCredentialKinds.WorkloadIdentity,
+            AzureCredentialKinds.ClientCertificate,
+            AzureCredentialKinds.AzureCli,
+            AzureCredentialKinds.Default);
+        throw new ArgumentException(AzureMessages.CredentialKindUnknown.Filled(supported), nameof(kind));
     }
 
     /// <summary>Gets a value indicating whether a credential kind may be used in Production mode.</summary>

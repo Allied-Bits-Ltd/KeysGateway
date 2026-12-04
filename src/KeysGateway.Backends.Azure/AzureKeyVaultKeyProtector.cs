@@ -8,6 +8,7 @@ using Azure.Core;
 using Azure.Security.KeyVault.Keys;
 using Azure.Security.KeyVault.Keys.Cryptography;
 
+using KeysGateway.Backends.Azure.Translations;
 using KeysGateway.Health;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
@@ -120,19 +121,17 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         ArgumentNullException.ThrowIfNull(context);
         if (dek.Length is 0 or > MaxDekLength)
         {
-            throw new ArgumentException($"The DEK must be 1 to {MaxDekLength} bytes.", nameof(dek));
+            throw new ArgumentException(AzureMessages.KeyDekLength.Filled(MaxDekLength), nameof(dek));
         }
 
         if (algorithm == KeyWrapAlgorithm.A256KW && dek.Length % 8 != 0)
         {
-            throw new ArgumentException("A256KW requires a DEK whose length is a multiple of 8 bytes.", nameof(dek));
+            throw new ArgumentException(AzureMessages.KeyDekNotMultipleOf8.Filled(AzureKeyVaultKeyProtectorOptions.A256KW), nameof(dek));
         }
 
         if (Volatile.Read(ref wrapRefusal) is { } refusal)
         {
-            throw new CryptographicException(
-                $"Wrapping is refused because the last health check found the key-encryption key unusable: {refusal} "
-                + "Wrapping resumes after a health check finds the key usable again.");
+            throw new CryptographicException(AzureMessages.KeyWrapRefused.Filled(refusal));
         }
 
         byte[] data = new byte[BindingLength + dek.Length];
@@ -144,7 +143,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             WrapResult result = await RunAsync(token => client.WrapKeyAsync(algorithm, data, token), "wrap", cancellationToken).ConfigureAwait(false);
             if (result.EncryptedKey is not { Length: > 0 } || TryParseVersionedKeyId(result.KeyId) is not { } versioned)
             {
-                throw new CryptographicException("Azure Key Vault returned an incomplete wrap result (no ciphertext or no versioned key identifier).");
+                throw new CryptographicException(AzureMessages.KeyIncompleteWrapResult.CurrentValue);
             }
 
             Volatile.Write(ref wrapVersion, new KeyVaultKeyIdentifier(versioned).Version);
@@ -166,16 +165,16 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         ArgumentNullException.ThrowIfNull(context);
         if (!string.Equals(wrapped.ProviderName, ProviderName, StringComparison.Ordinal))
         {
-            throw new CryptographicException("The wrapped key was not produced by the Azure Key Vault protector.");
+            throw new CryptographicException(AzureMessages.KeyWrappedKeyFromOtherProvider.CurrentValue);
         }
 
         KeyWrapAlgorithm wrapAlgorithm = ParseAlgorithm(wrapped.Algorithm)
-            ?? throw new CryptographicException("The wrapped key uses an unsupported algorithm.");
+            ?? throw new CryptographicException(AzureMessages.KeyUnsupportedAlgorithm.CurrentValue);
         Uri versionedKeyId = TryParseVersionedKeyId(wrapped.KeyId)
-            ?? throw new CryptographicException("The wrapped key does not reference a version of the configured key-encryption key.");
+            ?? throw new CryptographicException(AzureMessages.KeyWrappedKeyOtherKey.CurrentValue);
         if (wrapped.Ciphertext.IsEmpty)
         {
-            throw new CryptographicException("The wrapped key is empty.");
+            throw new CryptographicException(AzureMessages.KeyWrappedKeyEmpty.CurrentValue);
         }
 
         CryptographyClient client = GetUnwrapClient(versionedKeyId);
@@ -187,13 +186,13 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         {
             if (plaintext is null || plaintext.Length <= BindingLength)
             {
-                throw new CryptographicException("The unwrapped key has an invalid length.");
+                throw new CryptographicException(AzureMessages.KeyUnwrappedInvalidLength.CurrentValue);
             }
 
             ComputeBinding(context, expected);
             if (!CryptographicOperations.FixedTimeEquals(plaintext.AsSpan(0, BindingLength), expected))
             {
-                throw new CryptographicException("The wrapped key is not bound to this protection context.");
+                throw new CryptographicException(AzureMessages.KeyContextMismatch.CurrentValue);
             }
 
             return KeyMaterial.Create(plaintext.Length - BindingLength, destination => plaintext.AsSpan(BindingLength).CopyTo(destination));
@@ -251,7 +250,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         {
             if (outcome.Status == 404)
             {
-                const string missing = "The key-encryption key was not found (it may be deleted).";
+                string missing = AzureMessages.KeyNotFound.CurrentValue;
                 Volatile.Write(ref wrapRefusal, missing);
                 return new BackendHealth(BackendHealthStatus.Unsafe, component, [missing]);
             }
@@ -260,7 +259,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             return new BackendHealth(
                 BackendHealthStatus.Unsafe,
                 component,
-                [$"Azure Key Vault denied access to the key-encryption key (status {outcome.Status}). Check the gateway identity's permissions."]);
+                [AzureMessages.KeyAccessDenied.Filled(outcome.Status.GetValueOrDefault())]);
         }
 
         List<string> problems = Inspect(kek, out string? unusable);
@@ -276,17 +275,17 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         if (ParseAlgorithm(options.Algorithm) is null)
         {
             throw new ArgumentException(
-                $"The algorithm must be {AzureKeyVaultKeyProtectorOptions.RsaOaep256} or {AzureKeyVaultKeyProtectorOptions.A256KW}.", nameof(options));
+                AzureMessages.KeyAlgorithmInvalid.Filled(AzureKeyVaultKeyProtectorOptions.RsaOaep256, AzureKeyVaultKeyProtectorOptions.A256KW), nameof(options));
         }
 
         if (options.OperationTimeout <= TimeSpan.Zero || options.OperationTimeout > TimeSpan.FromMinutes(5))
         {
-            throw new ArgumentException("The operation timeout must be positive and at most 5 minutes.", nameof(options));
+            throw new ArgumentException(AzureMessages.OperationTimeoutRange.CurrentValue, nameof(options));
         }
 
         if (options.MaxRetries is < 0 or > 10)
         {
-            throw new ArgumentException("MaxRetries must be between 0 and 10.", nameof(options));
+            throw new ArgumentException(AzureMessages.MaxRetriesRange.Filled(nameof(AzureKeyVaultKeyProtectorOptions.MaxRetries)), nameof(options));
         }
     }
 
@@ -330,7 +329,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     {
         if (keyId is null || !IsKeyUri(keyId) || !KeyVaultKeyIdentifier.TryCreate(keyId, out KeyVaultKeyIdentifier identifier))
         {
-            throw new ArgumentException("The key identifier must be an https Key Vault key URI such as https://<vault>.vault.azure.net/keys/<name>[/<version>].", nameof(keyId));
+            throw new ArgumentException(AzureMessages.KeyIdInvalid.CurrentValue, nameof(keyId));
         }
 
         return identifier;
@@ -379,22 +378,22 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         KeyProperties properties = kek.Properties;
         if (properties.Enabled != true)
         {
-            problems.Add("The key-encryption key is disabled.");
+            problems.Add(AzureMessages.KeyDisabled.CurrentValue);
         }
 
         if (properties.ExpiresOn is { } expires && expires <= now)
         {
-            problems.Add("The key-encryption key has expired.");
+            problems.Add(AzureMessages.KeyExpired.CurrentValue);
         }
 
         if (properties.NotBefore is { } notBefore && notBefore > now)
         {
-            problems.Add("The key-encryption key is not yet valid.");
+            problems.Add(AzureMessages.KeyNotYetValid.CurrentValue);
         }
 
         if (!kek.KeyOperations.Contains(KeyOperation.WrapKey) || !kek.KeyOperations.Contains(KeyOperation.UnwrapKey))
         {
-            problems.Add("The key-encryption key does not permit both wrapKey and unwrapKey.");
+            problems.Add(AzureMessages.KeyOperationsMissing.CurrentValue);
         }
 
         bool isRsaAlgorithm = algorithm == KeyWrapAlgorithm.RsaOaep256;
@@ -403,7 +402,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             : kek.KeyType == KeyType.Oct || kek.KeyType == KeyType.OctHsm;
         if (!typeMatches)
         {
-            problems.Add($"The key type does not match the configured algorithm {algorithmName}.");
+            problems.Add(AzureMessages.KeyTypeMismatch.Filled(algorithmName));
         }
 
         // Everything above makes the key unusable; the purge protection check below does not.
@@ -412,11 +411,11 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         string? recoveryLevel = properties.RecoveryLevel;
         if (string.IsNullOrEmpty(recoveryLevel))
         {
-            problems.Add("The vault did not report a recovery level, so purge protection cannot be verified.");
+            problems.Add(AzureMessages.KeyNoRecoveryLevel.CurrentValue);
         }
         else if (recoveryLevel.Contains("Purgeable", StringComparison.OrdinalIgnoreCase))
         {
-            problems.Add($"Purge protection is not enabled on the key-encryption key's vault (recovery level {recoveryLevel}); the KEK could be permanently destroyed.");
+            problems.Add(AzureMessages.KeyPurgeProtectionOff.Filled(recoveryLevel));
         }
 
         return problems;
@@ -476,14 +475,12 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 #pragma warning disable MA0054 // The SDK exceptions embed raw responses; only the status is kept (see AzureErrors).
                 catch (RequestFailedException ex) when (ex.Status is 400 or 403 or 404 or 409)
                 {
-                    throw new CryptographicException(
-                        $"Azure Key Vault refused to {operation} with the key-encryption key (status {ex.Status}{AzureErrors.Code(ex)}). "
-                        + "The key may be disabled, deleted or not permitted for this identity, or the wrapped key is invalid.");
+                    throw new CryptographicException(AzureMessages.KeyOperationRefused.Filled(operation, AzureErrors.StatusDetail(ex)));
                 }
                 catch (InvalidOperationException) when (string.Equals(operation, "wrap", StringComparison.Ordinal))
                 {
                     // The SDK's local RSA provider throws this when the key is outside its nbf/exp validity period.
-                    throw new CryptographicException("The key-encryption key is not currently valid for wrapping (check its activation and expiry dates).");
+                    throw new CryptographicException(AzureMessages.KeyNotValidForWrapping.CurrentValue);
                 }
 #pragma warning restore MA0054
             },

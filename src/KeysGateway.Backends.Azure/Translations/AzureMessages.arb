@@ -1,0 +1,95 @@
+{
+  "@@locale": "en",
+  "StatusDetail": "status {Status}",
+  "@StatusDetail": {
+    "description": "The HTTP status of a failed Key Vault call, used as Detail in other messages.",
+    "placeholders": { "Status": { "type": "int" } }
+  },
+  "StatusDetailWithCode": "status {Status}, {Code}",
+  "@StatusDetailWithCode": {
+    "description": "The HTTP status and the service error code (an identifier) of a failed Key Vault call, used as Detail in other messages.",
+    "placeholders": { "Status": { "type": "int" }, "Code": { "type": "String" } }
+  },
+  "CallTimedOut": "Azure Key Vault did not complete '{Operation}' within the operation timeout.",
+  "@CallTimedOut": { "placeholders": { "Operation": { "type": "String" } } },
+  "CallDenied": "Azure Key Vault denied access for '{Operation}' (status {Status}). Check the gateway identity's permissions.",
+  "@CallDenied": { "placeholders": { "Operation": { "type": "String" }, "Status": { "type": "int" } } },
+  "CallUnavailable": "Azure Key Vault is unavailable or throttling requests for '{Operation}' ({Detail}).",
+  "@CallUnavailable": {
+    "description": "Detail is StatusDetail or StatusDetailWithCode.",
+    "placeholders": { "Operation": { "type": "String" }, "Detail": { "type": "String" } }
+  },
+  "CallRejected": "Azure Key Vault rejected '{Operation}' ({Detail}).",
+  "@CallRejected": {
+    "description": "Detail is StatusDetail or StatusDetailWithCode.",
+    "placeholders": { "Operation": { "type": "String" }, "Detail": { "type": "String" } }
+  },
+  "AuthenticationFailed": "Authentication to Azure failed for '{Operation}'.",
+  "@AuthenticationFailed": { "placeholders": { "Operation": { "type": "String" } } },
+  "VaultUnreachable": "Azure Key Vault could not be reached for '{Operation}'.",
+  "@VaultUnreachable": { "placeholders": { "Operation": { "type": "String" } } },
+  "CredentialKindUnknown": "Unknown Azure credential kind. Supported: {Supported}.",
+  "@CredentialKindUnknown": {
+    "description": "Supported is the comma-separated list of credential kind names.",
+    "placeholders": { "Supported": { "type": "String" } }
+  },
+  "OperationTimeoutRange": "The operation timeout must be positive and at most 5 minutes.",
+  "MaxRetriesRange": "{Option} must be between 0 and 10.",
+  "@MaxRetriesRange": {
+    "description": "Option is the option name (MaxRetries).",
+    "placeholders": { "Option": { "type": "String" } }
+  },
+  "KeyDekLength": "The DEK must be 1 to {MaxLength} bytes.",
+  "@KeyDekLength": { "placeholders": { "MaxLength": { "type": "int" } } },
+  "KeyDekNotMultipleOf8": "{Algorithm} requires a DEK whose length is a multiple of 8 bytes.",
+  "@KeyDekNotMultipleOf8": { "placeholders": { "Algorithm": { "type": "String" } } },
+  "KeyWrapRefused": "Wrapping is refused because the last health check found the key-encryption key unusable: {Reason} Wrapping resumes after a health check finds the key usable again.",
+  "@KeyWrapRefused": {
+    "description": "Reason is the list of problems found by the health check (complete sentences).",
+    "placeholders": { "Reason": { "type": "String" } }
+  },
+  "KeyIncompleteWrapResult": "Azure Key Vault returned an incomplete wrap result (no ciphertext or no versioned key identifier).",
+  "KeyWrappedKeyFromOtherProvider": "The wrapped key was not produced by the Azure Key Vault protector.",
+  "KeyUnsupportedAlgorithm": "The wrapped key uses an unsupported algorithm.",
+  "KeyWrappedKeyOtherKey": "The wrapped key does not reference a version of the configured key-encryption key.",
+  "KeyWrappedKeyEmpty": "The wrapped key is empty.",
+  "KeyUnwrappedInvalidLength": "The unwrapped key has an invalid length.",
+  "KeyContextMismatch": "The wrapped key is not bound to this protection context.",
+  "KeyNotFound": "The key-encryption key was not found (it may be deleted).",
+  "KeyAccessDenied": "Azure Key Vault denied access to the key-encryption key (status {Status}). Check the gateway identity's permissions.",
+  "@KeyAccessDenied": { "placeholders": { "Status": { "type": "int" } } },
+  "KeyAlgorithmInvalid": "The algorithm must be {RsaOaep256} or {A256Kw}.",
+  "@KeyAlgorithmInvalid": { "placeholders": { "RsaOaep256": { "type": "String" }, "A256Kw": { "type": "String" } } },
+  "KeyIdInvalid": "The key identifier must be an https Key Vault key URI such as https://<vault>.vault.azure.net/keys/<name>[/<version>].",
+  "KeyDisabled": "The key-encryption key is disabled.",
+  "KeyExpired": "The key-encryption key has expired.",
+  "KeyNotYetValid": "The key-encryption key is not yet valid.",
+  "KeyOperationsMissing": "The key-encryption key does not permit both wrapKey and unwrapKey.",
+  "KeyTypeMismatch": "The key type does not match the configured algorithm {Algorithm}.",
+  "@KeyTypeMismatch": { "placeholders": { "Algorithm": { "type": "String" } } },
+  "KeyNoRecoveryLevel": "The vault did not report a recovery level, so purge protection cannot be verified.",
+  "KeyPurgeProtectionOff": "Purge protection is not enabled on the key-encryption key's vault (recovery level {RecoveryLevel}); the KEK could be permanently destroyed.",
+  "@KeyPurgeProtectionOff": { "placeholders": { "RecoveryLevel": { "type": "String" } } },
+  "KeyOperationRefused": "Azure Key Vault refused to {Operation} with the key-encryption key ({Detail}). The key may be disabled, deleted or not permitted for this identity, or the wrapped key is invalid.",
+  "@KeyOperationRefused": {
+    "description": "Operation is wrap or unwrap; Detail is StatusDetail or StatusDetailWithCode.",
+    "placeholders": { "Operation": { "type": "String" }, "Detail": { "type": "String" } }
+  },
+  "KeyNotValidForWrapping": "The key-encryption key is not currently valid for wrapping (check its activation and expiry dates).",
+  "StoreRecordTooLarge": "The record exceeds the maximum record size.",
+  "StoreRecordAlreadyExists": "A material record with this identifier already exists.",
+  "StoreDeletedRecordReservesId": "A deleted material record still reserves this identifier in the vault (it can only be recovered or purged).",
+  "StoreInvalidDeletionMode": "Invalid deletion mode.",
+  "StoreDisabledCannotTag": "The material record is disabled in the vault and cannot be tagged as destroyed.",
+  "StoreAccessDenied": "Azure Key Vault denied access to the secrets (status {Status}). Check the gateway identity's permissions.",
+  "@StoreAccessDenied": { "placeholders": { "Status": { "type": "int" } } },
+  "StoreVaultUriInvalid": "The vault URI must be an absolute https URI.",
+  "StorePrefixInvalid": "The prefix must be 1 to {MaxLength} ASCII letters or digits.",
+  "@StorePrefixInvalid": { "placeholders": { "MaxLength": { "type": "int" } } },
+  "StoreNotMaterialRecord": "The secret is not a KeysGateway material record.",
+  "StoreRecordNotBase64": "The material record in the vault is not valid base64.",
+  "StorePartitionUninitialized": "The partition is uninitialized.",
+  "StoreRecordIdUninitialized": "The record identifier is uninitialized.",
+  "StorePurgeRefused": "The material record was deleted but could not be purged: the vault has purge protection or the gateway identity lacks purge permission. It remains recoverable until the vault's retention period ends.",
+  "StorePurgeInProgress": "The material record cannot be purged yet because the deletion is still in progress; retry later."
+}

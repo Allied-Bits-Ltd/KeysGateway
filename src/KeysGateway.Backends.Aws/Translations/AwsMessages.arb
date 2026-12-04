@@ -1,0 +1,75 @@
+{
+  "@@locale": "en",
+  "CallTimedOut": "The {Service} {Operation} call did not complete within the operation timeout.",
+  "@CallTimedOut": { "placeholders": { "Service": { "type": "String" }, "Operation": { "type": "String" } } },
+  "RequestDenied": "{Service} denied the {Operation} request (access denied or invalid credentials). Check the gateway's IAM permissions and credentials.",
+  "@RequestDenied": { "placeholders": { "Service": { "type": "String" }, "Operation": { "type": "String" } } },
+  "RequestThrottled": "{Service} throttled the {Operation} request.",
+  "@RequestThrottled": { "placeholders": { "Service": { "type": "String" }, "Operation": { "type": "String" } } },
+  "RequestServiceError": "{Service} failed the {Operation} request with a service error.",
+  "@RequestServiceError": { "placeholders": { "Service": { "type": "String" }, "Operation": { "type": "String" } } },
+  "RequestRejected": "{Service} rejected the {Operation} request ({Code}).",
+  "@RequestRejected": {
+    "description": "Code is the AWS error code (an identifier) or the SDK exception type name.",
+    "placeholders": { "Service": { "type": "String" }, "Operation": { "type": "String" }, "Code": { "type": "String" } }
+  },
+  "ServiceUnreachable": "{Service} could not be reached for {Operation}.",
+  "@ServiceUnreachable": { "placeholders": { "Service": { "type": "String" }, "Operation": { "type": "String" } } },
+  "RegionRequired": "The AWS Region is required.",
+  "OperationTimeoutNotPositive": "The operation timeout must be positive.",
+  "RetryCountNegative": "The retry count must not be negative.",
+  "UnknownValue": "unknown",
+  "@UnknownValue": { "description": "Shown in place of a KMS key state, usage or spec that the service did not report." },
+  "KmsDataKeyLength": "The data key must be 1 to {MaxLength} bytes.",
+  "@KmsDataKeyLength": { "placeholders": { "MaxLength": { "type": "int" } } },
+  "KmsEmptyCiphertext": "AWS KMS returned an empty ciphertext for Encrypt.",
+  "KmsNoKeyArn": "AWS KMS returned no key ARN for DescribeKey.",
+  "KmsWrappedKeyFromOtherProvider": "The wrapped key was not produced by AWS KMS.",
+  "KmsWrappedKeyMalformed": "The wrapped key is malformed or uses an unsupported algorithm.",
+  "KmsWrappedKeyOtherKey": "The wrapped key names a KMS key that is not configured for this backend.",
+  "KmsNoPlaintext": "AWS KMS returned no plaintext for Decrypt.",
+  "KmsDataKeyUnexpectedLength": "AWS KMS returned a data key of unexpected length.",
+  "KmsRefusedUnwrap": "AWS KMS refused to unwrap the data key ({Code}).",
+  "@KmsRefusedUnwrap": {
+    "description": "Code is the AWS error code (an identifier) or the SDK exception type name.",
+    "placeholders": { "Code": { "type": "String" } }
+  },
+  "KmsKeyIdRequired": "The KMS key identifier is required.",
+  "KmsKeyNotFound": "The KMS key does not exist or is not visible to the gateway.",
+  "KmsNoKeyMetadata": "AWS KMS returned no key metadata for DescribeKey.",
+  "KmsKeyStateWrong": "The KMS key is in state '{State}'; it must be {Required}.",
+  "@KmsKeyStateWrong": {
+    "description": "State and Required are KMS key state values (Required is Enabled).",
+    "placeholders": { "State": { "type": "String" }, "Required": { "type": "String" } }
+  },
+  "KmsKeyUsageWrong": "The KMS key usage is '{Usage}'; it must be {Required}.",
+  "@KmsKeyUsageWrong": {
+    "description": "Usage and Required are KMS key usage values (Required is ENCRYPT_DECRYPT).",
+    "placeholders": { "Usage": { "type": "String" }, "Required": { "type": "String" } }
+  },
+  "KmsKeySpecWrong": "The KMS key spec is '{Spec}'; it must be {Required}.",
+  "@KmsKeySpecWrong": {
+    "description": "Spec and Required are KMS key spec values (Required is SYMMETRIC_DEFAULT).",
+    "placeholders": { "Spec": { "type": "String" }, "Required": { "type": "String" } }
+  },
+  "KmsKeyMaterialExpires": "The KMS key has imported key material that expires; when it expires every wrapped key becomes unusable.",
+  "SmRecordFormatVersionRange": "The record format version must be between 1 and 255.",
+  "SmRecordTooLarge": "The record exceeds the maximum record size.",
+  "SmRecordScheduledForDeletion": "A material record with this identifier exists and is scheduled for deletion.",
+  "SmCreateResourceMissing": "AWS Secrets Manager could not find a resource needed by {Operation}. Check the configured {Option}.",
+  "@SmCreateResourceMissing": {
+    "description": "Operation is the API operation (CreateSecret); Option is the option name (KmsKeyId).",
+    "placeholders": { "Operation": { "type": "String" }, "Option": { "type": "String" } }
+  },
+  "SmRecordExistsUnreadable": "A material record with this identifier exists but cannot be read (it may be scheduled for deletion).",
+  "SmRecordAlreadyExists": "A material record with this identifier already exists.",
+  "SmInvalidDeletionMode": "Invalid deletion mode.",
+  "SmPurgeWhileScheduled": "The material record is scheduled for deletion and cannot be purged in its current state.",
+  "SmTagWhileScheduled": "The material record is scheduled for deletion and cannot be tagged.",
+  "SmPrefixInvalid": "The secret name prefix must be 1 to {MaxLength} characters of ASCII letters, digits and '/_+=.@-', and must not start or end with '/' or contain '//'.",
+  "@SmPrefixInvalid": { "placeholders": { "MaxLength": { "type": "int" } } },
+  "SmKmsKeyFailure": "AWS Secrets Manager could not use its KMS key for {Operation}. Check the secret encryption key and its permissions.",
+  "@SmKmsKeyFailure": { "placeholders": { "Operation": { "type": "String" } } },
+  "SmPartitionUninitialized": "The partition is uninitialized.",
+  "SmRecordIdUninitialized": "The record identifier is uninitialized."
+}

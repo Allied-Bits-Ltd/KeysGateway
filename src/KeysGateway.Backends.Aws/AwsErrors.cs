@@ -2,6 +2,7 @@ using System.Net;
 
 using Amazon.Runtime;
 
+using KeysGateway.Backends.Aws.Translations;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Backends.Aws;
@@ -33,7 +34,7 @@ internal static class AwsErrors
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new StorageUnavailableException($"The {service} {operation} call did not complete within the operation timeout.", ex);
+            throw new StorageUnavailableException(AwsMessages.CallTimedOut.Filled(service, operation), ex);
         }
     }
 
@@ -75,20 +76,20 @@ internal static class AwsErrors
     {
         if (IsAccessDenied(ex))
         {
-            return $"{service} denied the {operation} request (access denied or invalid credentials). Check the gateway's IAM permissions and credentials.";
+            return AwsMessages.RequestDenied.Filled(service, operation);
         }
 
         if (IsThrottling(ex))
         {
-            return $"{service} throttled the {operation} request.";
+            return AwsMessages.RequestThrottled.Filled(service, operation);
         }
 
         if (IsServerError(ex))
         {
-            return $"{service} failed the {operation} request with a service error.";
+            return AwsMessages.RequestServiceError.Filled(service, operation);
         }
 
-        return $"{service} rejected the {operation} request ({SafeCode(ex)}).";
+        return AwsMessages.RequestRejected.Filled(service, operation, SafeCode(ex));
     }
 
     /// <summary>Returns the AWS error code if it looks like a plain identifier, otherwise a placeholder.</summary>

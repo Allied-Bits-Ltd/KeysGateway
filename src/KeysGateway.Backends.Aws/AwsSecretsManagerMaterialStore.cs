@@ -8,6 +8,7 @@ using Amazon.Runtime;
 using Amazon.SecretsManager;
 using Amazon.SecretsManager.Model;
 
+using KeysGateway.Backends.Aws.Translations;
 using KeysGateway.Health;
 using KeysGateway.Storage;
 
@@ -56,13 +57,13 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     public const int MaxDeletionWindowDays = 30;
 
     /// <summary>The tag key that holds the namespace.</summary>
-    public const string NamespaceTag = "kg:ns";
+    public const string NamespaceTag = "kg:ns"; // fixed text: tag name
 
     /// <summary>The tag key that holds the record format version.</summary>
-    public const string FormatTag = "kg:format";
+    public const string FormatTag = "kg:format"; // fixed text: tag name
 
     /// <summary>The tag key set to "true" by <see cref="MarkDestroyedAsync"/>.</summary>
-    public const string DestroyedTag = "kg:destroyed";
+    public const string DestroyedTag = "kg:destroyed"; // fixed text: tag name
 
     /// <summary>
     /// The staging label added to a destroyed record's version. Unlike tags, staging labels come back with
@@ -77,7 +78,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     /// </summary>
     public const string PurgedStage = "KG_PURGED";
 
-    private const string Service = "AWS Secrets Manager";
+    private const string Service = "AWS Secrets Manager"; // fixed text: product name, a placeholder value
     private const int MaxPrefixLength = 256;
     private const int SdkRequestTimeoutSeconds = 3;
 
@@ -162,12 +163,12 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         ArgumentNullException.ThrowIfNull(record);
         if (record.FormatVersion is < 1 or > byte.MaxValue)
         {
-            throw new ArgumentOutOfRangeException(nameof(record), record.FormatVersion, "The record format version must be between 1 and 255.");
+            throw new ArgumentOutOfRangeException(nameof(record), record.FormatVersion, AwsMessages.SmRecordFormatVersionRange.CurrentValue);
         }
 
         if (record.Payload.Length > MaxRecordSize)
         {
-            throw new ArgumentException("The record exceeds the maximum record size.", nameof(record));
+            throw new ArgumentException(AwsMessages.SmRecordTooLarge.CurrentValue, nameof(record));
         }
 
         string name = SecretName(partition, id);
@@ -180,6 +181,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
                 Name = name,
                 SecretBinary = binary,
                 ClientRequestToken = RequestToken(name),
+                // fixed text: the description stored on the secret in AWS, the same whatever the language
                 Description = "KeysGateway protected material record (ciphertext only).",
                 KmsKeyId = options.KmsKeyId,
                 Tags =
@@ -201,11 +203,11 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             catch (InvalidRequestException ex)
             {
                 // The name is held by a secret scheduled for deletion (or the request is otherwise refused).
-                throw new StorageConflictException("A material record with this identifier exists and is scheduled for deletion.", ex);
+                throw new StorageConflictException(AwsMessages.SmRecordScheduledForDeletion.CurrentValue, ex);
             }
             catch (ResourceNotFoundException ex)
             {
-                throw new StorageUnavailableException($"{Service} could not find a resource needed by CreateSecret. Check the configured KmsKeyId.", ex);
+                throw new StorageUnavailableException(AwsMessages.SmCreateResourceMissing.Filled("CreateSecret", nameof(AwsSecretsManagerStoreOptions.KmsKeyId)), ex);
             }
         }
 
@@ -218,12 +220,12 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         byte[]? existing = await ReadStoredAsync(name, cancellationToken).ConfigureAwait(false);
         if (existing is null)
         {
-            throw new StorageConflictException("A material record with this identifier exists but cannot be read (it may be scheduled for deletion).");
+            throw new StorageConflictException(AwsMessages.SmRecordExistsUnreadable.CurrentValue);
         }
 
         if (!CryptographicOperations.FixedTimeEquals(existing, stored))
         {
-            throw new StorageConflictException("A material record with this identifier already exists.");
+            throw new StorageConflictException(AwsMessages.SmRecordAlreadyExists.CurrentValue);
         }
     }
 
@@ -249,7 +251,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
                 RecoveryWindowInDays = Math.Clamp(mode.WindowDays, MinDeletionWindowDays, MaxDeletionWindowDays),
             },
             DeletionKind.Purge => new DeleteSecretRequest { ForceDeleteWithoutRecovery = true },
-            _ => throw new ArgumentException("Invalid deletion mode.", nameof(mode)),
+            _ => throw new ArgumentException(AwsMessages.SmInvalidDeletionMode.CurrentValue, nameof(mode)),
         };
         request.SecretId = SecretName(partition, id);
         if (mode.Kind == DeletionKind.Purge)
@@ -273,7 +275,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
                 return null; // already scheduled for deletion
             }
 
-            throw new StorageConflictException("The material record is scheduled for deletion and cannot be purged in its current state.", ex);
+            throw new StorageConflictException(AwsMessages.SmPurgeWhileScheduled.CurrentValue, ex);
         }
     }
 
@@ -388,7 +390,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         }
         catch (InvalidRequestException ex)
         {
-            throw new StorageConflictException("The material record is scheduled for deletion and cannot be tagged.", ex);
+            throw new StorageConflictException(AwsMessages.SmTagWhileScheduled.CurrentValue, ex);
         }
     }
 
@@ -465,24 +467,22 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.Region))
         {
-            throw new ArgumentException("The AWS Region is required.", nameof(options));
+            throw new ArgumentException(AwsMessages.RegionRequired.CurrentValue, nameof(options));
         }
 
         if (!IsValidPrefix(options.Prefix))
         {
-            throw new ArgumentException(
-                "The secret name prefix must be 1 to 256 characters of ASCII letters, digits and '/_+=.@-', and must not start or end with '/' or contain '//'.",
-                nameof(options));
+            throw new ArgumentException(AwsMessages.SmPrefixInvalid.Filled(MaxPrefixLength), nameof(options));
         }
 
         if (options.OperationTimeout <= TimeSpan.Zero)
         {
-            throw new ArgumentException("The operation timeout must be positive.", nameof(options));
+            throw new ArgumentException(AwsMessages.OperationTimeoutNotPositive.CurrentValue, nameof(options));
         }
 
         if (options.MaxErrorRetry < 0)
         {
-            throw new ArgumentException("The retry count must not be negative.", nameof(options));
+            throw new ArgumentException(AwsMessages.RetryCountNegative.CurrentValue, nameof(options));
         }
     }
 
@@ -528,7 +528,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     private static StorageUnavailableException Translate(string operation, AmazonServiceException ex)
     {
         string message = ex is DecryptionFailureException or EncryptionFailureException
-            ? $"{Service} could not use its KMS key for {operation}. Check the secret encryption key and its permissions."
+            ? AwsMessages.SmKmsKeyFailure.Filled(operation)
             : AwsErrors.Describe(Service, operation, ex);
         return new StorageUnavailableException(message, ex);
     }
@@ -537,7 +537,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     {
         if (partition.Namespace.IsDefault)
         {
-            throw new ArgumentException("The partition is uninitialized.", nameof(partition));
+            throw new ArgumentException(AwsMessages.SmPartitionUninitialized.CurrentValue, nameof(partition));
         }
 
         return options.Prefix + "/" + partition.Namespace.Value + "/";
@@ -547,7 +547,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     {
         if (id.IsDefault)
         {
-            throw new ArgumentException("The record identifier is uninitialized.", nameof(id));
+            throw new ArgumentException(AwsMessages.SmRecordIdUninitialized.CurrentValue, nameof(id));
         }
 
         return NamespacePrefix(partition) + id.Value;
@@ -612,7 +612,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         }
         catch (Exception ex) when (AwsErrors.IsTransport(ex))
         {
-            throw new StorageUnavailableException($"{Service} could not be reached for {operation}.", ex);
+            throw new StorageUnavailableException(AwsMessages.ServiceUnreachable.Filled(Service, operation), ex);
         }
     }
 }

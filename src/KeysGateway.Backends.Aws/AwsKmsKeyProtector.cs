@@ -5,6 +5,7 @@ using Amazon.KeyManagementService;
 using Amazon.KeyManagementService.Model;
 using Amazon.Runtime;
 
+using KeysGateway.Backends.Aws.Translations;
 using KeysGateway.Health;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
@@ -47,7 +48,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
     /// <summary>The largest DEK KMS Encrypt accepts with a symmetric key, in bytes.</summary>
     public const int MaxPlaintextLength = 4096;
 
-    private const string Service = "AWS KMS";
+    private const string Service = "AWS KMS"; // fixed text: product name, a placeholder value
     private const int SdkRequestTimeoutSeconds = 3;
 
     private static readonly ProtectorCapabilities ProtectorCaps = new(
@@ -105,7 +106,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         ArgumentNullException.ThrowIfNull(context);
         if (dek.Length is 0 or > MaxPlaintextLength)
         {
-            throw new ArgumentException("The data key must be 1 to 4096 bytes.", nameof(dek));
+            throw new ArgumentException(AwsMessages.KmsDataKeyLength.Filled(MaxPlaintextLength), nameof(dek));
         }
 
         byte[] plaintext = GC.AllocateArray<byte>(dek.Length, pinned: true);
@@ -124,7 +125,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
             EncryptResponse response = await CallAsync("Encrypt", t => client.EncryptAsync(request, t), MapWrapFailure, cancellationToken).ConfigureAwait(false);
             if (response.CiphertextBlob is not { Length: > 0 } blob)
             {
-                throw new StorageUnavailableException($"{Service} returned an empty ciphertext for Encrypt.");
+                throw new StorageUnavailableException(AwsMessages.KmsEmptyCiphertext.CurrentValue);
             }
 
             string keyId = string.IsNullOrEmpty(response.KeyId) ? options.KeyId : response.KeyId;
@@ -160,7 +161,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
 
         DescribeKeyRequest request = new() { KeyId = options.KeyId };
         DescribeKeyResponse response = await CallAsync("DescribeKey", t => client.DescribeKeyAsync(request, t), MapUnwrapFailure, ct).ConfigureAwait(false);
-        allowed.Add(response.KeyMetadata?.Arn ?? throw new CryptographicException($"{Service} returned no key ARN for DescribeKey."));
+        allowed.Add(response.KeyMetadata?.Arn ?? throw new CryptographicException(AwsMessages.KmsNoKeyArn.CurrentValue));
         return allowed;
     }
 
@@ -171,18 +172,18 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         ArgumentNullException.ThrowIfNull(context);
         if (!string.Equals(wrapped.ProviderName, ProviderName, StringComparison.Ordinal))
         {
-            throw new CryptographicException("The wrapped key was not produced by AWS KMS.");
+            throw new CryptographicException(AwsMessages.KmsWrappedKeyFromOtherProvider.CurrentValue);
         }
 
         if (!string.Equals(wrapped.Algorithm, Algorithm, StringComparison.Ordinal) || string.IsNullOrEmpty(wrapped.KeyId) || wrapped.Ciphertext.IsEmpty)
         {
-            throw new CryptographicException("The wrapped key is malformed or uses an unsupported algorithm.");
+            throw new CryptographicException(AwsMessages.KmsWrappedKeyMalformed.CurrentValue);
         }
 
         HashSet<string> allowed = await AllowedKeysAsync(cancellationToken).ConfigureAwait(false);
         if (!allowed.Contains(wrapped.KeyId))
         {
-            throw new CryptographicException("The wrapped key names a KMS key that is not configured for this backend.");
+            throw new CryptographicException(AwsMessages.KmsWrappedKeyOtherKey.CurrentValue);
         }
 
         using MemoryStream ciphertext = new(wrapped.Ciphertext.ToArray(), writable: false);
@@ -198,7 +199,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         MemoryStream? plaintext = response.Plaintext;
         if (plaintext is null)
         {
-            throw new CryptographicException($"{Service} returned no plaintext for Decrypt.");
+            throw new CryptographicException(AwsMessages.KmsNoPlaintext.CurrentValue);
         }
 
         try
@@ -206,7 +207,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
             int length = checked((int)plaintext.Length);
             if (length is 0 or > MaxPlaintextLength)
             {
-                throw new CryptographicException($"{Service} returned a data key of unexpected length.");
+                throw new CryptographicException(AwsMessages.KmsDataKeyUnexpectedLength.CurrentValue);
             }
 
             return KeyMaterial.Create(length, destination =>
@@ -234,7 +235,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         }
         catch (StorageUnavailableException ex) when (ex.InnerException is NotFoundException)
         {
-            return new BackendHealth(BackendHealthStatus.Unsafe, component, ["The KMS key does not exist or is not visible to the gateway."]);
+            return new BackendHealth(BackendHealthStatus.Unsafe, component, [AwsMessages.KmsKeyNotFound.CurrentValue]);
         }
         catch (StorageUnavailableException ex)
         {
@@ -243,28 +244,28 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
 
         if (metadata is null)
         {
-            return new BackendHealth(BackendHealthStatus.Degraded, component, [$"{Service} returned no key metadata for DescribeKey."]);
+            return new BackendHealth(BackendHealthStatus.Degraded, component, [AwsMessages.KmsNoKeyMetadata.CurrentValue]);
         }
 
         List<string> problems = [];
         if (metadata.KeyState != KeyState.Enabled)
         {
-            problems.Add($"The KMS key is in state '{metadata.KeyState?.Value ?? "unknown"}'; it must be Enabled.");
+            problems.Add(AwsMessages.KmsKeyStateWrong.Filled(metadata.KeyState?.Value ?? AwsMessages.UnknownValue.CurrentValue, KeyState.Enabled.Value));
         }
 
         if (metadata.KeyUsage != KeyUsageType.ENCRYPT_DECRYPT)
         {
-            problems.Add($"The KMS key usage is '{metadata.KeyUsage?.Value ?? "unknown"}'; it must be ENCRYPT_DECRYPT.");
+            problems.Add(AwsMessages.KmsKeyUsageWrong.Filled(metadata.KeyUsage?.Value ?? AwsMessages.UnknownValue.CurrentValue, KeyUsageType.ENCRYPT_DECRYPT.Value));
         }
 
         if (metadata.KeySpec != KeySpec.SYMMETRIC_DEFAULT)
         {
-            problems.Add($"The KMS key spec is '{metadata.KeySpec?.Value ?? "unknown"}'; it must be SYMMETRIC_DEFAULT.");
+            problems.Add(AwsMessages.KmsKeySpecWrong.Filled(metadata.KeySpec?.Value ?? AwsMessages.UnknownValue.CurrentValue, KeySpec.SYMMETRIC_DEFAULT.Value));
         }
 
         if (metadata.ExpirationModel == ExpirationModelType.KEY_MATERIAL_EXPIRES)
         {
-            problems.Add("The KMS key has imported key material that expires; when it expires every wrapped key becomes unusable.");
+            problems.Add(AwsMessages.KmsKeyMaterialExpires.CurrentValue);
         }
 
         return new BackendHealth(problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe, component, problems);
@@ -284,22 +285,22 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.Region))
         {
-            throw new ArgumentException("The AWS Region is required.", nameof(options));
+            throw new ArgumentException(AwsMessages.RegionRequired.CurrentValue, nameof(options));
         }
 
         if (string.IsNullOrWhiteSpace(options.KeyId))
         {
-            throw new ArgumentException("The KMS key identifier is required.", nameof(options));
+            throw new ArgumentException(AwsMessages.KmsKeyIdRequired.CurrentValue, nameof(options));
         }
 
         if (options.OperationTimeout <= TimeSpan.Zero)
         {
-            throw new ArgumentException("The operation timeout must be positive.", nameof(options));
+            throw new ArgumentException(AwsMessages.OperationTimeoutNotPositive.CurrentValue, nameof(options));
         }
 
         if (options.MaxErrorRetry < 0)
         {
-            throw new ArgumentException("The retry count must not be negative.", nameof(options));
+            throw new ArgumentException(AwsMessages.RetryCountNegative.CurrentValue, nameof(options));
         }
     }
 
@@ -358,7 +359,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
             || ex is InvalidCiphertextException or IncorrectKeyException or KMSInvalidStateException or DisabledException
                 or NotFoundException or InvalidKeyUsageException or InvalidGrantTokenException or InvalidArnException;
         return refused
-            ? new CryptographicException($"{Service} refused to unwrap the data key ({AwsErrors.SafeCode(ex)}).", ex)
+            ? new CryptographicException(AwsMessages.KmsRefusedUnwrap.Filled(AwsErrors.SafeCode(ex)), ex)
             : new StorageUnavailableException(AwsErrors.Describe(Service, operation, ex), ex);
     }
 
@@ -375,7 +376,7 @@ public sealed class AwsKmsKeyProtector : IKeyProtector, IBackendHealthCheck, IDi
         }
         catch (Exception ex) when (AwsErrors.IsTransport(ex))
         {
-            throw new StorageUnavailableException($"{Service} could not be reached for {operation}.", ex);
+            throw new StorageUnavailableException(AwsMessages.ServiceUnreachable.Filled(Service, operation), ex);
         }
     }
 }

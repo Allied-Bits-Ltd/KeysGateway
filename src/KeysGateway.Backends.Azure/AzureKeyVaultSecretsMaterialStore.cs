@@ -5,6 +5,7 @@ using Azure;
 using Azure.Core;
 using Azure.Security.KeyVault.Secrets;
 
+using KeysGateway.Backends.Azure.Translations;
 using KeysGateway.Health;
 using KeysGateway.Storage;
 
@@ -100,7 +101,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         ArgumentNullException.ThrowIfNull(record);
         if (record.Payload.Length > MaxRecordSize)
         {
-            throw new ArgumentException("The record exceeds the maximum record size.", nameof(record));
+            throw new ArgumentException(AzureMessages.StoreRecordTooLarge.CurrentValue, nameof(record));
         }
 
         string name = SecretName(partition, id);
@@ -118,7 +119,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
                         return true; // An earlier attempt of this same put succeeded: idempotent retry.
                     }
 
-                    throw new StorageConflictException("A material record with this identifier already exists.");
+                    throw new StorageConflictException(AzureMessages.StoreRecordAlreadyExists.CurrentValue);
                 }
 
                 KeyVaultSecret secret = new(name, value);
@@ -132,7 +133,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
 #pragma warning disable MA0054 // The SDK exception embeds the raw response; only the status is kept (see AzureErrors).
                 catch (RequestFailedException ex) when (ex.Status == 409)
                 {
-                    throw new StorageConflictException("A deleted material record still reserves this identifier in the vault (it can only be recovered or purged).");
+                    throw new StorageConflictException(AzureMessages.StoreDeletedRecordReservesId.CurrentValue);
                 }
 #pragma warning restore MA0054
 
@@ -177,7 +178,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
             case DeletionKind.Purge:
                 break;
             default:
-                throw new ArgumentException("Invalid deletion mode.", nameof(mode));
+                throw new ArgumentException(AzureMessages.StoreInvalidDeletionMode.CurrentValue, nameof(mode));
         }
 
         string name = SecretName(partition, id);
@@ -248,7 +249,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
 
                 if (secret is null)
                 {
-                    throw new StorageConflictException("The material record is disabled in the vault and cannot be tagged as destroyed.");
+                    throw new StorageConflictException(AzureMessages.StoreDisabledCannotTag.CurrentValue);
                 }
 
                 if (IsDestroyed(secret.Properties.Tags))
@@ -322,7 +323,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
                 "health",
                 cancellationToken).ConfigureAwait(false);
             return deniedStatus is { } status
-                ? new BackendHealth(BackendHealthStatus.Unsafe, component, [$"Azure Key Vault denied access to the secrets (status {status}). Check the gateway identity's permissions."])
+                ? new BackendHealth(BackendHealthStatus.Unsafe, component, [AzureMessages.StoreAccessDenied.Filled(status)])
                 : new BackendHealth(BackendHealthStatus.Healthy, component, []);
         }
         catch (StorageUnavailableException ex)
@@ -340,23 +341,23 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         ArgumentNullException.ThrowIfNull(options);
         if (options.VaultUri is null || !options.VaultUri.IsAbsoluteUri || !string.Equals(options.VaultUri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal))
         {
-            throw new ArgumentException("The vault URI must be an absolute https URI.", nameof(options));
+            throw new ArgumentException(AzureMessages.StoreVaultUriInvalid.CurrentValue, nameof(options));
         }
 
         if (string.IsNullOrEmpty(options.Prefix) || options.Prefix.Length > AzureKeyVaultSecretsStoreOptions.MaxPrefixLength
             || !options.Prefix.All(char.IsAsciiLetterOrDigit))
         {
-            throw new ArgumentException($"The prefix must be 1 to {AzureKeyVaultSecretsStoreOptions.MaxPrefixLength} ASCII letters or digits.", nameof(options));
+            throw new ArgumentException(AzureMessages.StorePrefixInvalid.Filled(AzureKeyVaultSecretsStoreOptions.MaxPrefixLength), nameof(options));
         }
 
         if (options.OperationTimeout <= TimeSpan.Zero || options.OperationTimeout > TimeSpan.FromMinutes(5))
         {
-            throw new ArgumentException("The operation timeout must be positive and at most 5 minutes.", nameof(options));
+            throw new ArgumentException(AzureMessages.OperationTimeoutRange.CurrentValue, nameof(options));
         }
 
         if (options.MaxRetries is < 0 or > 10)
         {
-            throw new ArgumentException("MaxRetries must be between 0 and 10.", nameof(options));
+            throw new ArgumentException(AzureMessages.MaxRetriesRange.Filled(nameof(AzureKeyVaultSecretsStoreOptions.MaxRetries)), nameof(options));
         }
     }
 
@@ -374,7 +375,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     }
 
     private static bool IsDisabledSecret(RequestFailedException exception)
-        => exception.Status == 403 && exception.Message.Contains("disabled", StringComparison.OrdinalIgnoreCase);
+        => exception.Status == 403 && exception.Message.Contains("disabled", StringComparison.OrdinalIgnoreCase); // fixed text: matches the text Azure returns
 
     private static bool IsDestroyed(IDictionary<string, string>? tags)
         => tags is not null && tags.TryGetValue(TagDestroyed, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
@@ -404,7 +405,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         if (secret.Properties.ContentType?.StartsWith(ContentTypePrefix, StringComparison.OrdinalIgnoreCase) != true
             || !TryGetFormat(secret.Properties, out int format) || secret.Value is null)
         {
-            throw new InvalidDataException("The secret is not a KeysGateway material record.");
+            throw new InvalidDataException(AzureMessages.StoreNotMaterialRecord.CurrentValue);
         }
 
         try
@@ -414,7 +415,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         }
         catch (FormatException ex)
         {
-            throw new InvalidDataException("The material record in the vault is not valid base64.", ex);
+            throw new InvalidDataException(AzureMessages.StoreRecordNotBase64.CurrentValue, ex);
         }
     }
 
@@ -462,7 +463,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     {
         if (partition.Namespace.IsDefault)
         {
-            throw new ArgumentException("The partition is uninitialized.", nameof(partition));
+            throw new ArgumentException(AzureMessages.StorePartitionUninitialized.CurrentValue, nameof(partition));
         }
 
         return prefix + "-" + partition.Namespace.Value + "-";
@@ -472,7 +473,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     {
         if (id.IsDefault)
         {
-            throw new ArgumentException("The record identifier is uninitialized.", nameof(id));
+            throw new ArgumentException(AzureMessages.StoreRecordIdUninitialized.CurrentValue, nameof(id));
         }
 
         return NamePrefix(partition) + id.Value;
@@ -537,13 +538,11 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
 #pragma warning disable MA0054 // The SDK exception embeds the raw response; only the status is kept (see AzureErrors).
         catch (RequestFailedException ex) when (ex.Status == 403)
         {
-            throw new StorageConflictException(
-                "The material record was deleted but could not be purged: the vault has purge protection or the gateway identity lacks purge permission. "
-                + "It remains recoverable until the vault's retention period ends.");
+            throw new StorageConflictException(AzureMessages.StorePurgeRefused.CurrentValue);
         }
         catch (RequestFailedException ex) when (ex.Status == 409)
         {
-            throw new StorageUnavailableException("The material record cannot be purged yet because the deletion is still in progress; retry later.");
+            throw new StorageUnavailableException(AzureMessages.StorePurgeInProgress.CurrentValue);
         }
 #pragma warning restore MA0054
     }
