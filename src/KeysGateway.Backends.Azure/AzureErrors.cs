@@ -1,8 +1,12 @@
+using System.Diagnostics;
+
 using Azure;
 using Azure.Identity;
 
 using KeysGateway.Backends.Azure.Translations;
 using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Backends.Azure;
 
@@ -23,24 +27,80 @@ internal static class AzureErrors
 
     /// <summary>Runs <paramref name="call"/> with <paramref name="timeout"/> as a hard deadline.</summary>
     /// <typeparam name="T">The result type.</typeparam>
+    /// <param name="logger">The logger (operation start and end at Trace, failures at Debug).</param>
+    /// <param name="target">The secret name or key identifier, for logs.</param>
     /// <param name="call">The call; it receives the deadline-bound token.</param>
     /// <param name="timeout">The deadline.</param>
     /// <param name="operation">A short operation name for messages.</param>
     /// <param name="cancellationToken">The caller's token. Caller cancellation is rethrown unchanged.</param>
     /// <returns>The call's result.</returns>
-    public static async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> call, TimeSpan timeout, string operation, CancellationToken cancellationToken)
+    public static async Task<T> RunAsync<T>(
+        ILogger logger, string target, Func<CancellationToken, Task<T>> call, TimeSpan timeout, string operation, CancellationToken cancellationToken)
     {
+        logger.LogAzureOperationStarted(operation, target, timeout.TotalMilliseconds);
+        long start = Stopwatch.GetTimestamp();
         using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         try
         {
-            return await call(deadline.Token).ConfigureAwait(false);
+            T result = await call(deadline.Token).ConfigureAwait(false);
+            logger.LogAzureOperationCompleted(operation, target, ElapsedMs(start));
+            return result;
         }
         catch (Exception ex) when (IsMappable(ex, cancellationToken))
         {
-            throw Map(ex, operation, cancellationToken);
+            Exception mapped = Map(ex, operation, cancellationToken);
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogAzureOperationFailed(operation, target, ElapsedMs(start), Detail(ex), mapped.GetType().Name);
+            }
+
+            throw mapped;
         }
     }
+
+    /// <summary>Runs one SDK call and logs its outcome, HTTP status and duration (Debug).</summary>
+    /// <typeparam name="T">The result type.</typeparam>
+    /// <param name="logger">The logger.</param>
+    /// <param name="api">The SDK call name.</param>
+    /// <param name="target">The secret name or key identifier.</param>
+    /// <param name="call">The call.</param>
+    /// <param name="status">Gets the HTTP status from the result (0 if there is none).</param>
+    /// <returns>The call's result.</returns>
+    public static async Task<T> CallAsync<T>(ILogger logger, string api, string target, Func<Task<T>> call, Func<T, int> status)
+    {
+        long start = Stopwatch.GetTimestamp();
+        try
+        {
+            T result = await call().ConfigureAwait(false);
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogAzureCallSucceeded(api, target, status(result), ElapsedMs(start));
+            }
+
+            return result;
+        }
+        catch (RequestFailedException ex)
+        {
+            logger.LogAzureCallFailed(api, target, ex.Status, SafeCode(ex.ErrorCode ?? string.Empty), ElapsedMs(start));
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogAzureCallError(api, target, ex.GetType().Name, ElapsedMs(start));
+            throw;
+        }
+    }
+
+    /// <summary>Gets the HTTP status of a response, or 0.</summary>
+    /// <param name="response">The response.</param>
+    /// <returns>The status.</returns>
+    public static int StatusOf(Response? response) => response?.Status ?? 0;
+
+    /// <summary>Returns the milliseconds elapsed since a <see cref="Stopwatch"/> timestamp, for logs.</summary>
+    /// <param name="start">The start timestamp.</param>
+    /// <returns>The elapsed milliseconds, rounded to two decimals.</returns>
+    public static double ElapsedMs(long start) => Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
 
     /// <summary>Gets a value indicating whether <see cref="Map"/> handles an exception.</summary>
     /// <param name="exception">The exception.</param>
@@ -84,6 +144,13 @@ internal static class AzureErrors
         => string.IsNullOrEmpty(exception.ErrorCode)
             ? AzureMessages.StatusDetail.Filled(exception.Status)
             : AzureMessages.StatusDetailWithCode.Filled(exception.Status, SafeCode(exception.ErrorCode));
+
+    private static string Detail(Exception exception) => exception switch
+    {
+        RequestFailedException rfe => StatusDetail(rfe),
+        OperationCanceledException => "timeout",
+        _ => exception.GetType().Name,
+    };
 
     private static string SafeCode(string code)
     {

@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -12,6 +14,8 @@ using KeysGateway.Backends.Azure.Translations;
 using KeysGateway.Health;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Backends.Azure;
 
@@ -62,6 +66,8 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     private readonly TimeSpan timeout;
     private readonly TimeProvider timeProvider;
     private readonly string component;
+    private readonly string keyUri;
+    private readonly ILogger logger;
     private CryptographyClient wrapClient;
     private string? wrapVersion;
     private string? wrapRefusal;
@@ -105,6 +111,8 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         timeout = options.OperationTimeout;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         component = $"azure-key-vault:{keyIdentifier.VaultUri.Host}/keys/{keyIdentifier.Name}";
+        keyUri = options.KeyId.AbsoluteUri;
+        logger = options.Logger;
         bool isRsa = string.Equals(options.Algorithm, AzureKeyVaultKeyProtectorOptions.RsaOaep256, StringComparison.Ordinal);
         Capabilities = new ProtectorCapabilities(ProviderName, MaxDekLength, WrapsLocally: isRsa, BindsContext: true, IsProductionGrade: true);
     }
@@ -131,6 +139,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 
         if (Volatile.Read(ref wrapRefusal) is { } refusal)
         {
+            logger.LogAzureKeyWrapRefused(keyUri, refusal);
             throw new CryptographicException(AzureMessages.KeyWrapRefused.Filled(refusal));
         }
 
@@ -140,13 +149,18 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             ComputeBinding(context, data.AsSpan(0, BindingLength));
             dek.Span.CopyTo(data.AsSpan(BindingLength));
             CryptographyClient client = Volatile.Read(ref wrapClient);
-            WrapResult result = await RunAsync(token => client.WrapKeyAsync(algorithm, data, token), "wrap", cancellationToken).ConfigureAwait(false);
+            WrapResult result = await RunAsync(
+                token => AzureErrors.CallAsync(logger, "WrapKey", keyUri, () => client.WrapKeyAsync(algorithm, data, token), _ => 0),
+                keyUri,
+                "wrap",
+                cancellationToken).ConfigureAwait(false);
             if (result.EncryptedKey is not { Length: > 0 } || TryParseVersionedKeyId(result.KeyId) is not { } versioned)
             {
                 throw new CryptographicException(AzureMessages.KeyIncompleteWrapResult.CurrentValue);
             }
 
             Volatile.Write(ref wrapVersion, new KeyVaultKeyIdentifier(versioned).Version);
+            logger.LogAzureKeyWrapped(dek.Length, result.KeyId, algorithmName, result.EncryptedKey.Length);
 
             return new WrappedKey(ProviderName, result.KeyId, algorithmName, result.EncryptedKey);
         }
@@ -165,36 +179,54 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         ArgumentNullException.ThrowIfNull(context);
         if (!string.Equals(wrapped.ProviderName, ProviderName, StringComparison.Ordinal))
         {
+            LogUnwrapRejected("other-provider", wrapped);
             throw new CryptographicException(AzureMessages.KeyWrappedKeyFromOtherProvider.CurrentValue);
         }
 
-        KeyWrapAlgorithm wrapAlgorithm = ParseAlgorithm(wrapped.Algorithm)
-            ?? throw new CryptographicException(AzureMessages.KeyUnsupportedAlgorithm.CurrentValue);
-        Uri versionedKeyId = TryParseVersionedKeyId(wrapped.KeyId)
-            ?? throw new CryptographicException(AzureMessages.KeyWrappedKeyOtherKey.CurrentValue);
+        if (ParseAlgorithm(wrapped.Algorithm) is not { } wrapAlgorithm)
+        {
+            LogUnwrapRejected("unsupported-algorithm", wrapped);
+            throw new CryptographicException(AzureMessages.KeyUnsupportedAlgorithm.CurrentValue);
+        }
+
+        if (TryParseVersionedKeyId(wrapped.KeyId) is not { } versionedKeyId)
+        {
+            LogUnwrapRejected("other-key", wrapped);
+            throw new CryptographicException(AzureMessages.KeyWrappedKeyOtherKey.CurrentValue);
+        }
+
         if (wrapped.Ciphertext.IsEmpty)
         {
+            LogUnwrapRejected("empty-ciphertext", wrapped);
             throw new CryptographicException(AzureMessages.KeyWrappedKeyEmpty.CurrentValue);
         }
 
         CryptographyClient client = GetUnwrapClient(versionedKeyId);
         byte[] ciphertext = wrapped.Ciphertext.ToArray();
-        UnwrapResult result = await RunAsync(token => client.UnwrapKeyAsync(wrapAlgorithm, ciphertext, token), "unwrap", cancellationToken).ConfigureAwait(false);
+        string target = versionedKeyId.AbsoluteUri;
+        UnwrapResult result = await RunAsync(
+            token => AzureErrors.CallAsync(logger, "UnwrapKey", target, () => client.UnwrapKeyAsync(wrapAlgorithm, ciphertext, token), _ => 0),
+            target,
+            "unwrap",
+            cancellationToken).ConfigureAwait(false);
         byte[]? plaintext = result.Key;
         byte[] expected = new byte[BindingLength];
         try
         {
             if (plaintext is null || plaintext.Length <= BindingLength)
             {
+                logger.LogAzureKeyUnwrapCheckFailed(target, "invalid-length");
                 throw new CryptographicException(AzureMessages.KeyUnwrappedInvalidLength.CurrentValue);
             }
 
             ComputeBinding(context, expected);
             if (!CryptographicOperations.FixedTimeEquals(plaintext.AsSpan(0, BindingLength), expected))
             {
+                logger.LogAzureKeyUnwrapCheckFailed(target, "context-mismatch");
                 throw new CryptographicException(AzureMessages.KeyContextMismatch.CurrentValue);
             }
 
+            logger.LogAzureKeyUnwrapped(plaintext.Length - BindingLength, target, wrapped.Algorithm);
             return KeyMaterial.Create(plaintext.Length - BindingLength, destination => plaintext.AsSpan(BindingLength).CopyTo(destination));
         }
         finally
@@ -218,14 +250,22 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     public async Task<BackendHealth> CheckHealthAsync(CancellationToken cancellationToken)
     {
         (KeyVaultKey? Key, int? Status) outcome;
+        long start = Stopwatch.GetTimestamp();
         try
         {
             outcome = await AzureErrors.RunAsync(
+                logger,
+                keyUri,
                 async token =>
                 {
                     try
                     {
-                        KeyVaultKey key = (await keyClient.GetKeyAsync(keyIdentifier.Name, keyIdentifier.Version, token).ConfigureAwait(false)).Value;
+                        KeyVaultKey key = (await AzureErrors.CallAsync(
+                            logger,
+                            "GetKey",
+                            keyUri,
+                            () => keyClient.GetKeyAsync(keyIdentifier.Name, keyIdentifier.Version, token),
+                            r => AzureErrors.StatusOf(r.GetRawResponse())).ConfigureAwait(false)).Value;
                         return ((KeyVaultKey?)key, (int?)null);
                     }
                     catch (RequestFailedException ex) when (ex.Status is 401 or 403 or 404)
@@ -239,10 +279,12 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         }
         catch (StorageUnavailableException ex)
         {
+            logger.LogAzureKeyHealthFailed(keyUri, nameof(BackendHealthStatus.Degraded), "unavailable", AzureErrors.ElapsedMs(start));
             return new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
         }
         catch (InvalidOperationException ex)
         {
+            logger.LogAzureKeyHealthFailed(keyUri, nameof(BackendHealthStatus.Unsafe), "rejected", AzureErrors.ElapsedMs(start));
             return new BackendHealth(BackendHealthStatus.Unsafe, component, [ex.Message]);
         }
 
@@ -252,10 +294,20 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             {
                 string missing = AzureMessages.KeyNotFound.CurrentValue;
                 Volatile.Write(ref wrapRefusal, missing);
+                logger.LogAzureKeyHealthFailed(keyUri, nameof(BackendHealthStatus.Unsafe), "not-found", AzureErrors.ElapsedMs(start));
                 return new BackendHealth(BackendHealthStatus.Unsafe, component, [missing]);
             }
 
             // Denied access says nothing about the key itself (the identity may only lack read access), so wraps go on.
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogAzureKeyHealthFailed(
+                    keyUri,
+                    nameof(BackendHealthStatus.Unsafe),
+                    "access-denied-" + outcome.Status.GetValueOrDefault().ToString(CultureInfo.InvariantCulture),
+                    AzureErrors.ElapsedMs(start));
+            }
+
             return new BackendHealth(
                 BackendHealthStatus.Unsafe,
                 component,
@@ -263,9 +315,30 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         }
 
         List<string> problems = Inspect(kek, out string? unusable);
-        Volatile.Write(ref wrapRefusal, unusable);
+        string? previousRefusal = Interlocked.Exchange(ref wrapRefusal, unusable);
+        if (previousRefusal is not null && unusable is null)
+        {
+            logger.LogAzureKeyWrapsResumed(keyUri);
+        }
+
         FollowRotation(kek.Properties.Version);
-        return new BackendHealth(problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe, component, problems);
+        BackendHealthStatus status = problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe;
+        if (logger.IsEnabled(LogLevel.Debug))
+        {
+            KeyProperties properties = kek.Properties;
+            logger.LogAzureKeyHealth(
+                keyUri,
+                status.ToString(),
+                properties.Version ?? string.Empty,
+                kek.KeyType.ToString(),
+                properties.Enabled?.ToString() ?? string.Empty,
+                properties.RecoveryLevel ?? string.Empty,
+                problems.Count,
+                unusable is not null,
+                AzureErrors.ElapsedMs(start));
+        }
+
+        return new BackendHealth(status, component, problems);
     }
 
     internal static void Validate(AzureKeyVaultKeyProtectorOptions options)
@@ -450,22 +523,30 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             return;
         }
 
+        logger.LogAzureKeyRotationFollowed(keyUri, used, currentVersion);
         Volatile.Write(ref wrapClient, unwrapClientFactory(new Uri(keyIdentifier.VaultUri, "keys/" + keyIdentifier.Name)));
         Volatile.Write(ref wrapVersion, null);
     }
 
     private CryptographyClient GetUnwrapClient(Uri versionedKeyId)
     {
-        if (unwrapClients.Count >= MaxCachedUnwrapClients)
+        int cached = unwrapClients.Count;
+        if (cached >= MaxCachedUnwrapClients)
         {
             unwrapClients.Clear();
+            logger.LogAzureKeyUnwrapClientsCleared(cached);
         }
 
         return unwrapClients.GetOrAdd(versionedKeyId.AbsoluteUri, _ => unwrapClientFactory(versionedKeyId));
     }
 
-    private Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> call, string operation, CancellationToken cancellationToken)
+    private void LogUnwrapRejected(string reason, WrappedKey wrapped)
+        => logger.LogAzureKeyUnwrapRejected(reason, wrapped.ProviderName, wrapped.Algorithm, wrapped.KeyId, wrapped.Ciphertext.Length);
+
+    private Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> call, string target, string operation, CancellationToken cancellationToken)
         => AzureErrors.RunAsync(
+            logger,
+            target,
             async token =>
             {
                 try
@@ -475,11 +556,14 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 #pragma warning disable MA0054 // The SDK exceptions embed raw responses; only the status is kept (see AzureErrors).
                 catch (RequestFailedException ex) when (ex.Status is 400 or 403 or 404 or 409)
                 {
-                    throw new CryptographicException(AzureMessages.KeyOperationRefused.Filled(operation, AzureErrors.StatusDetail(ex)));
+                    string detail = AzureErrors.StatusDetail(ex);
+                    logger.LogAzureKeyRefusedByVault(operation, target, detail);
+                    throw new CryptographicException(AzureMessages.KeyOperationRefused.Filled(operation, detail));
                 }
                 catch (InvalidOperationException) when (string.Equals(operation, "wrap", StringComparison.Ordinal))
                 {
                     // The SDK's local RSA provider throws this when the key is outside its nbf/exp validity period.
+                    logger.LogAzureKeyRefusedByVault(operation, target, "not-valid-for-wrapping");
                     throw new CryptographicException(AzureMessages.KeyNotValidForWrapping.CurrentValue);
                 }
 #pragma warning restore MA0054

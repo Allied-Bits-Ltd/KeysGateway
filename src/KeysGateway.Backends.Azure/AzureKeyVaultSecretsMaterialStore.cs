@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -8,6 +9,8 @@ using Azure.Security.KeyVault.Secrets;
 using KeysGateway.Backends.Azure.Translations;
 using KeysGateway.Health;
 using KeysGateway.Storage;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Backends.Azure;
 
@@ -65,6 +68,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     private readonly TimeSpan timeout;
     private readonly TimeProvider timeProvider;
     private readonly string component;
+    private readonly ILogger logger;
 
     /// <summary>Initializes a new instance of the <see cref="AzureKeyVaultSecretsMaterialStore"/> class.</summary>
     /// <param name="options">The options.</param>
@@ -87,6 +91,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         timeout = options.OperationTimeout;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         component = $"azure-key-vault-secrets:{options.VaultUri.Host}/{options.Prefix}";
+        logger = options.Logger;
     }
 
     /// <inheritdoc/>
@@ -108,6 +113,8 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         string value = Convert.ToBase64String(record.Payload.Span);
         string format = record.FormatVersion.ToString(CultureInfo.InvariantCulture);
         _ = await AzureErrors.RunAsync(
+            logger,
+            name,
             async token =>
             {
                 (bool exists, KeyVaultSecret? existing) = await FetchAsync(name, token).ConfigureAwait(false);
@@ -116,9 +123,11 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
                     if (existing is not null && string.Equals(existing.Value, value, StringComparison.Ordinal)
                         && TryGetFormat(existing.Properties, out int existingFormat) && existingFormat == record.FormatVersion)
                     {
+                        logger.LogAzureSecretPutRetry(name, existingFormat);
                         return true; // An earlier attempt of this same put succeeded: idempotent retry.
                     }
 
+                    logger.LogAzureSecretPutRefused(name, existing is null ? "disabled" : "different-content");
                     throw new StorageConflictException(AzureMessages.StoreRecordAlreadyExists.CurrentValue);
                 }
 
@@ -126,13 +135,19 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
                 secret.Properties.ContentType = ContentTypePrefix + ";v=" + format;
                 secret.Properties.Tags[TagNamespace] = partition.Namespace.Value;
                 secret.Properties.Tags[TagFormat] = format;
+                if (logger.IsEnabled(LogLevel.Trace))
+                {
+                    logger.LogAzureSecretWrite(name, secret.Properties.ContentType, DescribeTags(secret.Properties.Tags), value.Length);
+                }
+
                 try
                 {
-                    _ = await client.SetSecretAsync(secret, token).ConfigureAwait(false);
+                    _ = await AzureErrors.CallAsync(logger, "SetSecret", name, () => client.SetSecretAsync(secret, token), r => AzureErrors.StatusOf(r.GetRawResponse())).ConfigureAwait(false);
                 }
 #pragma warning disable MA0054 // The SDK exception embeds the raw response; only the status is kept (see AzureErrors).
                 catch (RequestFailedException ex) when (ex.Status == 409)
                 {
+                    logger.LogAzureSecretPutRefused(name, "deleted-name-reserved");
                     throw new StorageConflictException(AzureMessages.StoreDeletedRecordReservesId.CurrentValue);
                 }
 #pragma warning restore MA0054
@@ -150,14 +165,28 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     public async Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
     {
         string name = SecretName(partition, id);
-        KeyVaultSecret? secret = await AzureErrors.RunAsync(
-            async token => (await FetchAsync(name, token).ConfigureAwait(false)).Secret,
+        (bool exists, KeyVaultSecret? secret) = await AzureErrors.RunAsync(
+            logger,
+            name,
+            token => FetchAsync(name, token),
             timeout,
             "get",
             cancellationToken).ConfigureAwait(false);
 
+        if (secret is null)
+        {
+            logger.LogAzureSecretReadRefused(name, exists ? "disabled" : "not-found");
+            return null;
+        }
+
         // A record tagged destroyed is never served, even if (rolled-back) metadata still refers to it.
-        return secret is null || IsDestroyed(secret.Properties.Tags) ? null : Decode(secret);
+        if (IsDestroyed(secret.Properties.Tags))
+        {
+            logger.LogAzureSecretReadRefused(name, "destroyed");
+            return null;
+        }
+
+        return Decode(secret);
     }
 
     /// <inheritdoc/>
@@ -183,12 +212,20 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
 
         string name = SecretName(partition, id);
         return await AzureErrors.RunAsync(
+            logger,
+            name,
             async token =>
             {
                 DeletedSecret? deleted = await DeleteAsync(name, waitForCompletion: mode.Kind == DeletionKind.Purge, token).ConfigureAwait(false);
                 if (deleted is null)
                 {
                     return null;
+                }
+
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    logger.LogAzureSecretDeleted(
+                        name, mode.Kind.ToString(), deleted.ScheduledPurgeDate?.ToString("O", CultureInfo.InvariantCulture) ?? string.Empty, mode.WindowDays);
                 }
 
                 if (mode.Kind == DeletionKind.Window)
@@ -209,19 +246,24 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     {
         string name = SecretName(partition, id);
         return await AzureErrors.RunAsync(
+            logger,
+            name,
             async token =>
             {
                 RecoverDeletedSecretOperation operation;
                 try
                 {
-                    operation = await client.StartRecoverDeletedSecretAsync(name, token).ConfigureAwait(false);
+                    operation = await AzureErrors.CallAsync(
+                        logger, "StartRecoverDeletedSecret", name, () => client.StartRecoverDeletedSecretAsync(name, token), o => AzureErrors.StatusOf(o.GetRawResponse())).ConfigureAwait(false);
                 }
                 catch (RequestFailedException ex) when (ex.Status == 404)
                 {
+                    logger.LogAzureSecretRecover(name, "not-deleted");
                     return false;
                 }
 
                 _ = await operation.WaitForCompletionAsync(PollInterval, token).ConfigureAwait(false);
+                logger.LogAzureSecretRecover(name, "recovered");
                 return true;
             },
             timeout,
@@ -239,26 +281,33 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     {
         string name = SecretName(partition, id);
         _ = await AzureErrors.RunAsync(
+            logger,
+            name,
             async token =>
             {
                 (bool exists, KeyVaultSecret? secret) = await FetchAsync(name, token).ConfigureAwait(false);
                 if (!exists)
                 {
+                    logger.LogAzureSecretMarkDestroyed(name, "missing");
                     return false;
                 }
 
                 if (secret is null)
                 {
+                    logger.LogAzureSecretMarkDestroyed(name, "disabled");
                     throw new StorageConflictException(AzureMessages.StoreDisabledCannotTag.CurrentValue);
                 }
 
                 if (IsDestroyed(secret.Properties.Tags))
                 {
+                    logger.LogAzureSecretMarkDestroyed(name, "already-tagged");
                     return true;
                 }
 
                 secret.Properties.Tags[TagDestroyed] = "true";
-                _ = await client.UpdateSecretPropertiesAsync(secret.Properties, token).ConfigureAwait(false);
+                _ = await AzureErrors.CallAsync(
+                    logger, "UpdateSecretProperties", name, () => client.UpdateSecretPropertiesAsync(secret.Properties, token), r => AzureErrors.StatusOf(r.GetRawResponse())).ConfigureAwait(false);
+                logger.LogAzureSecretMarkDestroyed(name, "tagged");
                 return true;
             },
             timeout,
@@ -274,21 +323,32 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     public async IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         string namePrefix = NamePrefix(partition);
+        int scanned = 0;
+        int matched = 0;
         await foreach (SecretProperties properties in GuardAsync(client.GetPropertiesOfSecretsAsync(cancellationToken), "list", cancellationToken).ConfigureAwait(false))
         {
+            scanned++;
             if (TryParseName(properties.Name, namePrefix, out MaterialRecordId recordId))
             {
+                matched++;
                 yield return new MaterialRecordInfo(recordId, properties.CreatedOn, IsDestroyed(properties.Tags), IsPendingDeletion: false);
             }
         }
 
+        logger.LogAzureSecretList("active", namePrefix, matched, scanned);
+        scanned = 0;
+        matched = 0;
         await foreach (DeletedSecret deleted in GuardAsync(client.GetDeletedSecretsAsync(cancellationToken), "list-deleted", cancellationToken).ConfigureAwait(false))
         {
+            scanned++;
             if (TryParseName(deleted.Name, namePrefix, out MaterialRecordId recordId))
             {
+                matched++;
                 yield return new MaterialRecordInfo(recordId, deleted.Properties.CreatedOn, IsDestroyed(deleted.Properties.Tags), IsPendingDeletion: true);
             }
         }
+
+        logger.LogAzureSecretList("deleted", namePrefix, matched, scanned);
     }
 
     /// <inheritdoc/>
@@ -299,41 +359,10 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     /// </remarks>
     public async Task<BackendHealth> CheckHealthAsync(CancellationToken cancellationToken)
     {
-        try
-        {
-            int? deniedStatus = await AzureErrors.RunAsync(
-                async token =>
-                {
-                    try
-                    {
-                        IAsyncEnumerator<Page<SecretProperties>> pages = client.GetPropertiesOfSecretsAsync(token).AsPages(pageSizeHint: 1).GetAsyncEnumerator(token);
-                        await using (pages.ConfigureAwait(false))
-                        {
-                            _ = await pages.MoveNextAsync().ConfigureAwait(false);
-                        }
-
-                        return (int?)null;
-                    }
-                    catch (RequestFailedException ex) when (ex.Status is 401 or 403)
-                    {
-                        return ex.Status;
-                    }
-                },
-                timeout,
-                "health",
-                cancellationToken).ConfigureAwait(false);
-            return deniedStatus is { } status
-                ? new BackendHealth(BackendHealthStatus.Unsafe, component, [AzureMessages.StoreAccessDenied.Filled(status)])
-                : new BackendHealth(BackendHealthStatus.Healthy, component, []);
-        }
-        catch (StorageUnavailableException ex)
-        {
-            return new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
-        }
-        catch (InvalidOperationException ex)
-        {
-            return new BackendHealth(BackendHealthStatus.Unsafe, component, [ex.Message]);
-        }
+        long start = Stopwatch.GetTimestamp();
+        BackendHealth health = await ProbeHealthAsync(cancellationToken).ConfigureAwait(false);
+        logger.LogAzureSecretsHealth(component, health.Status.ToString(), AzureErrors.ElapsedMs(start));
+        return health;
     }
 
     internal static void Validate(AzureKeyVaultSecretsStoreOptions options)
@@ -376,6 +405,9 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
 
     private static bool IsDisabledSecret(RequestFailedException exception)
         => exception.Status == 403 && exception.Message.Contains("disabled", StringComparison.OrdinalIgnoreCase); // fixed text: matches the text Azure returns
+
+    private static string DescribeTags(IDictionary<string, string>? tags)
+        => tags is null ? string.Empty : string.Join(",", tags.OrderBy(t => t.Key, StringComparer.Ordinal).Select(t => t.Key + "=" + t.Value));
 
     private static bool IsDestroyed(IDictionary<string, string>? tags)
         => tags is not null && tags.TryGetValue(TagDestroyed, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
@@ -484,7 +516,15 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     {
         try
         {
-            KeyVaultSecret secret = (await client.GetSecretAsync(name, null, token).ConfigureAwait(false)).Value;
+            KeyVaultSecret secret = (await AzureErrors.CallAsync(
+                logger, "GetSecret", name, () => client.GetSecretAsync(name, null, token), r => AzureErrors.StatusOf(r.GetRawResponse())).ConfigureAwait(false)).Value;
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                SecretProperties p = secret.Properties;
+                logger.LogAzureSecretRead(
+                    name, p.Version ?? string.Empty, p.Enabled?.ToString() ?? string.Empty, p.ContentType ?? string.Empty, DescribeTags(p.Tags), secret.Value?.Length ?? 0);
+            }
+
             return secret.Properties.Enabled == false ? (true, null) : (true, secret);
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
@@ -503,16 +543,21 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         DeleteSecretOperation operation;
         try
         {
-            operation = await client.StartDeleteSecretAsync(name, token).ConfigureAwait(false);
+            operation = await AzureErrors.CallAsync(
+                logger, "StartDeleteSecret", name, () => client.StartDeleteSecretAsync(name, token), o => AzureErrors.StatusOf(o.GetRawResponse())).ConfigureAwait(false);
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
         {
             try
             {
-                return (await client.GetDeletedSecretAsync(name, token).ConfigureAwait(false)).Value;
+                DeletedSecret existing = (await AzureErrors.CallAsync(
+                    logger, "GetDeletedSecret", name, () => client.GetDeletedSecretAsync(name, token), r => AzureErrors.StatusOf(r.GetRawResponse())).ConfigureAwait(false)).Value;
+                logger.LogAzureSecretAlreadyDeleted(name);
+                return existing;
             }
             catch (RequestFailedException inner) when (inner.Status == 404)
             {
+                logger.LogAzureSecretDeleteMissing(name);
                 return null;
             }
         }
@@ -529,21 +574,66 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     {
         try
         {
-            _ = await client.PurgeDeletedSecretAsync(name, token).ConfigureAwait(false);
+            _ = await AzureErrors.CallAsync(logger, "PurgeDeletedSecret", name, () => client.PurgeDeletedSecretAsync(name, token), AzureErrors.StatusOf).ConfigureAwait(false);
+            logger.LogAzureSecretPurge(name, "done");
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
         {
             // Already purged by an earlier attempt or by the service.
+            logger.LogAzureSecretPurge(name, "already-purged");
         }
 #pragma warning disable MA0054 // The SDK exception embeds the raw response; only the status is kept (see AzureErrors).
         catch (RequestFailedException ex) when (ex.Status == 403)
         {
+            logger.LogAzureSecretPurge(name, "refused");
             throw new StorageConflictException(AzureMessages.StorePurgeRefused.CurrentValue);
         }
         catch (RequestFailedException ex) when (ex.Status == 409)
         {
+            logger.LogAzureSecretPurge(name, "in-progress");
             throw new StorageUnavailableException(AzureMessages.StorePurgeInProgress.CurrentValue);
         }
 #pragma warning restore MA0054
+    }
+
+    private async Task<BackendHealth> ProbeHealthAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            int? deniedStatus = await AzureErrors.RunAsync(
+                logger,
+                component,
+                async token =>
+                {
+                    try
+                    {
+                        IAsyncEnumerator<Page<SecretProperties>> pages = client.GetPropertiesOfSecretsAsync(token).AsPages(pageSizeHint: 1).GetAsyncEnumerator(token);
+                        await using (pages.ConfigureAwait(false))
+                        {
+                            _ = await AzureErrors.CallAsync(logger, "GetPropertiesOfSecrets", component, () => pages.MoveNextAsync().AsTask(), _ => 0).ConfigureAwait(false);
+                        }
+
+                        return (int?)null;
+                    }
+                    catch (RequestFailedException ex) when (ex.Status is 401 or 403)
+                    {
+                        return ex.Status;
+                    }
+                },
+                timeout,
+                "health",
+                cancellationToken).ConfigureAwait(false);
+            return deniedStatus is { } status
+                ? new BackendHealth(BackendHealthStatus.Unsafe, component, [AzureMessages.StoreAccessDenied.Filled(status)])
+                : new BackendHealth(BackendHealthStatus.Healthy, component, []);
+        }
+        catch (StorageUnavailableException ex)
+        {
+            return new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return new BackendHealth(BackendHealthStatus.Unsafe, component, [ex.Message]);
+        }
     }
 }
