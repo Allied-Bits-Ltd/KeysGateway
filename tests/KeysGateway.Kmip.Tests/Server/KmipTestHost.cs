@@ -6,6 +6,7 @@ using KeysGateway.Kmip.Protocol;
 using KeysGateway.Kmip.Server;
 using KeysGateway.Kmip.Ttlv;
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace KeysGateway.Kmip.Tests.Server;
@@ -15,7 +16,7 @@ namespace KeysGateway.Kmip.Tests.Server;
 /// </summary>
 internal sealed class KmipTestHost : IDisposable
 {
-    public KmipTestHost(GatewayPermissions permissions = GatewayPermissions.DatabaseClient, NamespaceOptions? options = null, TimeProvider? time = null, KeysGateway.Core.Diagnostics.RequestAudit? audit = null, KeysGateway.Core.Diagnostics.PrincipalRateLimiter? rateLimiter = null)
+    public KmipTestHost(GatewayPermissions permissions = GatewayPermissions.DatabaseClient, NamespaceOptions? options = null, TimeProvider? time = null, KeysGateway.Core.Diagnostics.RequestAudit? audit = null, KeysGateway.Core.Diagnostics.PrincipalRateLimiter? rateLimiter = null, ILoggerFactory? logs = null)
     {
         NamespaceId ns = NamespaceId.Parse("pg-a");
         Protector = new DevelopmentKeyProtector();
@@ -27,7 +28,7 @@ internal sealed class KmipTestHost : IDisposable
             KmipHandlers.Create(Service),
             TtlvReaderOptions.Default,
             TimeProvider.System,
-            NullLogger<KmipEngine>.Instance,
+            logs is null ? NullLogger<KmipEngine>.Instance : (ILogger<KmipEngine>)new Logger<KmipEngine>(logs),
             audit,
             rateLimiter);
         Connection = new KmipConnectionContext(new GatewayPrincipal("pg-tde-1", ns, permissions, "mtls"), "127.0.0.1:1");

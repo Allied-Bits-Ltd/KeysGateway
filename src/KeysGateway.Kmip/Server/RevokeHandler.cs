@@ -4,6 +4,8 @@ using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.Localization;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -50,6 +52,12 @@ public sealed class RevokeHandler(ManagedObjectService service) : IKmipOperation
             occurrence = date.Type == TtlvType.DateTime && date.TryGetDateTime(out DateTimeOffset value)
                 ? value
                 : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CompromiseDateInvalid.GetValue(c)));
+        }
+
+        if (context.Logger.IsEnabled(LogLevel.Debug))
+        {
+            object reasonName = code < 0x8000_0000 ? (KmipRevocationReasonCode)code : (object)code;
+            context.Logger.LogRevokeRequested(uid, context.Principal.Id, reasonName, KmipHandlerLog.Value(occurrence));
         }
 
         await service.RevokeAsync(context.Principal, uid, new RevocationRequest(compromise, (int)code, message, occurrence), cancellationToken).ConfigureAwait(false);

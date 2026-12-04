@@ -49,6 +49,7 @@ public sealed class SetAttributeHandler(ManagedObjectService service) : IKmipOpe
         }
 
         await service.UpdateAttributesAsync(context.Principal, uid, Change, cancellationToken).ConfigureAwait(false);
+        KmipHandlerLog.AttributeChange(context, Operation, uid, entry.Name, 0);
         context.IdPlaceholder = uid;
         return KmipAttributeRequests.Payload(uid);
     }
