@@ -28,6 +28,7 @@ internal sealed class ConfigurationReloader : BackgroundService
     private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(1);
 
     private readonly IConfiguration configuration;
+    private readonly string contentRoot;
     private readonly Func<string, string?> environment;
     private readonly IReadOnlyCollection<NamespaceId> namespaces;
     private readonly KmipTlsListener? kmip;
@@ -45,6 +46,7 @@ internal sealed class ConfigurationReloader : BackgroundService
     public ConfigurationReloader(
         IConfiguration configuration,
         GatewayConfiguration startup,
+        string contentRoot,
         Func<string, string?> environment,
         IReadOnlyCollection<NamespaceId> namespaces,
         KmipTlsListener? kmip,
@@ -54,6 +56,7 @@ internal sealed class ConfigurationReloader : BackgroundService
         ILogger<ConfigurationReloader> logger)
     {
         this.configuration = configuration;
+        this.contentRoot = contentRoot;
         this.environment = environment;
         this.namespaces = namespaces;
         this.kmip = kmip;
@@ -71,6 +74,7 @@ internal sealed class ConfigurationReloader : BackgroundService
     {
         GatewayConfiguration next = new();
         configuration.GetSection(GatewayConfiguration.SectionName).Bind(next);
+        ConfigurationPaths.Resolve(next, contentRoot);
         fileStamp = FileStamp(next);
 
         string fingerprint = GatewayComposer.RestartFingerprint(next);
@@ -162,6 +166,7 @@ internal sealed class ConfigurationReloader : BackgroundService
             {
                 GatewayConfiguration current = new();
                 configuration.GetSection(GatewayConfiguration.SectionName).Bind(current);
+                ConfigurationPaths.Resolve(current, contentRoot);
                 if (FileStamp(current) == fileStamp)
                 {
                     continue;

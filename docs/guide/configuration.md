@@ -25,8 +25,10 @@ it to `/etc/keysgateway` (see [Deployment](deployment.md#container-image)).
 whether user secrets are read. The gateway's own security rules depend on `KeysGateway:Mode`, described below.
 
 **Paths.** Relative paths in the configuration (database files, certificates, backup directories) are resolved against
-the process's current directory, not the content root. A Windows service runs with `C:\Windows\System32` as its
-current directory, and the container image runs in `/app`. Use absolute paths everywhere.
+the content root, not the process's current directory. A Windows service runs with `C:\Windows\System32` as its
+current directory, so pass `--contentRoot`; the container image sets the content root to `/etc/keysgateway`. Absolute
+paths are used as they are. Arguments of admin commands (`--out`, `--target`, `--report`) are not configuration and
+are resolved against the current directory.
 
 **JSON comments** are allowed in `appsettings.json`. The annotated example
 [`appsettings.example.json`](../../src/KeysGateway.Server/appsettings.example.json) uses them.

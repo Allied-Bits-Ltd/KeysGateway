@@ -52,7 +52,7 @@ public sealed class HardeningTests : IDisposable
         vault.Tokens.Add(new VaultTokenEntry { Name = "a", Namespace = NamespaceId.Parse("pg-a"), TokenHash = VaultTokens.Hash(pepper, tokenA) });
         VaultTokenAuthenticator authenticator = new(vault);
         using ConfigurationReloader reloader = new(
-            configuration, config, env.GetValueOrDefault, [NamespaceId.Parse("pg-a")], null, authenticator, null, TimeSpan.FromMinutes(1), NullLogger<ConfigurationReloader>.Instance);
+            configuration, config, AppContext.BaseDirectory, env.GetValueOrDefault, [NamespaceId.Parse("pg-a")], null, authenticator, null, TimeSpan.FromMinutes(1), NullLogger<ConfigurationReloader>.Instance);
 
         // Rotate: add B, remove A.
         config.Vault.Tokens.Clear();

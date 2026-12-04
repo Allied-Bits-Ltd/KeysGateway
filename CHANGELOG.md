@@ -14,6 +14,8 @@ The first release will be 1.0.0.
 
 ### Added
 
+- Relative paths in the configuration resolve against the content root (`--contentRoot`), not the current directory.
+
 - KMIP server: KMIP 1.0–1.4 and 2.0 over TTLV, with mutual TLS.
 - Vault-compatible KV v2 API, with the `sys` calls that Vault clients make.
 - AWS backend: KMS key protector and Secrets Manager material store.

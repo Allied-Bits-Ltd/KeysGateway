@@ -303,8 +303,8 @@ Suggested layout:
 | `C:\ProgramData\KeysGateway` | `appsettings.json`, certificates | read |
 | `D:\KeysGatewayData` (any local disk) | SQLite databases and backups | modify |
 
-A Windows service starts in `C:\Windows\System32`, so use absolute paths in the configuration, and pass the
-configuration directory with `--contentRoot`.
+A Windows service starts in `C:\Windows\System32`, so pass the configuration directory with `--contentRoot`.
+Relative paths in the configuration resolve against it; the examples here use absolute paths.
 
 Create the service with a virtual service account (run in an elevated PowerShell):
 

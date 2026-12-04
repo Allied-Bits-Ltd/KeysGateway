@@ -56,6 +56,7 @@ if (args.Length >= 1 && args[0] == "admin")
 
     GatewayConfiguration adminConfig = new();
     adminHost.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(adminConfig);
+    ConfigurationPaths.Resolve(adminConfig, adminHost.Environment.ContentRootPath);
     using CancellationTokenSource cancel = new();
     Console.CancelKeyPress += (_, e) =>
     {
@@ -79,6 +80,7 @@ if (CredentialCommands.TryRun(args, Environment.GetEnvironmentVariable, Console.
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 GatewayConfiguration config = new();
 builder.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(config);
+ConfigurationPaths.Resolve(config, builder.Environment.ContentRootPath);
 
 GatewayRuntime runtime;
 try
@@ -211,6 +213,7 @@ if (healthEndpoint)
 builder.Services.AddHostedService(sp => new ConfigurationReloader(
     builder.Configuration,
     config,
+    builder.Environment.ContentRootPath,
     Environment.GetEnvironmentVariable,
     [.. runtime.Registry.Namespaces.Select(n => n.Id)],
     sp.GetService<KmipTlsListener>(),
