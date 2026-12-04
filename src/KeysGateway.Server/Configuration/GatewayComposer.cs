@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -32,6 +33,9 @@ internal static class GatewayComposer
         GatewayConfiguration config, Func<string, string?> environment, CancellationToken ct, bool checkHealth = true, ILoggerFactory? loggers = null)
     {
         loggers ??= Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance;
+        ILogger logger = loggers.CreateLogger(typeof(GatewayComposer).FullName!);
+        long started = Stopwatch.GetTimestamp();
+        EffectiveConfigurationLog.Write(config, logger);
         List<string> errors = [];
         List<IDisposable> disposables = [];
         bool production = config.IsProduction;
@@ -56,6 +60,7 @@ internal static class GatewayComposer
                         if (!File.Exists(Path.GetFullPath(store.Path)))
                         {
                             created.Add((Setting("MetadataStores", name), store.Path));
+                            logger.LogComposerNewDatabase(Setting("MetadataStores", name), store.Path);
                         }
 
                         SqliteMetadataStore sqlite = await SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = store.Path, Logger = loggers.CreateLogger<SqliteMetadataStore>() }, ct).ConfigureAwait(false);
@@ -84,12 +89,14 @@ internal static class GatewayComposer
             if (backend.Store.Type == "SqliteMaterial" && !string.IsNullOrWhiteSpace(backend.Store.Path) && !File.Exists(Path.GetFullPath(backend.Store.Path)))
             {
                 created.Add((Setting("Backends", name), backend.Store.Path));
+                logger.LogComposerNewDatabase(Setting("Backends", name), backend.Store.Path);
             }
 
             (IMaterialStore? store, IKeyProtector? protector) = await BackendFactory.BuildAsync(name, backend, production, environment, errors, disposables, backups, loggers, ct).ConfigureAwait(false);
             if (store is not null && protector is not null)
             {
                 backends[name] = (store, protector);
+                logger.LogComposerBackendBuilt(name, store.GetType().Name, protector.GetType().Name, protector.Capabilities.ProviderName, protector.Capabilities.IsProductionGrade ? "true" : "false");
             }
         }
 
@@ -222,6 +229,7 @@ internal static class GatewayComposer
             {
                 using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(20));
+                long checkStarted = Stopwatch.GetTimestamp();
                 BackendHealth health;
                 try
                 {
@@ -233,6 +241,12 @@ internal static class GatewayComposer
                 }
 
                 string problems = string.Join("; ", health.Problems);
+                logger.LogComposerHealthCheck(health.Component, health.Status.ToString(), Stopwatch.GetElapsedTime(checkStarted).TotalMilliseconds);
+                if (problems.Length > 0)
+                {
+                    logger.LogComposerHealthProblems(health.Component, problems);
+                }
+
                 switch (health.Status)
                 {
                     case BackendHealthStatus.Unsafe when production:
@@ -257,9 +271,11 @@ internal static class GatewayComposer
                 d.Dispose();
             }
 
+            logger.LogComposerRejected(Stopwatch.GetElapsedTime(started).TotalMilliseconds, errors.Count);
             throw new GatewayConfigurationException(errors);
         }
 
+        logger.LogComposerBuilt(Stopwatch.GetElapsedTime(started).TotalMilliseconds, namespaces.Count, backups.Count, warnings.Count);
         Dictionary<string, IMaterialStore> materialStores = backends.ToDictionary(b => b.Key, b => b.Value.Store, StringComparer.Ordinal);
         return new GatewayRuntime(new NamespaceRegistry(namespaces), kmip, vault, vaultCert, disposables, warnings, backups, metadataStores, materialStores, rateLimiter, plaintextCache);
     }
@@ -271,15 +287,17 @@ internal static class GatewayComposer
     /// <param name="config">The new configuration.</param>
     /// <param name="known">The configured namespaces (namespaces themselves need a restart).</param>
     /// <param name="environment">Environment variable lookup.</param>
+    /// <param name="logger">The logger for the build outcome, or <see langword="null"/> for none.</param>
     /// <returns>The new settings; the caller owns the disposables.</returns>
     /// <exception cref="GatewayConfigurationException">The configuration is invalid.</exception>
-    public static ReloadableSettings BuildReloadable(GatewayConfiguration config, IReadOnlyCollection<NamespaceId> known, Func<string, string?> environment)
+    public static ReloadableSettings BuildReloadable(GatewayConfiguration config, IReadOnlyCollection<NamespaceId> known, Func<string, string?> environment, ILogger? logger = null)
     {
         List<string> errors = [];
         List<IDisposable> disposables = [];
         HashSet<NamespaceId> namespaces = [.. known];
         KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, namespaces, environment, errors, disposables) : null;
         (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, namespaces, config.IsProduction, environment, errors, disposables) : (null, null);
+        logger?.LogComposerReloadableBuilt(kmip?.ClientRules.Count ?? 0, vault?.Tokens.Count ?? 0, errors.Count);
         if (errors.Count > 0)
         {
             foreach (IDisposable d in disposables)

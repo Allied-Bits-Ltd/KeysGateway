@@ -51,5 +51,168 @@
     "x-log-event-id": 4012,
     "x-log-event-name": "LogUnexpected",
     "placeholders": { "ExceptionType": { "type": "String" } }
+  },
+  "LogVaultRequestReceived": "Vault request {Method} {Path} from {Remote}: query parameters [{QueryNames}], content length {ContentLength}",
+  "@LogVaultRequestReceived": {
+    "description": "QueryNames lists the names of the query parameters only, never their values. ContentLength is '-' when the request has none.",
+    "x-log-level": "Trace",
+    "x-log-event-id": 4100,
+    "x-log-event-name": "LogRequestReceived",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Remote": { "type": "String" }, "QueryNames": { "type": "String" }, "ContentLength": { "type": "String" } }
+  },
+  "LogVaultInvalidPath": "Vault request {Method} from {Remote} refused (400): the request path is not under {Prefix} or has a '.', '..' or control-character segment",
+  "@LogVaultInvalidPath": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4101,
+    "x-log-event-name": "LogInvalidPath",
+    "placeholders": { "Method": { "type": "String" }, "Remote": { "type": "String" }, "Prefix": { "type": "String" } }
+  },
+  "LogVaultProbeCompleted": "Vault probe {Operation} answered with status {Status} in {ElapsedMs} ms",
+  "@LogVaultProbeCompleted": {
+    "x-log-level": "Trace",
+    "x-log-event-id": 4102,
+    "x-log-event-name": "LogProbeCompleted",
+    "placeholders": { "Operation": { "type": "String" }, "Status": { "type": "int" }, "ElapsedMs": { "type": "double" } }
+  },
+  "LogVaultRequestCompleted": "Vault request {Method} {Path}: operation {Operation} by {Principal} completed with status {Status} in {ElapsedMs} ms",
+  "@LogVaultRequestCompleted": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4103,
+    "x-log-event-name": "LogRequestCompleted",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Operation": { "type": "String" }, "Principal": { "type": "String" }, "Status": { "type": "int" }, "ElapsedMs": { "type": "double" } }
+  },
+  "LogVaultNamespaceHeader": "Vault request carries the namespace header {VaultNamespace}: paths resolve under {Prefix}",
+  "@LogVaultNamespaceHeader": {
+    "x-log-level": "Trace",
+    "x-log-event-id": 4104,
+    "x-log-event-name": "LogNamespaceHeader",
+    "placeholders": { "VaultNamespace": { "type": "String" }, "Prefix": { "type": "String" } }
+  },
+  "LogVaultSystemEndpoint": "Vault request {Method} {Path}: system endpoint {Operation} for token {TokenName}",
+  "@LogVaultSystemEndpoint": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4105,
+    "x-log-event-name": "LogSystemEndpoint",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Operation": { "type": "String" }, "TokenName": { "type": "String" } }
+  },
+  "LogVaultRouted": "Vault request {Method} {Path} routed: operation {Operation}, mount {Mount} (namespace {Namespace}), area {Area}, secret path {SubPath}",
+  "@LogVaultRouted": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4106,
+    "x-log-event-name": "LogRouted",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Namespace": { "type": "String" }, "Area": { "type": "String" }, "SubPath": { "type": "String" } }
+  },
+  "LogVaultNoMount": "Vault request {Method} {Path} refused (403): no mount of token {TokenName} covers the path; the token's mounts: {Mounts}",
+  "@LogVaultNoMount": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4107,
+    "x-log-event-name": "LogNoMount",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "TokenName": { "type": "String" }, "Mounts": { "type": "String" } }
+  },
+  "LogVaultUnsupportedPath": "Vault request {Method} {Path} on mount {Mount} answered {Status}: no endpoint for {Area} with this method",
+  "@LogVaultUnsupportedPath": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4108,
+    "x-log-event-name": "LogUnsupportedPath",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Mount": { "type": "String" }, "Status": { "type": "int" }, "Area": { "type": "String" } }
+  },
+  "LogVaultMountLookupFailed": "Vault mount lookup of {Path} answered {Status}: no mount of token {TokenName} matches",
+  "@LogVaultMountLookupFailed": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4109,
+    "x-log-event-name": "LogMountLookupFailed",
+    "placeholders": { "Path": { "type": "String" }, "Status": { "type": "int" }, "TokenName": { "type": "String" } }
+  },
+  "LogVaultMergePatchRequired": "Vault patch of {Path} refused (415): content type {ContentType} instead of {Expected}",
+  "@LogVaultMergePatchRequired": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4110,
+    "x-log-event-name": "LogMergePatchRequired",
+    "placeholders": { "Path": { "type": "String" }, "ContentType": { "type": "String" }, "Expected": { "type": "String" } }
+  },
+  "LogVaultRefused": "Vault request {Operation} by {Principal} refused with status {Status} ({Error}): {Reason}",
+  "@LogVaultRefused": {
+    "description": "Error is the GatewayError category; Reason is the gateway's own description of the refusal.",
+    "x-log-level": "Debug",
+    "x-log-event-id": 4111,
+    "x-log-event-name": "LogRefused",
+    "placeholders": { "Operation": { "type": "String" }, "Principal": { "type": "String" }, "Status": { "type": "int" }, "Error": { "type": "String" }, "Reason": { "type": "String" } }
+  },
+  "LogVaultBackendUnavailable": "Vault request {Operation} answered 503: the backend is unavailable ({ExceptionType})",
+  "@LogVaultBackendUnavailable": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4112,
+    "x-log-event-name": "LogBackendUnavailable",
+    "placeholders": { "Operation": { "type": "String" }, "ExceptionType": { "type": "String" } }
+  },
+  "LogVaultInvalidJson": "Vault request {Operation} refused (400): the request body is not valid JSON",
+  "@LogVaultInvalidJson": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4113,
+    "x-log-event-name": "LogInvalidJson",
+    "placeholders": { "Operation": { "type": "String" } }
+  },
+  "LogVaultBodyUnreadable": "Vault request {Operation} refused with status {Status}: the request body could not be read or exceeds {Limit} bytes",
+  "@LogVaultBodyUnreadable": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4114,
+    "x-log-event-name": "LogBodyUnreadable",
+    "placeholders": { "Operation": { "type": "String" }, "Status": { "type": "int" }, "Limit": { "type": "int" } }
+  },
+  "LogVaultBody": "Vault request body: {Size} bytes, top-level fields [{Fields}], {DataFields} fields in data",
+  "@LogVaultBody": {
+    "description": "Fields lists the names of the top-level JSON fields only; the content of data is never logged, only its field count (-1 when absent).",
+    "x-log-level": "Trace",
+    "x-log-event-id": 4115,
+    "x-log-event-name": "LogBody",
+    "placeholders": { "Size": { "type": "int" }, "Fields": { "type": "String" }, "DataFields": { "type": "int" } }
+  },
+  "LogVaultNotFound": "Vault request {Operation} of {Path} on mount {Mount}: nothing found, or the version is deleted or destroyed (404)",
+  "@LogVaultNotFound": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4116,
+    "x-log-event-name": "LogNotFound",
+    "placeholders": { "Operation": { "type": "String" }, "Path": { "type": "String" }, "Mount": { "type": "String" } }
+  },
+  "LogVaultTokenAccepted": "Vault token accepted: configured token {TokenName} (namespace {Namespace}, permissions {Permissions}, mounts {Mounts})",
+  "@LogVaultTokenAccepted": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4120,
+    "x-log-event-name": "LogTokenAccepted",
+    "placeholders": { "TokenName": { "type": "String" }, "Namespace": { "type": "String" }, "Permissions": { "type": "String" }, "Mounts": { "type": "String" } }
+  },
+  "LogVaultTokenMissing": "Vault token refused: the request presents no token",
+  "@LogVaultTokenMissing": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4121,
+    "x-log-event-name": "LogTokenMissing"
+  },
+  "LogVaultTokenMalformed": "Vault token refused: it is not a gateway token (expected the prefix {Prefix} and {Length} characters)",
+  "@LogVaultTokenMalformed": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4122,
+    "x-log-event-name": "LogTokenMalformed",
+    "placeholders": { "Prefix": { "type": "String" }, "Length": { "type": "int" } }
+  },
+  "LogVaultTokenUnknown": "Vault token refused: it matches none of the {Count} configured tokens",
+  "@LogVaultTokenUnknown": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4123,
+    "x-log-event-name": "LogTokenUnknown",
+    "placeholders": { "Count": { "type": "int" } }
+  },
+  "LogVaultTokenHashUnreadable": "Configured Vault token {TokenName} was skipped: its hash is not hexadecimal",
+  "@LogVaultTokenHashUnreadable": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4124,
+    "x-log-event-name": "LogTokenHashUnreadable",
+    "placeholders": { "TokenName": { "type": "String" } }
+  },
+  "LogVaultTokensReplaced": "Vault tokens replaced: {Count} tokens ({Names})",
+  "@LogVaultTokensReplaced": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4125,
+    "x-log-event-name": "LogTokensReplaced",
+    "placeholders": { "Count": { "type": "int" }, "Names": { "type": "String" } }
   }
 }
