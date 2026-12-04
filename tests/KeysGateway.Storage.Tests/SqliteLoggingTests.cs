@@ -141,6 +141,28 @@ public sealed class SqliteLoggingTests : IDisposable
         AssertNoSecrets(logs.Entries);
     }
 
+    [Fact]
+    public async Task A_backup_of_an_exclusively_locked_database_is_logged_as_busy()
+    {
+        ILogger logger = logs.CreateLogger("metadata");
+        string path = Path.Combine(directory, "busy-backup.db");
+        using SqliteMetadataStore store = await SqliteMetadataStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 100, Logger = logger }, Ct);
+        await store.TryInsertAsync(new MetaKey(Partition, "obj:a"), Doc(BodySecret), Ct);
+
+        // A WAL database does not block readers on a writer, so the holder takes an exclusive lock. Idle pooled
+        // connections keep a shared lock on a WAL database, so they are closed first.
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        await using Microsoft.Data.Sqlite.SqliteConnection holder = await HoldWriteLockAsync(path, exclusive: true);
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => store.BackupToAsync(Path.Combine(directory, "busy-backup.bak"), Ct));
+
+        CollectingLoggerFactory.LogEntry busy = Assert.Single(logs.Entries, e => e.EventId == 7205);
+        Assert.Equal(LogLevel.Debug, busy.Level);
+        Assert.Contains("busy-backup.db stayed busy or locked during backup (SQLite error 5)", busy.Message, StringComparison.Ordinal);
+        AssertNoSecrets(logs.Entries);
+    }
+
     public void Dispose()
     {
         logs.Dispose();
@@ -155,13 +177,27 @@ public sealed class SqliteLoggingTests : IDisposable
     }
 
     /// <summary>Opens a second connection that holds the write lock of <paramref name="path"/>, as another writer would.</summary>
-    private static async Task<Microsoft.Data.Sqlite.SqliteConnection> HoldWriteLockAsync(string path)
+    private static async Task<Microsoft.Data.Sqlite.SqliteConnection> HoldWriteLockAsync(string path, bool exclusive = false)
     {
-        Microsoft.Data.Sqlite.SqliteConnection holder = new($"Data Source={path};Pooling=False");
+        // A short command timeout: if the lock cannot be taken the test fails at once instead of waiting 30 s.
+        Microsoft.Data.Sqlite.SqliteConnection holder = new($"Data Source={path};Pooling=False;Default Timeout=2");
         await holder.OpenAsync(Ct);
         await using Microsoft.Data.Sqlite.SqliteCommand command = holder.CreateCommand();
-        command.CommandText = "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS lock_holder (x INTEGER);"; // the write takes the lock
+        if (exclusive)
+        {
+            command.CommandText = "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS lock_holder (x INTEGER);";
+        }
+        else
+        {
+            command.CommandText = "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS lock_holder (x INTEGER);"; // the write takes the lock
+        }
+
         await command.ExecuteNonQueryAsync(Ct);
+
+        // Prove the lock is held: a statement on the holder itself would fail if it were not.
+        await using Microsoft.Data.Sqlite.SqliteCommand check = holder.CreateCommand();
+        check.CommandText = "SELECT count(*) FROM lock_holder;";
+        await check.ExecuteScalarAsync(Ct);
         return holder;
     }
 
