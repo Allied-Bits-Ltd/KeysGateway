@@ -143,11 +143,40 @@ public sealed class GatewayComposerTests : IDisposable
 
         GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
 
-        Assert.Contains(ex.Errors, e => e.Contains(expected, StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains(expected, StringComparison.Ordinal) && e.Contains(file, StringComparison.Ordinal) && e.StartsWith("Vault:", StringComparison.Ordinal));
         if (content.Length > 0)
         {
             Assert.DoesNotContain(ex.Errors, e => e.Contains(content, StringComparison.Ordinal));
         }
+
+        // The same file as the KMIP credential pepper is named in the KMIP error.
+        GatewayConfiguration kmip = Config("Development", "http://127.0.0.1:0");
+        kmip.Kmip.CredentialPepperFile = file;
+        kmip.Kmip.ClientRules[0].CredentialUsername = "sbb";
+        kmip.Kmip.ClientRules[0].CredentialPasswordHash = new string('0', 64);
+        GatewayConfigurationException kmipEx = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(kmip, env.GetValueOrDefault, Ct));
+        Assert.Contains(kmipEx.Errors, e => e.Contains(file, StringComparison.Ordinal) && e.StartsWith("Kmip:", StringComparison.Ordinal));
+        if (content.Length > 0)
+        {
+            Assert.DoesNotContain(kmipEx.Errors, e => e.Contains(content, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task The_vault_pepper_file_is_not_shared_with_the_kmip_credentials()
+    {
+        string file = Path.Combine(dir, "pepper");
+        await File.WriteAllTextAsync(file, Convert.ToBase64String(new byte[32]), Ct);
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.TokenPepperFile = file;
+        config.Kmip.CredentialPepperEnvironmentVariable = "KG_TEST_NO_SUCH_PEPPER";
+        config.Kmip.ClientRules[0].CredentialUsername = "sbb";
+        config.Kmip.ClientRules[0].CredentialPasswordHash = new string('0', 64);
+
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+
+        Assert.Contains(ex.Errors, e => e.Contains("client-rule credentials need a base64 pepper", StringComparison.Ordinal) && e.Contains("KG_TEST_NO_SUCH_PEPPER", StringComparison.Ordinal));
+        Assert.DoesNotContain(ex.Errors, e => e.StartsWith("Vault:", StringComparison.Ordinal));
     }
 
     [Fact]

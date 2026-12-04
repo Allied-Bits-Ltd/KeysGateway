@@ -44,6 +44,7 @@ internal static class CredentialCommands
 
             if (rest.Length == 0)
             {
+                error.WriteLine(ServerMessages.CredentialUsage.Filled(CommandLines.KmipCredentialCreate));
                 return Usage;
             }
 
@@ -107,12 +108,14 @@ internal static class CredentialCommands
         {
             SecretFiles.WriteNew(file, pepper);
         }
+        catch (SecretFileExistsException)
+        {
+            error.WriteLine(ServerMessages.PepperFileExists.Filled(file));
+            return Usage;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            // CreateNew fails with an IOException if the file exists; say that rather than a general failure.
-            error.WriteLine(File.Exists(file)
-                ? ServerMessages.PepperFileExists.Filled(file)
-                : ServerMessages.PepperFileNotWritten.Filled(file, ex.GetType().Name));
+            error.WriteLine(ServerMessages.PepperFileNotWritten.Filled(file, ex.GetType().Name));
             return Usage;
         }
 

@@ -78,8 +78,9 @@ Prints a new random pepper: 32 random bytes, base64-encoded, on one line. Exit c
 
 With `--out <file>`, nothing secret is printed: the pepper goes into a new file and the command prints only a message
 naming the file. The missing parent directories are created (mode 0700 on Linux and macOS), and the file is created
-exclusively, with mode 0600 on Linux and macOS; on Windows it inherits the ACL of its directory, so create it in a
-directory that only the service account and administrators can read. An existing file is never overwritten: the command
+exclusively, with mode 0600 on Linux and macOS; on Windows the file inherits the ACL of its directory, and a missing
+parent directory inherits the ACL of its own parent, so create and protect the directory first (only the service account
+and administrators should be able to read it). An existing file is never overwritten: the command
 fails with exit code 2.
 
 Store the value in a secret store and give it to the gateway and the `admin` commands in a file

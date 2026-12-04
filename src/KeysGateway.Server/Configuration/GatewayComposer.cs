@@ -564,12 +564,16 @@ internal static class GatewayComposer
                 options.TokenPepper = Convert.FromBase64String(pepper);
                 if (options.TokenPepper.Length < 32)
                 {
-                    errors.Add(ServerMessages.ConfigTokenPepperTooShort.Filled(Vault, 32));
+                    errors.Add(string.IsNullOrEmpty(vault.TokenPepperFile)
+                        ? ServerMessages.ConfigTokenPepperTooShort.Filled(Vault, 32)
+                        : ServerMessages.ConfigTokenPepperFileTooShort.Filled(Vault, vault.TokenPepperFile, 32));
                 }
             }
             catch (FormatException)
             {
-                errors.Add(ServerMessages.ConfigTokenPepperNotBase64.Filled(Vault));
+                errors.Add(string.IsNullOrEmpty(vault.TokenPepperFile)
+                    ? ServerMessages.ConfigTokenPepperNotBase64.Filled(Vault)
+                    : ServerMessages.ConfigTokenPepperFileNotBase64.Filled(Vault, vault.TokenPepperFile));
             }
         }
 

@@ -48,7 +48,8 @@ internal static class SecretFiles
     /// </summary>
     /// <param name="path">The file.</param>
     /// <param name="content">The text.</param>
-    /// <exception cref="IOException">Something already exists at the path.</exception>
+    /// <exception cref="SecretFileExistsException">Something already exists at the path.</exception>
+    /// <exception cref="IOException">The file could not be written; no partial file is left.</exception>
     public static void WriteNew(string path, string content)
     {
         string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
@@ -63,7 +64,33 @@ internal static class SecretFiles
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
 
-        using FileStream stream = new(path, options);
-        stream.Write(new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content));
+        FileStream stream;
+        try
+        {
+            stream = new(path, options);
+        }
+        catch (IOException ex) when (File.Exists(path) || Directory.Exists(path))
+        {
+            throw new SecretFileExistsException(path, ex);
+        }
+
+        bool written = false;
+        try
+        {
+            using (stream)
+            {
+                stream.Write(new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content));
+            }
+
+            written = true;
+        }
+        finally
+        {
+            if (!written)
+            {
+                // Do not leave a partial secret behind.
+                File.Delete(path);
+            }
+        }
     }
 }

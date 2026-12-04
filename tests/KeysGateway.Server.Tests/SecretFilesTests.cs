@@ -50,7 +50,7 @@ public sealed class SecretFilesTests : IDisposable
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(Path.Combine(dir, "a")));
         }
 
-        Assert.Throws<IOException>(() => SecretFiles.WriteNew(path, "other"));
+        Assert.Throws<SecretFileExistsException>(() => SecretFiles.WriteNew(path, "other"));
         Assert.Equal("value", File.ReadAllText(path));
     }
 

@@ -152,6 +152,16 @@ public sealed class CredentialCommandsTests : IDisposable
     }
 
     [Fact]
+    public void Kmip_credential_without_a_username_prints_the_usage()
+    {
+        (int? exit, string output, string error) = Run([], "kmip-credential", "create", "--pepper-file", "x");
+
+        Assert.Equal(CredentialCommands.Usage, exit);
+        Assert.Empty(output);
+        Assert.Contains("kmip-credential create <username>", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void A_missing_pepper_file_is_a_usage_error_naming_the_file()
     {
         string path = Path.Combine(TempDirectory(), "absent");

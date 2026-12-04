@@ -5,6 +5,7 @@ internal static class CommandLines
 {
     public const string AdminCheck = "admin check"; // fixed text: a command line
     public const string AdminHelp = "admin help"; // fixed text: a command line
+    public const string KmipCredentialCreate = "kmip-credential create <username> [<pepper-variable>] [--pepper-file <file>]"; // fixed text: a command line
     public const string PepperCreate = "pepper create"; // fixed text: a command line
     public const string TokenCreate = "token create"; // fixed text: a command line
 }

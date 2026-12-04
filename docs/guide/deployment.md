@@ -265,18 +265,20 @@ TokenHash (put this in the configuration):                <token-hash>
 ```
 
 Put `<token-hash>` into `Vault:Tokens:<n>:TokenHash`. Give the token to the client. `<pepper-variable>` is needed only
-if the pepper is in a variable other than `KEYSGATEWAY_TOKEN_PEPPER`.
+if the pepper is in a variable other than `KEYSGATEWAY_TOKEN_PEPPER`. If the gateway reads the pepper from a file, read it
+from the same file: `KeysGateway.Server token create --pepper-file <path-to-pepper>`.
 
 **KMIP client-rule credentials** (optional, for clients that always send a KMIP header credential):
 
 ```sh
-KeysGateway.Server kmip-credential create <username> [<pepper-variable>]
+KeysGateway.Server kmip-credential create <username> [<pepper-variable>] [--pepper-file <path-to-pepper>]
 ```
 
 It prints `CredentialUsername`, the password (once) and `CredentialPasswordHash`. Put the user name and the hash into
 the client rule, and give the password to the client. The hash uses the pepper in
+the file named by `Kmip:CredentialPepperFile` if that is set, otherwise in the variable named by
 `Kmip:CredentialPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`), so create it with the same pepper the
-server will use.
+server will use. `Kmip:CredentialPepperFile` is independent of `Vault:TokenPepperFile`: set both to the same file.
 
 On Windows PowerShell, set the variable with `$env:KEYSGATEWAY_TOKEN_PEPPER = '<pepper>'`.
 
@@ -332,8 +334,11 @@ icacls $dir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Adm
 ```
 
 Create the file after the directory ACL is set, so it inherits it. Then set `"Vault": { "TokenPepperFile": "C:\\ProgramData\\KeysGateway\\secrets\\token-pepper" }`
-in `appsettings.json` (or pass `--KeysGateway:Vault:TokenPepperFile=...` in the service's command line) and start the
-service with `sc.exe start KeysGateway`. These Windows commands have not yet been verified on a running service.
+in `appsettings.json`, and the same file for `"Kmip": { "CredentialPepperFile": ... }` if a client rule has a credential
+(the two settings do not share a default, so set both). Instead of `appsettings.json` you can pass
+`--KeysGateway:Vault:TokenPepperFile=...` and `--KeysGateway:Kmip:CredentialPepperFile=...` in the service's command
+line. Start the service with `sc.exe start KeysGateway`. The `admin`, `token create` and `kmip-credential create`
+commands run in a console need the same settings (or `--pepper-file`). These Windows commands have not yet been verified on a running service.
 
 Other environment variables (for example cloud credentials) can still be given to the service through its
 `Environment` registry value, but do not put secrets there.
@@ -369,10 +374,12 @@ readable by `root` only:
 
 ```sh
 sudo install -d -m 0700 /etc/keysgateway/secrets
-sudo KeysGateway.Server pepper create --out /etc/keysgateway/secrets/token-pepper
+sudo /opt/keysgateway/KeysGateway.Server pepper create --out /etc/keysgateway/secrets/token-pepper
 ```
 
-The unit below uses `LoadCredential=` and passes the path with `--KeysGateway:Vault:TokenPepperFile`. The `LoadCredential`
+The unit below uses `LoadCredential=` and passes the path with `--KeysGateway:Vault:TokenPepperFile` and
+`--KeysGateway:Kmip:CredentialPepperFile` (the KMIP one is needed only if a client rule has a credential; the two
+settings do not share a default). The `LoadCredential`
 setup has not yet been verified on a running service.
 
 Alternatively, keep the pepper in an environment file (`/etc/keysgateway/keysgateway.env`, mode 0600, owned by `root`) and
@@ -396,7 +403,7 @@ User=keysgateway
 Group=keysgateway
 WorkingDirectory=/etc/keysgateway
 LoadCredential=token-pepper:/etc/keysgateway/secrets/token-pepper
-ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=%d/token-pepper
+ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=%d/token-pepper --KeysGateway:Kmip:CredentialPepperFile=%d/token-pepper
 Restart=on-failure
 NoNewPrivileges=true
 
@@ -406,7 +413,10 @@ WantedBy=multi-user.target
 
 systemd reads the credential file as root before it starts the process, so the file can stay readable by root only. With
 the environment file instead, replace `LoadCredential=` by `EnvironmentFile=/etc/keysgateway/keysgateway.env` and drop
-the `--KeysGateway:Vault:TokenPepperFile` argument. Start the service and follow its log:
+the two `--KeysGateway:...PepperFile` arguments. `admin` commands run outside the unit do not get the credential, so
+run them as root with the file's real path:
+`sudo /opt/keysgateway/KeysGateway.Server admin <command> --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=/etc/keysgateway/secrets/token-pepper --KeysGateway:Kmip:CredentialPepperFile=/etc/keysgateway/secrets/token-pepper`
+(see [Command-line reference](cli.md#admin)). This has not yet been verified on a running service. Start the service and follow its log:
 
 ```sh
 sudo systemctl daemon-reload

@@ -69,6 +69,10 @@ Configuration files hold no secrets. They hold only hashes, file paths and the n
 | AWS credentials | The AWS SDK default credential chain: environment variables, shared profile, web identity (IRSA), ECS task role, EC2 instance profile. There are no AWS key settings. |
 | Azure credentials | A managed identity, workload identity or client certificate (`AzureCredential`). Client secrets are not supported. Workload identity reads its settings from the environment variables the Azure SDK defines (for example `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE`) unless `ClientId` and `TenantId` are set. |
 
+`Vault:TokenPepperFile` and `Kmip:CredentialPepperFile` are independent: neither is a default for the other. Setting
+only `Vault:TokenPepperFile` leaves the KMIP credential pepper to `Kmip:CredentialPepperEnvironmentVariable`, so if a
+client rule has a credential, point both settings at the same file.
+
 A pepper file is preferable to an environment variable: the file can be given to the service alone (see
 [Deployment](deployment.md)), while the environment of a service is visible to more accounts than its files. Keep the
 file in a directory only the service account and administrators can read; a relative path resolves against the content
