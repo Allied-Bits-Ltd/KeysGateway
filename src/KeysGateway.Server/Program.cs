@@ -23,27 +23,76 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 //   KeysGateway.Server pepper create   create a random token pepper (base64) for KEYSGATEWAY_TOKEN_PEPPER
 //   KeysGateway.Server kmip-credential create <username>   create a password for a KMIP client rule credential
 //   KeysGateway.Server admin <backup|check|rebuild-metadata> ...   offline administration (admin help)
+//   KeysGateway.Server config validate   check the configuration offline, as the server does at start-up
+//   KeysGateway.Server config init --out <file> ...   write a starter configuration (config help)
 // The language of the messages is set first, so that every message, including configuration errors, uses it.
 LocalizationConfiguration language = GatewayLocalization.ReadSettings(args);
 string? localizationWarning = GatewayLocalization.Warning(GatewayLocalization.Apply(language.Culture, language.LocalizeProtocolMessages), language.Culture);
 
-if (args.Length >= 1 && args[0] == "admin")
+// Host options (--contentRoot, --environment, --Section:Key overrides) configure the host; the rest is the command.
+static (List<string> HostArgs, List<string> CommandArgs) SplitHostOptions(string[] all, int first)
 {
-    // Host options (--contentRoot, --environment, --Section:Key overrides) configure the host; the rest is the command.
     List<string> hostArgs = [];
-    List<string> adminArgs = [];
-    int next = 1;
-    while (next < args.Length)
+    List<string> commandArgs = [];
+    int next = first;
+    while (next < all.Length)
     {
-        string arg = args[next++];
+        string arg = all[next++];
         bool hostOption = arg.StartsWith("--", StringComparison.Ordinal)
             && (arg.Contains(':', StringComparison.Ordinal) || arg is "--contentRoot" or "--environment" or "--applicationName");
-        (hostOption ? hostArgs : adminArgs).Add(arg);
-        if (hostOption && next < args.Length)
+        (hostOption ? hostArgs : commandArgs).Add(arg);
+        if (hostOption && next < all.Length)
         {
-            hostArgs.Add(args[next++]);
+            hostArgs.Add(all[next++]);
         }
     }
+
+    return (hostArgs, commandArgs);
+}
+
+if (args.Length >= 1 && args[0] == "config")
+{
+    if (localizationWarning is not null)
+    {
+        Console.Error.WriteLine(localizationWarning);
+    }
+
+    if (args.Length >= 2 && args[1] == "init")
+    {
+        return ConfigCommands.Init(args[2..], Console.Out, Console.Error);
+    }
+
+    (List<string> configHostArgs, List<string> configArgs) = SplitHostOptions(args, 2);
+    if (args.Length < 2 || args[1] != "validate")
+    {
+        return ConfigCommands.Other(args[1..], Console.Out, Console.Error);
+    }
+
+    if (configArgs.Count > 0)
+    {
+        Console.Error.WriteLine(ServerMessages.ConfigValidateUnexpectedArgument.Filled(CommandLines.ConfigValidate, configArgs[0]));
+        return ConfigCommands.Usage;
+    }
+
+    HostApplicationBuilder validateHost = Host.CreateApplicationBuilder(configHostArgs.ToArray());
+    GatewayConfiguration validateConfig = new();
+    try
+    {
+        validateHost.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(validateConfig);
+    }
+    catch (InvalidOperationException ex)
+    {
+        Console.Error.WriteLine(ServerMessages.ConfigProblem.Filled(GatewayConfiguration.SectionName, ex.Message));
+        return ConfigCommands.Invalid;
+    }
+
+    ConfigurationPaths.Resolve(validateConfig, validateHost.Environment.ContentRootPath);
+    return ConfigCommands.Validate(validateConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error);
+}
+
+if (args.Length >= 1 && args[0] == "admin")
+{
+    (List<string> hostArgs, List<string> adminArgs) = SplitHostOptions(args, 1);
 
     HostApplicationBuilder adminHost = Host.CreateApplicationBuilder(hostArgs.ToArray());
     adminHost.Logging.ClearProviders();

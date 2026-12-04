@@ -530,6 +530,21 @@ responses named in client certificates.
 
 ## First start
 
+**Prepare the configuration.** `config init` writes a starter `appsettings.json` from non-secret inputs (backend,
+region or key, data directory, certificate paths, pepper file), and `config validate` checks it offline, without
+opening a database or contacting a cloud service. For example, for the AWS backend:
+
+```text
+KeysGateway.Server config init --out /etc/keysgateway/appsettings.json --backend aws --aws-region <region> --aws-kms-key <key-arn> \
+  --data-dir /var/lib/keysgateway --server-cert /etc/keysgateway/server.pem --server-key /etc/keysgateway/server.key \
+  --client-ca /etc/keysgateway/client-ca.pem --pepper-file /etc/keysgateway/token-pepper
+KeysGateway.Server config validate --contentRoot /etc/keysgateway
+```
+
+Add the KMIP client rules and the Vault tokens to the file, and run `config validate` again; it exits with 0 when the
+configuration is valid and with 1 and a list of problems when it is not. See [config init](cli.md#config-init) and
+[config validate](cli.md#config-validate).
+
 1. **Validation.** The server checks the whole configuration and prints every problem at once, then exits with code
    1. Nothing listens until the configuration is valid. See [Start-up errors](configuration.md#start-up-errors).
 2. **Databases.** It opens the SQLite databases and creates missing ones. In Production mode, creating a new, empty

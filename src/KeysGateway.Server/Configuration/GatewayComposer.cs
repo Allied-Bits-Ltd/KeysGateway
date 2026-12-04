@@ -28,8 +28,120 @@ internal static class GatewayComposer
     private const string Kmip = nameof(GatewayConfiguration.Kmip);
     private const string Vault = nameof(GatewayConfiguration.Vault);
 
+    /// <summary>
+    /// Checks everything about the configuration that needs no store, database or network: required settings, types,
+    /// namespaces, mounts, rules, ports, the certificate, CA and pepper files (read, never created), and the Production
+    /// mode rules. Nothing is created or opened. <see cref="BuildAsync"/> runs it first, so that it is the one source of
+    /// these checks.
+    /// </summary>
+    /// <param name="config">The configuration.</param>
+    /// <param name="environment">Environment variable lookup.</param>
+    /// <returns>Every problem found; empty if the configuration passes.</returns>
+    public static IReadOnlyList<string> Validate(GatewayConfiguration config, Func<string, string?> environment)
+    {
+        List<string> errors = [];
+        List<IDisposable> disposables = [];
+        bool production = config.IsProduction;
+        try
+        {
+            foreach ((string name, MetadataStoreConfiguration store) in config.MetadataStores)
+            {
+                ValidateMetadataStore(name, store, production, errors);
+            }
+
+            foreach ((string name, BackendConfiguration backend) in config.Backends)
+            {
+                BackendFactory.Validate(name, backend, production, environment, errors);
+            }
+
+            HashSet<NamespaceId> known = [];
+            foreach ((string id, NamespaceConfiguration ns) in config.Namespaces)
+            {
+                if (TryReadNamespace(id, ns, config, errors, out NamespaceId nsId, out _))
+                {
+                    known.Add(nsId);
+                }
+            }
+
+            List<string> warnings = [];
+            if (config.Kmip.Enabled)
+            {
+                BuildKmip(config.Kmip, known, environment, errors, warnings, disposables);
+            }
+
+            if (config.Vault.Enabled)
+            {
+                BuildVault(config.Vault, known, production, environment, errors, warnings, disposables);
+            }
+
+            if (config.RateLimit.PermitsPerSecond < 0 || (config.RateLimit.PermitsPerSecond > 0 && config.RateLimit.Burst < config.RateLimit.PermitsPerSecond))
+            {
+                errors.Add(ServerMessages.ConfigInvalidRateLimit.Filled(nameof(config.RateLimit), nameof(config.RateLimit.PermitsPerSecond), nameof(config.RateLimit.Burst)));
+            }
+
+            if (config.Cache.PlaintextTtl < TimeSpan.Zero || config.Cache.PlaintextTtl > KeysGateway.Core.Storage.PlaintextCache.MaxTtl)
+            {
+                errors.Add(ServerMessages.ConfigInvalidPlaintextTtl.Filled(nameof(config.Cache), nameof(config.Cache.PlaintextTtl)));
+            }
+
+            if (config.ReconcileInterval < TimeSpan.FromSeconds(10) || config.ReconcileInterval > TimeSpan.FromDays(1))
+            {
+                errors.Add(ServerMessages.ConfigInvalidReconcileInterval.Filled(nameof(config.ReconcileInterval)));
+            }
+
+            if (config.Health.Interval < TimeSpan.FromSeconds(5) || config.Health.Interval > TimeSpan.FromHours(1))
+            {
+                errors.Add(ServerMessages.ConfigInvalidHealthInterval.Filled(nameof(config.Health), nameof(config.Health.Interval)));
+            }
+
+            if (!string.IsNullOrEmpty(config.Health.Url))
+            {
+                if (!Uri.TryCreate(config.Health.Url, UriKind.Absolute, out Uri? healthUrl) || healthUrl.Scheme != Uri.UriSchemeHttp || EndpointAddress.Parse(healthUrl.Host) is null)
+                {
+                    errors.Add(ServerMessages.ConfigInvalidHealthUrl.Filled(nameof(config.Health), nameof(config.Health.Url)));
+                }
+                else if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? vaultUrl) && vaultUrl.Port == healthUrl.Port)
+                {
+                    errors.Add(ServerMessages.ConfigHealthPortConflict.Filled(nameof(config.Health), nameof(config.Health.Url)));
+                }
+            }
+
+            if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? listen) && EndpointAddress.Parse(listen.Host) is null)
+            {
+                errors.Add(ServerMessages.ConfigInvalidVaultHost.Filled(nameof(config.Vault), nameof(config.Vault.Url)));
+            }
+
+            // Only the SQLite material stores that are valid so far are backed up.
+            HashSet<string> backupDirectories = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            foreach ((string name, BackendConfiguration backend) in config.Backends)
+            {
+                MaterialStoreConfiguration store = backend.Store;
+                if (store.Type == "SqliteMaterial" && store.AcknowledgeSingleCopy && !string.IsNullOrWhiteSpace(store.Path) && !string.IsNullOrWhiteSpace(store.BackupDirectory)
+                    && !backupDirectories.Add(Path.GetFullPath(store.BackupDirectory)))
+                {
+                    errors.Add(ServerMessages.ConfigSharedBackupDirectory.Filled(Setting("Backends", name), nameof(MaterialStoreConfiguration.BackupDirectory)));
+                }
+            }
+        }
+        finally
+        {
+            foreach (IDisposable d in disposables)
+            {
+                d.Dispose();
+            }
+        }
+
+        return errors;
+    }
+
     public static async Task<GatewayRuntime> BuildAsync(GatewayConfiguration config, Func<string, string?> environment, CancellationToken ct, bool checkHealth = true)
     {
+        IReadOnlyList<string> invalid = Validate(config, environment);
+        if (invalid.Count > 0)
+        {
+            throw new GatewayConfigurationException(invalid);
+        }
+
         List<string> errors = [];
         List<IDisposable> disposables = [];
         bool production = config.IsProduction;
@@ -38,40 +150,26 @@ internal static class GatewayComposer
         List<(string Setting, string Path)> created = [];
         foreach ((string name, MetadataStoreConfiguration store) in config.MetadataStores)
         {
-            switch (store.Type)
+            if (store.Type == "InMemory")
             {
-                case "InMemory":
-                    if (production)
-                    {
-                        errors.Add(ServerMessages.ConfigInMemoryMetadataStore.Filled(Setting("MetadataStores", name)));
-                    }
+                metadataStores[name] = new InMemoryMetadataStore();
+                continue;
+            }
 
-                    metadataStores[name] = new InMemoryMetadataStore();
-                    break;
-                case "Sqlite" when !string.IsNullOrWhiteSpace(store.Path):
-                    try
-                    {
-                        if (!File.Exists(Path.GetFullPath(store.Path)))
-                        {
-                            created.Add((Setting("MetadataStores", name), store.Path));
-                        }
+            try // Sqlite: Validate refused the other types and a missing path
+            {
+                if (!File.Exists(Path.GetFullPath(store.Path!)))
+                {
+                    created.Add((Setting("MetadataStores", name), store.Path!));
+                }
 
-                        SqliteMetadataStore sqlite = await SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = store.Path }, ct).ConfigureAwait(false);
-                        disposables.Add(sqlite);
-                        metadataStores[name] = sqlite;
-                    }
-                    catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
-                    {
-                        errors.Add(ServerMessages.ConfigCannotOpenSqlite.Filled(Setting("MetadataStores", name), ex.Message));
-                    }
-
-                    break;
-                case "Sqlite":
-                    errors.Add(ServerMessages.ConfigOptionRequired.Filled(Setting("MetadataStores", name), nameof(store.Path)));
-                    break;
-                default:
-                    errors.Add(ServerMessages.ConfigUnknownType.Filled(Setting("MetadataStores", name), store.Type));
-                    break;
+                SqliteMetadataStore sqlite = await SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = store.Path! }, ct).ConfigureAwait(false);
+                disposables.Add(sqlite);
+                metadataStores[name] = sqlite;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                errors.Add(ServerMessages.ConfigCannotOpenSqlite.Filled(Setting("MetadataStores", name), ex.Message));
             }
         }
 
@@ -94,45 +192,13 @@ internal static class GatewayComposer
         List<GatewayNamespace> namespaces = [];
         foreach ((string id, NamespaceConfiguration ns) in config.Namespaces)
         {
-            if (!NamespaceId.TryParse(id, out NamespaceId nsId))
+            // Validate accepted the namespace; a backend or store that failed to open has been reported.
+            if (TryReadNamespace(id, ns, config, errors, out NamespaceId nsId, out NamespaceOptions? options)
+                && backends.TryGetValue(ns.Backend, out (IMaterialStore Store, IKeyProtector Protector) backend)
+                && metadataStores.TryGetValue(ns.MetadataStore, out IMetadataStore? meta))
             {
-                errors.Add(ServerMessages.ConfigInvalidNamespaceId.Filled(Setting("Namespaces", id)));
-                continue;
+                namespaces.Add(new GatewayNamespace(nsId, meta, backend.Store, backend.Protector, options!));
             }
-
-            if (!backends.TryGetValue(ns.Backend, out (IMaterialStore Store, IKeyProtector Protector) backend))
-            {
-                errors.Add(ServerMessages.ConfigUnknownBackend.Filled(Setting("Namespaces", id), ns.Backend));
-                continue;
-            }
-
-            if (!metadataStores.TryGetValue(ns.MetadataStore, out IMetadataStore? meta))
-            {
-                errors.Add(ServerMessages.ConfigUnknownMetadataStore.Filled(Setting("Namespaces", id), ns.MetadataStore));
-                continue;
-            }
-
-            DestroyPolicy? policy = ParseDestroyPolicy(ns.DestroyPolicy, Setting("Namespaces", id, nameof(ns.DestroyPolicy)), errors);
-            if (policy is null)
-            {
-                continue;
-            }
-
-            string? rootKeyCheck = string.IsNullOrWhiteSpace(ns.RootKeyCheck) ? null : ns.RootKeyCheck.Trim();
-            if (rootKeyCheck is not null
-                && (rootKeyCheck.Length != KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength || !rootKeyCheck.All(c => char.IsAsciiHexDigitLower(c) || char.IsAsciiDigit(c))))
-            {
-                errors.Add(ServerMessages.ConfigInvalidRootKeyCheck.Filled(Setting("Namespaces", id, nameof(ns.RootKeyCheck)), KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength, CommandLines.AdminCheck));
-                continue;
-            }
-
-            namespaces.Add(new GatewayNamespace(nsId, meta, backend.Store, backend.Protector, new NamespaceOptions
-            {
-                AllowDestroy = ns.AllowDestroy,
-                DestroyPolicy = policy,
-                AllowGetWhenDeactivated = ns.AllowGetWhenDeactivated,
-                RootKeyCheck = rootKeyCheck,
-            }));
         }
 
         HashSet<NamespaceId> known = [.. namespaces.Select(n => n.Id)];
@@ -140,65 +206,25 @@ internal static class GatewayComposer
         KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, known, environment, errors, warnings, disposables) : null;
         (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, known, production, environment, errors, warnings, disposables) : (null, null);
 
+        // The limits were validated.
         KeysGateway.Core.Diagnostics.PrincipalRateLimiter? rateLimiter = null;
-        if (config.RateLimit.PermitsPerSecond < 0 || (config.RateLimit.PermitsPerSecond > 0 && config.RateLimit.Burst < config.RateLimit.PermitsPerSecond))
-        {
-            errors.Add(ServerMessages.ConfigInvalidRateLimit.Filled(nameof(config.RateLimit), nameof(config.RateLimit.PermitsPerSecond), nameof(config.RateLimit.Burst)));
-        }
-        else if (config.RateLimit.PermitsPerSecond > 0)
+        if (config.RateLimit.PermitsPerSecond > 0)
         {
             rateLimiter = new KeysGateway.Core.Diagnostics.PrincipalRateLimiter(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst);
             disposables.Add(rateLimiter);
         }
 
         KeysGateway.Core.Storage.PlaintextCache? plaintextCache = null;
-        if (config.Cache.PlaintextTtl < TimeSpan.Zero || config.Cache.PlaintextTtl > KeysGateway.Core.Storage.PlaintextCache.MaxTtl)
-        {
-            errors.Add(ServerMessages.ConfigInvalidPlaintextTtl.Filled(nameof(config.Cache), nameof(config.Cache.PlaintextTtl)));
-        }
-        else if (config.Cache.PlaintextTtl > TimeSpan.Zero)
+        if (config.Cache.PlaintextTtl > TimeSpan.Zero)
         {
             plaintextCache = new KeysGateway.Core.Storage.PlaintextCache(config.Cache.PlaintextTtl, TimeProvider.System);
             disposables.Add(plaintextCache);
-        }
-
-        if (config.ReconcileInterval < TimeSpan.FromSeconds(10) || config.ReconcileInterval > TimeSpan.FromDays(1))
-        {
-            errors.Add(ServerMessages.ConfigInvalidReconcileInterval.Filled(nameof(config.ReconcileInterval)));
-        }
-
-        if (config.Health.Interval < TimeSpan.FromSeconds(5) || config.Health.Interval > TimeSpan.FromHours(1))
-        {
-            errors.Add(ServerMessages.ConfigInvalidHealthInterval.Filled(nameof(config.Health), nameof(config.Health.Interval)));
-        }
-
-        if (!string.IsNullOrEmpty(config.Health.Url))
-        {
-            if (!Uri.TryCreate(config.Health.Url, UriKind.Absolute, out Uri? healthUrl) || healthUrl.Scheme != Uri.UriSchemeHttp || EndpointAddress.Parse(healthUrl.Host) is null)
-            {
-                errors.Add(ServerMessages.ConfigInvalidHealthUrl.Filled(nameof(config.Health), nameof(config.Health.Url)));
-            }
-            else if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? vaultUrl) && vaultUrl.Port == healthUrl.Port)
-            {
-                errors.Add(ServerMessages.ConfigHealthPortConflict.Filled(nameof(config.Health), nameof(config.Health.Url)));
-            }
-        }
-
-        if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? listen) && EndpointAddress.Parse(listen.Host) is null)
-        {
-            errors.Add(ServerMessages.ConfigInvalidVaultHost.Filled(nameof(config.Vault), nameof(config.Vault.Url)));
         }
 
         if (production)
         {
             // A new, empty database in Production usually means a volume that is not mounted or a mistyped path.
             warnings.AddRange(created.Select(c => ServerMessages.WarningNewSqliteDatabase.Filled(c.Setting, c.Path)));
-        }
-
-        HashSet<string> backupDirectories = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        foreach (SqliteMaterialBackup backup in backups.Where(b => !backupDirectories.Add(Path.GetFullPath(b.Directory))))
-        {
-            errors.Add(ServerMessages.ConfigSharedBackupDirectory.Filled(Setting("Backends", backup.Backend), nameof(MaterialStoreConfiguration.BackupDirectory)));
         }
 
         if (plaintextCache is not null)
@@ -312,6 +338,76 @@ internal static class GatewayComposer
     /// <param name="parts">The section names, entry names and option names.</param>
     /// <returns>The path.</returns>
     internal static string Setting(params string[] parts) => string.Join(':', parts);
+
+    private static void ValidateMetadataStore(string name, MetadataStoreConfiguration store, bool production, List<string> errors)
+    {
+        switch (store.Type)
+        {
+            case "InMemory":
+                if (production)
+                {
+                    errors.Add(ServerMessages.ConfigInMemoryMetadataStore.Filled(Setting("MetadataStores", name)));
+                }
+
+                break;
+            case "Sqlite":
+                if (string.IsNullOrWhiteSpace(store.Path))
+                {
+                    errors.Add(ServerMessages.ConfigOptionRequired.Filled(Setting("MetadataStores", name), nameof(store.Path)));
+                }
+
+                break;
+            default:
+                errors.Add(ServerMessages.ConfigUnknownType.Filled(Setting("MetadataStores", name), store.Type));
+                break;
+        }
+    }
+
+    // A namespace refers to a backend and a metadata store that exist in the configuration; its options are valid.
+    private static bool TryReadNamespace(string id, NamespaceConfiguration ns, GatewayConfiguration config, List<string> errors, out NamespaceId nsId, out NamespaceOptions? options)
+    {
+        options = null;
+        if (!NamespaceId.TryParse(id, out nsId))
+        {
+            errors.Add(ServerMessages.ConfigInvalidNamespaceId.Filled(Setting("Namespaces", id)));
+            return false;
+        }
+
+        if (!config.Backends.ContainsKey(ns.Backend))
+        {
+            errors.Add(ServerMessages.ConfigUnknownBackend.Filled(Setting("Namespaces", id), ns.Backend));
+            return false;
+        }
+
+        if (!config.MetadataStores.ContainsKey(ns.MetadataStore))
+        {
+            errors.Add(ServerMessages.ConfigUnknownMetadataStore.Filled(Setting("Namespaces", id), ns.MetadataStore));
+            return false;
+        }
+
+        DestroyPolicy? policy = ParseDestroyPolicy(ns.DestroyPolicy, Setting("Namespaces", id, nameof(ns.DestroyPolicy)), errors);
+        if (policy is null)
+        {
+            return false;
+        }
+
+        string? rootKeyCheck = string.IsNullOrWhiteSpace(ns.RootKeyCheck) ? null : ns.RootKeyCheck.Trim();
+        if (rootKeyCheck is not null
+            && (rootKeyCheck.Length != KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength || !rootKeyCheck.All(c => char.IsAsciiHexDigitLower(c) || char.IsAsciiDigit(c))))
+        {
+            errors.Add(ServerMessages.ConfigInvalidRootKeyCheck.Filled(Setting("Namespaces", id, nameof(ns.RootKeyCheck)), KeysGateway.Core.Protection.NamespaceKeys.CheckValueLength, CommandLines.AdminCheck));
+            return false;
+        }
+
+        options = new NamespaceOptions
+        {
+            AllowDestroy = ns.AllowDestroy,
+            DestroyPolicy = policy,
+            AllowGetWhenDeactivated = ns.AllowGetWhenDeactivated,
+            RootKeyCheck = rootKeyCheck,
+        };
+        return true;
+    }
 
     private static DestroyPolicy? ParseDestroyPolicy(DestroyPolicyConfiguration c, string where, List<string> errors)
     {

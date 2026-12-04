@@ -9,6 +9,8 @@ entry point is `dotnet /app/KeysGateway.Server.dll`, so the same arguments follo
 | `KeysGateway.Server pepper create [--out <file>]` | create a random token pepper, printed or written to a new owner-only file |
 | `KeysGateway.Server token create` | create a Vault token and its hash |
 | `KeysGateway.Server kmip-credential create <username>` | create a password and hash for a KMIP header credential |
+| `KeysGateway.Server config init --out <file> ...` | write a starter configuration from non-secret inputs |
+| `KeysGateway.Server config validate` | check the configuration offline, as the server does at start-up |
 | `KeysGateway.Server admin <command>` | offline administration: `backup`, `check`, `rebuild-metadata`, `help` |
 
 All examples use placeholders. Never paste real tokens, peppers or keys into shell history or tickets.
@@ -147,6 +149,70 @@ and password. See [clients.md](clients.md#username-and-password-header-credentia
 | 2 | the pepper variable is not set, not valid base64, or shorter than 32 bytes; nothing is printed on standard output |
 | 2 | the pepper variable is not set: `Set <variable> to the base64 pepper first (see 'pepper create').` |
 | 2 | with `--pepper-file`: the file cannot be read, is empty, is not valid base64, or holds fewer than 32 bytes |
+
+## config init
+
+```text
+KeysGateway.Server config init --out <file> --backend <backend> --data-dir <dir> [options]
+```
+
+Writes a starter `appsettings.json` from non-secret inputs. The file holds no secret: certificates, keys and the pepper
+are named by path, and the Vault tokens and KMIP client rules are left empty for you to add. It starts with `//`
+comments that point to `appsettings.example.json`. The command needs no existing configuration and never connects to
+anything. The file is created exclusively (the rules of `pepper create --out`): an existing file is never
+overwritten unless you give `--force`, which replaces it atomically. Installers rely on this and never pass `--force`.
+
+| Option | Meaning |
+|---|---|
+| `--out <file>` | the file to write (required) |
+| `--backend <backend>` | `aws`, `azure`, `sqlite-aws`, `sqlite-azure` or `development` (required). `aws` and `azure` keep the material in Secrets Manager or Key Vault secrets; `sqlite-aws` and `sqlite-azure` keep it in a local SQLite database and use KMS or Key Vault only as the KEK; `development` uses the development protector |
+| `--mode Production\|Development` | default `Production`; `development` implies `Development`, and combining it with `--mode Production` is a usage error |
+| `--data-dir <dir>` | the directory of the databases (required): `meta.db` is the metadata store, and the SQLite backends add `material.db` and `backups` |
+| `--namespace <id>` | the namespace to create; default `default` |
+| `--aws-region <region>`, `--aws-kms-key <key>` | required for `aws` and `sqlite-aws`; the key is an ARN, id or alias |
+| `--aws-prefix <prefix>` | the name prefix of the Secrets Manager records; default `keysgateway` |
+| `--azure-key-id <uri>` | the Key Vault key URI, required for `azure` and `sqlite-azure` |
+| `--azure-secrets-vault <uri>` | the Key Vault that holds the secrets, required for `azure` |
+| `--azure-credential <kind>` | `ManagedIdentity` (default) or `ClientCertificate` |
+| `--azure-tenant-id <id>`, `--azure-client-id <id>`, `--azure-certificate <file>` | required for `ClientCertificate`; `--azure-client-id` also selects a user-assigned managed identity |
+| `--acknowledge-single-copy` | required for `sqlite-aws`, `sqlite-azure` and `development`: you accept that the local database is the only copy of the keys. Without it the command fails and explains why |
+| `--kmip-port <n>` or `--no-kmip` | the KMIP port (default 5696), or disable the endpoint |
+| `--vault-port <n>` or `--no-vault` | the Vault API port (default 8200), or disable it. A mount `tde` with the policy `WriteOnce` is written for the namespace |
+| `--health-port <n>` or `--no-health` | the plain-HTTP probe port on 127.0.0.1 (default 8201), or disable the health endpoints |
+| `--server-cert <file>`, `--server-key <file>` | the PEM server certificate and key, used by KMIP and the Vault API |
+| `--client-ca <file>` | a PEM file of trusted client CAs; repeat it for more |
+| `--pepper-file <file>` | sets both `Vault:TokenPepperFile` and `Kmip:CredentialPepperFile`; only the name is written, the file is not read |
+| `--log-file <file>` | sets `Logging:File:Path` |
+| `--force` | replace an existing `--out` file |
+
+A setting that is left out (for example `--server-cert`) is simply missing from the file, and `config validate` reports
+it. The `development` backend needs the environment variable `KEYSGATEWAY_DEVELOPMENT_KEY` (a base64 key of 32 random
+bytes) when the gateway starts; the command says so, and `config validate` reports its absence as the server does.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the file was written |
+| 2 | usage error: an unknown option, a missing or repeated option or value, a missing backend option, a development backend in Production mode, a missing `--acknowledge-single-copy`, or an existing file without `--force`; nothing is written |
+
+## config validate
+
+```text
+KeysGateway.Server config validate [--contentRoot <dir>] [--environment <name>] [--KeysGateway:<key> <value>]...
+```
+
+Reads the configuration as the server does (see [Configuration and environment](#configuration-and-environment);
+relative paths resolve against the content root) and runs every check of the server's start-up that needs no database,
+store or network: required settings, types, namespaces, mounts, rules, ports, the Production mode rules, and that the
+certificate, key, CA and pepper files (or variables) can be read. It prints every problem and nothing else is touched:
+no database or backup directory is created, and no cloud service is contacted. It does not check that the backends are
+reachable or safe; the server does that when it starts (see [Start-up checks](configuration.md#start-up-checks-of-the-backends)).
+The `Logging` section is not part of the gateway configuration and is ignored.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the configuration is valid; the command prints `The configuration is valid.` |
+| 1 | the configuration has problems; all of them are printed on standard error |
+| 2 | usage error, for example an argument that is not a host option |
 
 ## admin
 

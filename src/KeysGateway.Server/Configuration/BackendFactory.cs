@@ -20,6 +20,40 @@ namespace KeysGateway.Server.Configuration;
 /// </summary>
 internal static class BackendFactory
 {
+    /// <summary>
+    /// Checks a backend without opening or contacting anything: required settings, types, production rules, the Azure
+    /// credential settings and the development key. <see cref="BuildAsync"/> assumes that this found no problem.
+    /// </summary>
+    /// <param name="name">The backend name.</param>
+    /// <param name="backend">The backend configuration.</param>
+    /// <param name="production">Whether the gateway runs in Production mode.</param>
+    /// <param name="environment">Environment variable lookup.</param>
+    /// <param name="errors">Receives the problems.</param>
+    public static void Validate(string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors)
+    {
+        string where = "Backends:" + name;
+        if (backend.Store.Type == "AzureKeyVaultSecrets" || backend.Protector.Type == "AzureKeyVaultKey")
+        {
+            AzureCredentialConfiguration c = backend.AzureCredential;
+            if (production && !AzureCredentialFactory.IsProductionAllowed(c.Kind))
+            {
+                errors.Add(ServerMessages.ConfigAzureCredentialDevelopmentOnly.Filled(where, c.Kind));
+            }
+
+            try
+            {
+                _ = AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException)
+            {
+                errors.Add(ServerMessages.ConfigProblem.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.AzureCredential)), ex.Message));
+            }
+        }
+
+        ValidateStore(where, backend.Store, production, errors);
+        ValidateProtector(where, backend.Protector, production, environment, errors);
+    }
+
     public static async Task<(IMaterialStore? Store, IKeyProtector? Protector)> BuildAsync(
         string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, CancellationToken ct)
     {
@@ -27,26 +61,16 @@ internal static class BackendFactory
         TokenCredential? azureCredential = null;
         TokenCredential AzureCredential()
         {
-            if (azureCredential is null)
-            {
-                AzureCredentialConfiguration c = backend.AzureCredential;
-                if (production && !AzureCredentialFactory.IsProductionAllowed(c.Kind))
-                {
-                    errors.Add(ServerMessages.ConfigAzureCredentialDevelopmentOnly.Filled(where, c.Kind));
-                }
-
-                azureCredential = AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath);
-            }
-
-            return azureCredential;
+            AzureCredentialConfiguration c = backend.AzureCredential;
+            return azureCredential ??= AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath);
         }
 
         IMaterialStore? store = null;
         try
         {
             store = backend.Store.Type == "SqliteMaterial"
-                ? await BuildSqliteMaterialAsync(where, backend.Store, production, errors, backups, ct).ConfigureAwait(false)
-                : BuildStore(where, backend, production, errors, AzureCredential);
+                ? await BuildSqliteMaterialAsync(where, backend.Store, backups, ct).ConfigureAwait(false)
+                : BuildStore(backend, AzureCredential);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException or IOException or UnauthorizedAccessException)
         {
@@ -66,7 +90,7 @@ internal static class BackendFactory
         IKeyProtector? protector = null;
         try
         {
-            protector = BuildProtector(where, backend, production, environment, errors, AzureCredential);
+            protector = BuildProtector(where, backend, environment, errors, AzureCredential);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException)
         {
@@ -78,50 +102,49 @@ internal static class BackendFactory
             disposables.Add(disposableProtector);
         }
 
-        if (production && protector is not null && !protector.Capabilities.IsProductionGrade)
-        {
-            errors.Add(ServerMessages.ConfigProtectorNotProductionGrade.Filled(where, protector.Capabilities.ProviderName));
-        }
-
         return (store, protector);
     }
 
-    private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(
-        string where, MaterialStoreConfiguration s, bool production, List<string> errors, List<SqliteMaterialBackup> backups, CancellationToken ct)
+    // The settings of a SqliteMaterial store that need no file: the first problem is reported.
+    private static void ValidateSqliteMaterial(string where, MaterialStoreConfiguration s, bool production, List<string> errors)
     {
+        string setting = GatewayComposer.Setting(where, nameof(BackendConfiguration.Store));
         if (!s.AcknowledgeSingleCopy)
         {
-            errors.Add(ServerMessages.ConfigSingleCopyNotAcknowledged.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.AcknowledgeSingleCopy)));
-            return null;
+            errors.Add(ServerMessages.ConfigSingleCopyNotAcknowledged.Filled(setting, nameof(s.AcknowledgeSingleCopy)));
+            return;
         }
 
         if (string.IsNullOrWhiteSpace(s.Path))
         {
-            errors.Add(ServerMessages.ConfigOptionRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.Path)));
-            return null;
+            errors.Add(ServerMessages.ConfigOptionRequired.Filled(setting, nameof(s.Path)));
+            return;
         }
 
         string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.GetFullPath(s.BackupDirectory);
         string dbDir = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(s.Path)) ?? string.Empty;
         if (production && backupDir is null)
         {
-            errors.Add(ServerMessages.ConfigBackupDirectoryRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.BackupDirectory)));
-            return null;
+            errors.Add(ServerMessages.ConfigBackupDirectoryRequired.Filled(setting, nameof(s.BackupDirectory)));
+            return;
         }
 
         if (backupDir is not null && string.Equals(backupDir.TrimEnd('/', '\\'), dbDir.TrimEnd('/', '\\'), StringComparison.OrdinalIgnoreCase))
         {
-            errors.Add(ServerMessages.ConfigBackupDirectoryIsDatabaseDirectory.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.BackupDirectory)));
-            return null;
+            errors.Add(ServerMessages.ConfigBackupDirectoryIsDatabaseDirectory.Filled(setting, nameof(s.BackupDirectory)));
+            return;
         }
 
         if (s.BackupRetention < 1 || s.BackupInterval < TimeSpan.FromMinutes(1))
         {
-            errors.Add(ServerMessages.ConfigInvalidBackupSchedule.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.BackupRetention), nameof(s.BackupInterval)));
-            return null;
+            errors.Add(ServerMessages.ConfigInvalidBackupSchedule.Filled(setting, nameof(s.BackupRetention), nameof(s.BackupInterval)));
         }
+    }
 
-        SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path }, ct).ConfigureAwait(false);
+    private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(string where, MaterialStoreConfiguration s, List<SqliteMaterialBackup> backups, CancellationToken ct)
+    {
+        string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.GetFullPath(s.BackupDirectory);
+        SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path! }, ct).ConfigureAwait(false);
         if (backupDir is not null)
         {
             backups.Add(new SqliteMaterialBackup(where["Backends:".Length..], store, backupDir, s.BackupInterval, s.BackupRetention));
@@ -130,9 +153,9 @@ internal static class BackendFactory
         return store;
     }
 
-    private static IMaterialStore? BuildStore(string where, BackendConfiguration backend, bool production, List<string> errors, Func<TokenCredential> azureCredential)
+    private static void ValidateStore(string where, MaterialStoreConfiguration s, bool production, List<string> errors)
     {
-        MaterialStoreConfiguration s = backend.Store;
+        string setting = GatewayComposer.Setting(where, nameof(BackendConfiguration.Store));
         switch (s.Type)
         {
             case "InMemory":
@@ -141,31 +164,46 @@ internal static class BackendFactory
                     errors.Add(ServerMessages.ConfigInMemoryMaterialStore.Filled(where));
                 }
 
-                return new InMemoryMaterialStore();
+                break;
             case "AwsSecretsManager":
                 if (string.IsNullOrWhiteSpace(s.Region))
                 {
-                    errors.Add(ServerMessages.ConfigOptionRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.Region)));
-                    return null;
+                    errors.Add(ServerMessages.ConfigOptionRequired.Filled(setting, nameof(s.Region)));
                 }
 
-                return new AwsSecretsManagerMaterialStore(new AwsSecretsManagerStoreOptions
-                {
-                    Region = s.Region,
-                    Prefix = s.Prefix ?? "keysgateway",
-                    KmsKeyId = s.KmsKeyId,
-                });
+                break;
             case "AzureKeyVaultSecrets":
                 if (!Uri.TryCreate(s.VaultUri, UriKind.Absolute, out Uri? vault) || vault.Scheme != Uri.UriSchemeHttps)
                 {
-                    errors.Add(ServerMessages.ConfigVaultUriNotHttps.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), nameof(s.VaultUri)));
-                    return null;
+                    errors.Add(ServerMessages.ConfigVaultUriNotHttps.Filled(setting, nameof(s.VaultUri)));
                 }
 
-                return new AzureKeyVaultSecretsMaterialStore(new AzureKeyVaultSecretsStoreOptions { VaultUri = vault, Prefix = s.Prefix ?? "kg" }, azureCredential());
+                break;
+            case "SqliteMaterial":
+                ValidateSqliteMaterial(where, s, production, errors);
+                break;
             default:
-                errors.Add(ServerMessages.ConfigUnknownType.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), s.Type));
-                return null;
+                errors.Add(ServerMessages.ConfigUnknownType.Filled(setting, s.Type));
+                break;
+        }
+    }
+
+    private static IMaterialStore BuildStore(BackendConfiguration backend, Func<TokenCredential> azureCredential)
+    {
+        MaterialStoreConfiguration s = backend.Store;
+        switch (s.Type)
+        {
+            case "InMemory":
+                return new InMemoryMaterialStore();
+            case "AwsSecretsManager":
+                return new AwsSecretsManagerMaterialStore(new AwsSecretsManagerStoreOptions
+                {
+                    Region = s.Region!,
+                    Prefix = s.Prefix ?? "keysgateway",
+                    KmsKeyId = s.KmsKeyId,
+                });
+            default: // AzureKeyVaultSecrets: the others are refused by Validate
+                return new AzureKeyVaultSecretsMaterialStore(new AzureKeyVaultSecretsStoreOptions { VaultUri = new Uri(s.VaultUri!), Prefix = s.Prefix ?? "kg" }, azureCredential());
         }
     }
 
@@ -203,10 +241,9 @@ internal static class BackendFactory
         }
     }
 
-    private static IKeyProtector? BuildProtector(
-        string where, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, Func<TokenCredential> azureCredential)
+    private static void ValidateProtector(string where, ProtectorConfiguration p, bool production, Func<string, string?> environment, List<string> errors)
     {
-        ProtectorConfiguration p = backend.Protector;
+        string setting = GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector));
         switch (p.Type)
         {
             case "Development":
@@ -215,34 +252,52 @@ internal static class BackendFactory
                     errors.Add(ServerMessages.ConfigDevelopmentProtectorRefused.Filled(where));
                 }
 
-                return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors);
+                using (DevelopmentKeyProtector? development = BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors))
+                {
+                    if (production && development is not null && !development.Capabilities.IsProductionGrade)
+                    {
+                        errors.Add(ServerMessages.ConfigProtectorNotProductionGrade.Filled(where, development.Capabilities.ProviderName));
+                    }
+                }
+
+                break;
             case "AwsKms":
                 if (string.IsNullOrWhiteSpace(p.Region) || string.IsNullOrWhiteSpace(p.KeyId))
                 {
-                    errors.Add(ServerMessages.ConfigTwoOptionsRequired.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), nameof(p.Region), nameof(p.KeyId)));
-                    return null;
+                    errors.Add(ServerMessages.ConfigTwoOptionsRequired.Filled(setting, nameof(p.Region), nameof(p.KeyId)));
                 }
-
-                if (p.AllowedKeyArns.Any(a => !a.StartsWith("arn:", StringComparison.Ordinal) || !a.Contains(":key/", StringComparison.Ordinal)))
+                else if (p.AllowedKeyArns.Any(a => !a.StartsWith("arn:", StringComparison.Ordinal) || !a.Contains(":key/", StringComparison.Ordinal)))
                 {
-                    errors.Add(ServerMessages.ConfigKeyArnsNotFull.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), nameof(p.AllowedKeyArns)));
-                    return null;
+                    errors.Add(ServerMessages.ConfigKeyArnsNotFull.Filled(setting, nameof(p.AllowedKeyArns)));
                 }
 
-                return new AwsKmsKeyProtector(new AwsKmsProtectorOptions { Region = p.Region, KeyId = p.KeyId, AllowedKeyArns = [.. p.AllowedKeyArns] });
+                break;
             case "AzureKeyVaultKey":
                 if (!Uri.TryCreate(p.KeyId, UriKind.Absolute, out Uri? keyId) || keyId.Scheme != Uri.UriSchemeHttps)
                 {
-                    errors.Add(ServerMessages.ConfigKeyIdNotKeyVaultUri.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), nameof(p.KeyId)));
-                    return null;
+                    errors.Add(ServerMessages.ConfigKeyIdNotKeyVaultUri.Filled(setting, nameof(p.KeyId)));
                 }
 
-                return new AzureKeyVaultKeyProtector(
-                    new AzureKeyVaultKeyProtectorOptions { KeyId = keyId, Algorithm = p.Algorithm ?? "RSA-OAEP-256" },
-                    azureCredential());
+                break;
             default:
-                errors.Add(ServerMessages.ConfigUnknownType.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Protector)), p.Type));
-                return null;
+                errors.Add(ServerMessages.ConfigUnknownType.Filled(setting, p.Type));
+                break;
+        }
+    }
+
+    private static IKeyProtector? BuildProtector(string where, BackendConfiguration backend, Func<string, string?> environment, List<string> errors, Func<TokenCredential> azureCredential)
+    {
+        ProtectorConfiguration p = backend.Protector;
+        switch (p.Type)
+        {
+            case "Development":
+                return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors);
+            case "AwsKms":
+                return new AwsKmsKeyProtector(new AwsKmsProtectorOptions { Region = p.Region!, KeyId = p.KeyId!, AllowedKeyArns = [.. p.AllowedKeyArns] });
+            default: // AzureKeyVaultKey: the others are refused by Validate
+                return new AzureKeyVaultKeyProtector(
+                    new AzureKeyVaultKeyProtectorOptions { KeyId = new Uri(p.KeyId!), Algorithm = p.Algorithm ?? "RSA-OAEP-256" },
+                    azureCredential());
         }
     }
 }

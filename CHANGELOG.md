@@ -24,6 +24,8 @@ The first release will be 1.0.0.
 - Namespaces, client-certificate and token authentication, and permission rules.
 - Health endpoint; command line for peppers, tokens and KMIP credentials; admin commands to check, back up and
   rebuild metadata; a server container image.
+- `config init` writes a starter configuration from non-secret inputs, and `config validate` checks a configuration
+  offline with the checks of the server's start-up that need no database, store or network.
 - User guide.
 - Localizable messages: logs, errors, health problems, configuration errors and command output come from
   translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
