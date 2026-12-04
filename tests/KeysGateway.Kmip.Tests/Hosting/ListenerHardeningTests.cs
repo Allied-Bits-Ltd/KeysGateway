@@ -11,7 +11,7 @@ using KeysGateway.Kmip.Tests.Server;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.TestUtilities;
 
-using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 
 using static KeysGateway.Kmip.Tests.Server.KmipTestHost;
 
@@ -23,6 +23,7 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
 {
     private readonly TestPki pki = TestPki.Create();
     private readonly KmipTestHost host = new();
+    private readonly CollectingLoggerFactory logs = new();
     private X509Certificate2 serverCert = null!;
     private KmipTlsListener listener = null!;
     private int port;
@@ -44,7 +45,7 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
         };
         options.TrustedClientRoots.Add(pki.TrustAnchor);
         options.ClientRules.Add(new KmipClientRule { Name = "pg", Namespace = NamespaceId.Parse("pg-a"), SubjectCommonName = "pg-tde-1" });
-        listener = new KmipTlsListener(options, host.Engine, NullLogger<KmipTlsListener>.Instance);
+        listener = new KmipTlsListener(options, host.Engine, logs.CreateLogger<KmipTlsListener>());
         await listener.StartAsync(Ct);
         port = (await listener.Started.WaitAsync(TimeSpan.FromSeconds(10), Ct)).Port;
     }
@@ -56,6 +57,7 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
         serverCert.Dispose();
         host.Dispose();
         pki.Dispose();
+        logs.Dispose();
     }
 
     [Fact]
@@ -83,6 +85,11 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
             silent.ForEach(t => t.Dispose());
         }
 
+        // The refusal is traced with the per-address count and limit, and the free handshake slots.
+        CollectingLoggerFactory.LogEntry refusal = Assert.Single(logs.Entries, e => e.EventId == 3122);
+        Assert.Equal(LogLevel.Trace, refusal.Level);
+        Assert.Contains("3 pending from this address (limit 3)", refusal.Message, StringComparison.Ordinal);
+
         // Once those are gone, a real client is served.
         await Task.Delay(200, Ct);
         using X509Certificate2 client = pki.IssueClient("pg-tde-1");
@@ -102,6 +109,11 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
         int read = await ReadOrZeroAsync(ssl, new byte[1]);
         Assert.Equal(0, read);
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(6), $"cut off after {watch.Elapsed}"); // message timeout 1 s, idle 10 s
+
+        // The timeout is traced with the phase it happened in and that phase's limit.
+        CollectingLoggerFactory.LogEntry timeout = await WaitForEventAsync(3124);
+        Assert.Equal(LogLevel.Trace, timeout.Level);
+        Assert.Contains("timed out in phase message (limit 1000 ms)", timeout.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -133,6 +145,23 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
         KmipServerOptions blank = new();
         blank.ClientRules.Add(new KmipClientRule { Name = "blank", Namespace = NamespaceId.Parse("pg-a"), SubjectCommonName = " " });
         Assert.Throws<ArgumentException>(() => new ClientCertificateAuthenticator(blank));
+    }
+
+    private async Task<CollectingLoggerFactory.LogEntry> WaitForEventAsync(int eventId)
+    {
+        // The server logs after it closes the connection's work, so give it a moment.
+        for (int i = 0; i < 50; i++)
+        {
+            CollectingLoggerFactory.LogEntry? entry = logs.Entries.FirstOrDefault(e => e.EventId == eventId);
+            if (entry is not null)
+            {
+                return entry;
+            }
+
+            await Task.Delay(100, Ct);
+        }
+
+        throw new Xunit.Sdk.XunitException($"event {eventId} was not logged");
     }
 
     private static async Task<int> ReadOrZeroAsync(Stream stream, byte[] buffer)

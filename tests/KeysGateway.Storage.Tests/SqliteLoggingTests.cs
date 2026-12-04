@@ -103,6 +103,44 @@ public sealed class SqliteLoggingTests : IDisposable
         AssertNoSecrets(entries);
     }
 
+    [Fact]
+    public async Task A_busy_material_database_is_logged_with_the_statement_and_busy_timeout()
+    {
+        ILogger logger = logs.CreateLogger("material");
+        string path = Path.Combine(directory, "busy-material.db");
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 100, Logger = logger }, Ct);
+        await using Microsoft.Data.Sqlite.SqliteConnection holder = await HoldWriteLockAsync(path);
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(
+            () => store.PutAsync(MaterialPart, MaterialRecordId.New(), new ProtectedRecord(1, Encoding.ASCII.GetBytes(PayloadSecret)), Ct));
+
+        CollectingLoggerFactory.LogEntry busy = Assert.Single(logs.Entries, e => e.EventId == 7205);
+        Assert.Equal(LogLevel.Debug, busy.Level);
+        Assert.Contains("busy-material.db stayed busy or locked during insert (SQLite error 5)", busy.Message, StringComparison.Ordinal);
+        Assert.Contains("busy timeout of 100 ms", busy.Message, StringComparison.Ordinal);
+        AssertNoSecrets(logs.Entries);
+    }
+
+    [Fact]
+    public async Task A_busy_metadata_database_is_logged_with_the_statement_and_namespace()
+    {
+        ILogger logger = logs.CreateLogger("metadata");
+        string path = Path.Combine(directory, "busy-meta.db");
+        using SqliteMetadataStore store = await SqliteMetadataStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 100, Logger = logger }, Ct);
+        await using Microsoft.Data.Sqlite.SqliteConnection holder = await HoldWriteLockAsync(path);
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(
+            () => store.TryInsertAsync(new MetaKey(Partition, "obj:busy"), Doc(BodySecret), Ct));
+
+        CollectingLoggerFactory.LogEntry busy = Assert.Single(logs.Entries, e => e.EventId == 7103);
+        Assert.Equal(LogLevel.Debug, busy.Level);
+        Assert.Contains("busy or locked during insert in namespace ns-log", busy.Message, StringComparison.Ordinal);
+        Assert.Contains("(SqliteException, error ", busy.Message, StringComparison.Ordinal);
+        AssertNoSecrets(logs.Entries);
+    }
+
     public void Dispose()
     {
         logs.Dispose();
@@ -114,6 +152,17 @@ public sealed class SqliteLoggingTests : IDisposable
         {
             // Best effort: pooled connections may still hold the file briefly.
         }
+    }
+
+    /// <summary>Opens a second connection that holds the write lock of <paramref name="path"/>, as another writer would.</summary>
+    private static async Task<Microsoft.Data.Sqlite.SqliteConnection> HoldWriteLockAsync(string path)
+    {
+        Microsoft.Data.Sqlite.SqliteConnection holder = new($"Data Source={path};Pooling=False");
+        await holder.OpenAsync(Ct);
+        await using Microsoft.Data.Sqlite.SqliteCommand command = holder.CreateCommand();
+        command.CommandText = "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS lock_holder (x INTEGER);"; // the write takes the lock
+        await command.ExecuteNonQueryAsync(Ct);
+        return holder;
     }
 
     private static MetaDocument Doc(string body)
