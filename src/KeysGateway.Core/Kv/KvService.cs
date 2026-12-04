@@ -32,6 +32,15 @@ public sealed class KvService : IDisposable
     private const int MaxGenerations = 10000;
     private const int MaxCasAttempts = 32;
     private const int QueryPageSize = 500;
+    private const string OpRead = "read";
+    private const string OpWrite = "write";
+    private const string OpGetMetadata = "get-metadata";
+    private const string OpSoftDelete = "soft-delete";
+    private const string OpUndelete = "undelete";
+    private const string OpDestroy = "destroy";
+    private const string OpDeleteMetadata = "delete-metadata";
+    private const string OpUpdateMetadata = "update-metadata";
+    private const string OpList = "list";
 
     private readonly INamespaceRegistry registry;
     private readonly TimeProvider time;
@@ -60,12 +69,16 @@ public sealed class KvService : IDisposable
     /// <param name="version">The version, or <see langword="null"/>/0 for the latest.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The version, with data unless deleted or destroyed; <see langword="null"/> if the secret or version does not exist.</returns>
-    public async Task<KvReadResult?> ReadAsync(GatewayPrincipal principal, KvMount mount, string path, int? version, CancellationToken cancellationToken)
+    public Task<KvReadResult?> ReadAsync(GatewayPrincipal principal, KvMount mount, string path, int? version, CancellationToken cancellationToken)
+        => RunAsync(OpRead, principal, mount, path, () => ReadCoreAsync(principal, mount, path, version, cancellationToken));
+
+    private async Task<KvReadResult?> ReadCoreAsync(GatewayPrincipal principal, KvMount mount, string path, int? version, CancellationToken cancellationToken)
     {
-        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Read, cancellationToken).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Read, OpRead, cancellationToken).ConfigureAwait(false);
         (KvContainer? container, _, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
         if (container is null || container.CurrentVersion == 0)
         {
+            logger.LogKvSecretAbsent(OpRead, mount.Path, ctx.Path);
             return null;
         }
 
@@ -73,12 +86,15 @@ public sealed class KvService : IDisposable
         KvStoredVersion? stored = container.Versions.FirstOrDefault(v => v.Version == wanted);
         if (stored is null)
         {
+            logger.LogKvVersionNotFound(mount.Path, ctx.Path, wanted, container.CurrentVersion);
             return null;
         }
 
+        logger.LogKvVersionSelected(mount.Path, ctx.Path, version ?? 0, wanted, container.CurrentVersion);
         KvVersionMetadata meta = Meta(stored);
         if (stored.Destroyed || stored.DeletionTime is not null)
         {
+            logger.LogKvVersionDeleted(mount.Path, ctx.Path, wanted, stored.Destroyed ? "destroyed" : "deleted");
             return new KvReadResult(meta, null, container.CustomMetadata);
         }
 
@@ -95,10 +111,14 @@ public sealed class KvService : IDisposable
     /// <param name="cas">The check-and-set value: 0 = only if the secret does not exist; n = only if the current version is n.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The new version's metadata.</returns>
-    public async Task<KvVersionMetadata> WriteAsync(
+    public Task<KvVersionMetadata> WriteAsync(
+        GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int? cas, CancellationToken cancellationToken)
+        => RunAsync(OpWrite, principal, mount, path, () => WriteCoreAsync(principal, mount, path, data, cas, cancellationToken));
+
+    private async Task<KvVersionMetadata> WriteCoreAsync(
         GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int? cas, CancellationToken cancellationToken)
     {
-        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Create, cancellationToken).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Create, OpWrite, cancellationToken).ConfigureAwait(false);
         if (data.IsEmpty)
         {
             throw Invalid(new LocalizedMessage(c => CoreMessages.KvNoData.GetValue(c)));
@@ -108,11 +128,12 @@ public sealed class KvService : IDisposable
         {
             (KvContainer? container, ETag tag, int nextGeneration) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
             int current = container?.CurrentVersion ?? 0;
-            CheckWriteAllowed(mount, container, cas);
+            CheckWriteAllowed(ctx, container, cas);
 
             DateTimeOffset now = time.GetUtcNow();
             int newVersion = current + 1;
             KvStoredVersion stored = await StoreVersionAsync(ctx, newVersion, data, now, cancellationToken).ConfigureAwait(false);
+            logger.LogKvVersionStored(mount.Path, ctx.Path, newVersion, stored.RecordId, data.Length);
 
             KvContainer updated;
             if (container is null)
@@ -136,6 +157,11 @@ public sealed class KvService : IDisposable
             }
 
             (updated, List<KvStoredVersion> trimmed) = Trim(updated, mount);
+            if (trimmed.Count > 0)
+            {
+                logger.LogKvVersionsTrimmed(mount.Path, ctx.Path, trimmed.Count, updated.Versions.Count);
+            }
+
             MetaKey key = ContainerKey(ctx, updated.Generation);
             MetaDocument doc = Document(ctx, key, updated);
             ETag? result = container is null
@@ -144,13 +170,14 @@ public sealed class KvService : IDisposable
             if (result is null)
             {
                 // Another writer won; discard our record and retry against the new state.
-                await PurgeQuietlyAsync(ctx, stored.RecordId, cancellationToken).ConfigureAwait(false);
+                logger.LogKvCasRetry(OpWrite, mount.Path, ctx.Path, attempt + 1);
+                await PurgeQuietlyAsync(ctx, stored.RecordId, "lost-race", cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
             foreach (KvStoredVersion old in trimmed)
             {
-                await PurgeQuietlyAsync(ctx, old.RecordId, cancellationToken).ConfigureAwait(false);
+                await PurgeQuietlyAsync(ctx, old.RecordId, "trimmed", cancellationToken).ConfigureAwait(false);
             }
 
             logger.LogKvWritten(mount.Path, newVersion, principal.Id);
@@ -166,12 +193,16 @@ public sealed class KvService : IDisposable
     /// <param name="path">The secret path.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The metadata.</returns>
-    public async Task<KvSecretMetadata?> GetMetadataAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
+    public Task<KvSecretMetadata?> GetMetadataAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
+        => RunAsync(OpGetMetadata, principal, mount, path, () => GetMetadataCoreAsync(principal, mount, path, cancellationToken));
+
+    private async Task<KvSecretMetadata?> GetMetadataCoreAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
     {
-        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ReadMetadata, cancellationToken).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ReadMetadata, OpGetMetadata, cancellationToken).ConfigureAwait(false);
         (KvContainer? container, _, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
         if (container is null)
         {
+            logger.LogKvSecretAbsent(OpGetMetadata, mount.Path, ctx.Path);
             return null;
         }
 
@@ -202,7 +233,8 @@ public sealed class KvService : IDisposable
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task.</returns>
     public Task SoftDeleteAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
-        => UpdateVersionsAsync(principal, mount, path, versions, GatewayPermissions.Lifecycle, (_, v, now) => v.Destroyed || v.DeletionTime is not null ? v : v with { DeletionTime = now }, cancellationToken);
+        => RunAsync(OpSoftDelete, principal, mount, path, () => UpdateVersionsAsync(
+            principal, mount, path, versions, GatewayPermissions.Lifecycle, OpSoftDelete, (_, v, now) => v.Destroyed || v.DeletionTime is not null ? v : v with { DeletionTime = now }, cancellationToken));
 
     /// <summary>Restores soft-deleted versions (Vault <c>undelete/</c>).</summary>
     /// <param name="principal">The principal.</param>
@@ -212,7 +244,8 @@ public sealed class KvService : IDisposable
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task.</returns>
     public Task UndeleteAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
-        => UpdateVersionsAsync(principal, mount, path, versions, GatewayPermissions.Lifecycle, (_, v, _) => v.Destroyed ? v : v with { DeletionTime = null }, cancellationToken);
+        => RunAsync(OpUndelete, principal, mount, path, () => UpdateVersionsAsync(
+            principal, mount, path, versions, GatewayPermissions.Lifecycle, OpUndelete, (_, v, _) => v.Destroyed ? v : v with { DeletionTime = null }, cancellationToken));
 
     /// <summary>
     /// Destroys versions permanently (Vault <c>destroy/</c>). Requires the Destroy permission and a namespace that allows
@@ -224,20 +257,27 @@ public sealed class KvService : IDisposable
     /// <param name="versions">The versions.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task.</returns>
-    public async Task DestroyAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
+    public Task DestroyAsync(GatewayPrincipal principal, KvMount mount, string path, IReadOnlyCollection<int> versions, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(versions);
-        if (versions.Count == 0)
+        return RunAsync(OpDestroy, principal, mount, path, async () =>
         {
-            throw Invalid(new LocalizedMessage(c => CoreMessages.KvNoVersions.GetValue(c)));
-        }
+            if (versions.Count == 0)
+            {
+                throw Invalid(new LocalizedMessage(c => CoreMessages.KvNoVersions.GetValue(c)));
+            }
 
-        (List<KvStoredVersion> destroyed, Context ctx, MetaKey key) = await UpdateVersionsAsync(
-            principal, mount, path, versions, GatewayPermissions.Destroy, DestroyVersion, cancellationToken, requireAllowDestroy: true).ConfigureAwait(false);
-        if (destroyed.Count > 0)
-        {
-            await RetireNowAsync(ctx, key, destroyed, cancellationToken).ConfigureAwait(false);
-        }
+            (List<KvStoredVersion> destroyed, Context ctx, MetaKey key) = await UpdateVersionsAsync(
+                principal, mount, path, versions, GatewayPermissions.Destroy, OpDestroy, DestroyVersion, cancellationToken, requireAllowDestroy: true).ConfigureAwait(false);
+            if (destroyed.Count > 0)
+            {
+                DestroyPolicy policy = ctx.Ns.Options.DestroyPolicy;
+                logger.LogKvDestroyPolicy(mount.Path, ctx.Path, policy.Mode, policy.Days, Timestamp(destroyed[0].MaterialDeletionDate));
+                await RetireNowAsync(ctx, key, destroyed, cancellationToken).ConfigureAwait(false);
+            }
+
+            return true;
+        });
     }
 
     /// <summary>
@@ -249,16 +289,20 @@ public sealed class KvService : IDisposable
     /// <param name="path">The secret path.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task.</returns>
-    public async Task DeleteMetadataAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
+    public Task DeleteMetadataAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
+        => RunAsync(OpDeleteMetadata, principal, mount, path, () => DeleteMetadataCoreAsync(principal, mount, path, cancellationToken));
+
+    private async Task<bool> DeleteMetadataCoreAsync(GatewayPrincipal principal, KvMount mount, string path, CancellationToken cancellationToken)
     {
-        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Destroy, cancellationToken).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Destroy, OpDeleteMetadata, cancellationToken).ConfigureAwait(false);
         RequireAllowDestroy(ctx);
         for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
         {
             (KvContainer? container, ETag tag, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
             if (container is null)
             {
-                return; // Vault answers 204 for a missing secret
+                logger.LogKvSecretAbsent(OpDeleteMetadata, mount.Path, ctx.Path);
+                return false; // Vault answers 204 for a missing secret
             }
 
             KvContainer deleted = container with
@@ -271,10 +315,13 @@ public sealed class KvService : IDisposable
             MetaKey key = ContainerKey(ctx, container.Generation);
             if (await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, deleted), tag, cancellationToken).ConfigureAwait(false) is not null)
             {
+                logger.LogKvMetadataDeleting(mount.Path, ctx.Path, container.Generation, container.Versions.Count(v => !v.Destroyed), ctx.Ns.Options.DestroyPolicy.Mode);
                 await RetireNowAsync(ctx, key, container.Versions.Where(v => !v.Destroyed), cancellationToken).ConfigureAwait(false);
                 logger.LogKvMetadataDeleted(mount.Path, principal.Id);
-                return;
+                return true;
             }
+
+            logger.LogKvCasRetry(OpDeleteMetadata, mount.Path, ctx.Path, attempt + 1);
         }
 
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
@@ -289,10 +336,14 @@ public sealed class KvService : IDisposable
     /// <param name="customMetadata">The new custom metadata, if given.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task.</returns>
-    public async Task UpdateMetadataAsync(
+    public Task UpdateMetadataAsync(
+        GatewayPrincipal principal, KvMount mount, string path, int? maxVersions, bool? casRequired, IReadOnlyDictionary<string, string>? customMetadata, CancellationToken cancellationToken)
+        => RunAsync(OpUpdateMetadata, principal, mount, path, () => UpdateMetadataCoreAsync(principal, mount, path, maxVersions, casRequired, customMetadata, cancellationToken));
+
+    private async Task<bool> UpdateMetadataCoreAsync(
         GatewayPrincipal principal, KvMount mount, string path, int? maxVersions, bool? casRequired, IReadOnlyDictionary<string, string>? customMetadata, CancellationToken cancellationToken)
     {
-        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ModifyAttributes, cancellationToken).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.ModifyAttributes, OpUpdateMetadata, cancellationToken).ConfigureAwait(false);
         if (maxVersions is < 0)
         {
             throw Invalid(new LocalizedMessage(c => CoreMessages.KvParameterNegative.Filled(c, "max_versions")));
@@ -321,8 +372,12 @@ public sealed class KvService : IDisposable
                 : await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, updated), tag, cancellationToken).ConfigureAwait(false);
             if (result is not null)
             {
-                return;
+                logger.LogKvMetadataUpdated(
+                    mount.Path, ctx.Path, updated.MaxVersions, updated.CasRequired, updated.CustomMetadata?.Count ?? 0, container is null ? "created" : "updated");
+                return true;
             }
+
+            logger.LogKvCasRetry(OpUpdateMetadata, mount.Path, ctx.Path, attempt + 1);
         }
 
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
@@ -337,9 +392,12 @@ public sealed class KvService : IDisposable
     /// <param name="folder">The folder path within the mount ("" for the root), without trailing slash.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The keys.</returns>
-    public async Task<IReadOnlyList<string>> ListAsync(GatewayPrincipal principal, KvMount mount, string folder, CancellationToken cancellationToken)
+    public Task<IReadOnlyList<string>> ListAsync(GatewayPrincipal principal, KvMount mount, string folder, CancellationToken cancellationToken)
+        => RunAsync(OpList, principal, mount, folder, () => ListCoreAsync(principal, mount, folder, cancellationToken));
+
+    private async Task<IReadOnlyList<string>> ListCoreAsync(GatewayPrincipal principal, KvMount mount, string folder, CancellationToken cancellationToken)
     {
-        Context ctx = await OpenAsync(principal, mount, folder, GatewayPermissions.Locate, cancellationToken, allowEmptyPath: true).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, folder, GatewayPermissions.Locate, OpList, cancellationToken, allowEmptyPath: true).ConfigureAwait(false);
         string prefix = ctx.Path.Length == 0 ? string.Empty : ctx.Path + "/";
         SortedSet<string> keys = new(StringComparer.Ordinal);
         Dictionary<string, string> filter = new(StringComparer.Ordinal) { ["kvanc." + FolderHash(ctx, ctx.Path)] = "1" };
@@ -370,11 +428,28 @@ public sealed class KvService : IDisposable
             }
         }
 
+        logger.LogKvListed(mount.Path, ctx.Path, keys.Count);
         return [.. keys];
     }
 
     /// <inheritdoc/>
     public void Dispose() => keyring.Dispose();
+
+    private static string Timestamp(DateTimeOffset? value) => value?.ToString("O", CultureInfo.InvariantCulture) ?? "-";
+
+    /// <summary>Runs an operation and logs a refusal (any <see cref="GatewayException"/>) with its reason.</summary>
+    private async Task<T> RunAsync<T>(string operation, GatewayPrincipal principal, KvMount mount, string path, Func<Task<T>> body)
+    {
+        try
+        {
+            return await body().ConfigureAwait(false);
+        }
+        catch (GatewayException ex)
+        {
+            logger.LogKvOperationRefused(operation, principal?.Id, mount?.Path, path, ex.Error, ex.Message);
+            throw;
+        }
+    }
 
     /// <summary>Validates and normalizes a KV path: segments separated by '/', no empty, '.' or '..' segments, no control characters.</summary>
     /// <param name="path">The path.</param>
@@ -420,17 +495,20 @@ public sealed class KvService : IDisposable
 
     private static string FolderHash(Context ctx, string folder) => MetadataLayout.KvFolderHash(ctx.Keys, ctx.Mount.Path, folder);
 
-    private static void CheckWriteAllowed(KvMount mount, KvContainer? container, int? cas)
+    private void CheckWriteAllowed(Context ctx, KvContainer? container, int? cas)
     {
+        KvMount mount = ctx.Mount;
         int current = container?.CurrentVersion ?? 0;
         bool casRequired = mount.CasRequired || container?.CasRequired == true;
         if (casRequired && cas is null)
         {
+            logger.LogKvCasMissing(mount.Path, ctx.Path, mount.CasRequired, container?.CasRequired == true);
             throw Invalid("check-and-set parameter required for this call"); // fixed text: Vault-compatible error that clients match on
         }
 
         if (cas is not null && cas.Value != current)
         {
+            logger.LogKvCasMismatch(mount.Path, ctx.Path, cas.Value, current);
             throw Invalid("check-and-set parameter did not match the current version"); // fixed text: Vault-compatible error that clients match on
         }
 
@@ -438,7 +516,13 @@ public sealed class KvService : IDisposable
             && container.Versions.FirstOrDefault(v => v.Version == current) is { Destroyed: false })
         {
             // The secret already has a live (possibly soft-deleted) latest version. Database keys must never change.
+            logger.LogKvWriteOnceRefused(mount.Path, ctx.Path, current);
             throw Invalid("check-and-set parameter did not match the current version"); // fixed text: Vault-compatible error that clients match on
+        }
+
+        if (cas is not null)
+        {
+            logger.LogKvCasAccepted(mount.Path, ctx.Path, cas.Value);
         }
     }
 
@@ -481,12 +565,13 @@ public sealed class KvService : IDisposable
         string path,
         IReadOnlyCollection<int> versions,
         GatewayPermissions permission,
+        string operation,
         Func<DestroyPolicy, KvStoredVersion, DateTimeOffset, KvStoredVersion> change,
         CancellationToken cancellationToken,
         bool requireAllowDestroy = false)
     {
         ArgumentNullException.ThrowIfNull(versions);
-        Context ctx = await OpenAsync(principal, mount, path, permission, cancellationToken).ConfigureAwait(false);
+        Context ctx = await OpenAsync(principal, mount, path, permission, operation, cancellationToken).ConfigureAwait(false);
         if (requireAllowDestroy)
         {
             RequireAllowDestroy(ctx);
@@ -497,6 +582,7 @@ public sealed class KvService : IDisposable
             (KvContainer? container, ETag tag, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
             if (container is null || container.CurrentVersion == 0)
             {
+                logger.LogKvSecretAbsent(operation, mount.Path, ctx.Path);
                 return ([], ctx, default);
             }
 
@@ -518,37 +604,53 @@ public sealed class KvService : IDisposable
             MetaKey key = ContainerKey(ctx, container.Generation);
             if (changed.Count == 0)
             {
+                logger.LogKvVersionsUnchanged(operation, mount.Path, ctx.Path);
                 return ([], ctx, key);
             }
 
             KvContainer updated = container with { Revision = container.Revision + 1, Updated = now, Versions = all };
             if (await ctx.Ns.Metadata.TryReplaceAsync(key, Document(ctx, key, updated), tag, cancellationToken).ConfigureAwait(false) is not null)
             {
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    logger.LogKvVersionsChanged(
+                        operation, mount.Path, ctx.Path, string.Join(",", changed.Select(v => v.Version.ToString(CultureInfo.InvariantCulture))), updated.Revision);
+                }
+
                 return (changed, ctx, key);
             }
+
+            logger.LogKvCasRetry(operation, mount.Path, ctx.Path, attempt + 1);
         }
 
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
     }
 
     private async Task<Context> OpenAsync(
-        GatewayPrincipal principal, KvMount mount, string path, GatewayPermissions permission, CancellationToken ct, bool allowEmptyPath = false)
+        GatewayPrincipal principal, KvMount mount, string path, GatewayPermissions permission, string operation, CancellationToken ct, bool allowEmptyPath = false)
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(mount);
+        if ((principal.Permissions & permission) != permission)
+        {
+            logger.LogKvPermissionMissing(operation, principal.Id, (permission & ~principal.Permissions).ToString(), principal.Permissions.ToString());
+        }
+
         principal.Demand(permission);
         if (principal.Namespace != mount.Namespace)
         {
+            logger.LogKvNamespaceMismatch(operation, principal.Id, principal.Namespace.Value, mount.Path, mount.Namespace.Value);
             throw new GatewayException(GatewayError.PermissionDenied, "permission denied"); // fixed text: Vault-compatible error that clients match on
         }
 
         string normalized = NormalizePath(path, allowEmptyPath);
         GatewayNamespace ns = registry.GetNamespace(mount.Namespace);
+        logger.LogKvOperationStarted(operation, principal.Id, mount.Path, ns.Id.Value, normalized, ns.Protector.Capabilities.ProviderName, ns.Material.Capabilities.ProviderName);
         NamespaceKeys keys = await keyring.GetAsync(ns, ct).ConfigureAwait(false);
         return new Context(ns, keys, mount, normalized, MetadataLayout.KvPathHash(keys, mount.Path, normalized));
     }
 
-    private static async Task<(KvContainer? Container, ETag Tag, int NextGeneration)> LoadLiveAsync(Context ctx, CancellationToken ct)
+    private async Task<(KvContainer? Container, ETag Tag, int NextGeneration)> LoadLiveAsync(Context ctx, CancellationToken ct)
     {
         KvContainer? live = null;
         ETag liveTag = default;
@@ -568,19 +670,37 @@ public sealed class KvService : IDisposable
                 throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMetadataKeyMismatch.GetValue(c)));
             }
 
-            (live, liveTag) = container.MetadataDeleted ? (null, default(ETag)) : (container, entry.ETag);
+            if (container.MetadataDeleted)
+            {
+                live = null;
+                liveTag = default;
+            }
+            else
+            {
+                live = container;
+                liveTag = entry.ETag;
+            }
+        }
+
+        if (live is null)
+        {
+            logger.LogKvContainerAbsent(ctx.Mount.Path, ctx.Path, g - 1);
+        }
+        else
+        {
+            logger.LogKvContainerLoaded(ctx.Mount.Path, ctx.Path, live.Generation, live.CurrentVersion, live.Versions.Count);
         }
 
         return (live, liveTag, g);
     }
 
-    private static async Task<KvStoredVersion> StoreVersionAsync(Context ctx, int version, ReadOnlyMemory<byte> data, DateTimeOffset now, CancellationToken ct)
+    private async Task<KvStoredVersion> StoreVersionAsync(Context ctx, int version, ReadOnlyMemory<byte> data, DateTimeOffset now, CancellationToken ct)
     {
         ObjectId uid = ObjectId.New();
         MaterialRecordId recordId = MaterialRecordId.New();
         EnvelopeHeader header = new(ctx.Ns.Id.Value, uid.Value, recordId.Value, ManagedObjectKind.KvSecretVersion, string.Empty, data.Length);
         SealedDescriptor descriptor = new() { Created = now, InitialState = ObjectState.Active, KvMount = ctx.Mount.Path, KvPath = ctx.Path, KvVersion = version };
-        ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, data, ctx.Ns.Protector, ct).ConfigureAwait(false);
+        ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, data, ctx.Ns.Protector, logger, ct).ConfigureAwait(false);
         if (record.Payload.Length > ctx.Ns.Material.Capabilities.MaxRecordSize)
         {
             throw new GatewayException(GatewayError.TooLarge, new LocalizedMessage(c => CoreMessages.KvSecretTooLarge.GetValue(c)));
@@ -610,17 +730,24 @@ public sealed class KvService : IDisposable
         {
             if (CryptographicOperations.FixedTimeEquals(MaterialMac(ctx.Keys, stored.Uid, cached.Span), Convert.FromBase64String(stored.MaterialMac)))
             {
+                logger.LogKvPlaintextCacheHit(ctx.Mount.Path, ctx.Path, stored.Version);
                 return cached;
             }
 
             cached.Dispose();
             plaintextCache.Remove(ctx.Ns.Id, recordId.Value);
+            logger.LogKvPlaintextCacheStale(ctx.Mount.Path, ctx.Path, stored.Version);
+        }
+
+        if (plaintextCache is not null)
+        {
+            logger.LogKvPlaintextCacheMiss(ctx.Mount.Path, ctx.Path, stored.Version, recordId.Value);
         }
 
         ProtectedRecord record = await ctx.Ns.Material.GetAsync(new MaterialPartition(ctx.Ns.Id), recordId, ct).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMaterialMissing.GetValue(c)));
         EnvelopeHeader expected = new(ctx.Ns.Id.Value, stored.Uid, stored.RecordId, ManagedObjectKind.KvSecretVersion, string.Empty, stored.Length);
-        (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ctx.Ns.Protector, ct).ConfigureAwait(false);
+        (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ctx.Ns.Protector, logger, ct).ConfigureAwait(false);
         if (!CryptographicOperations.FixedTimeEquals(MaterialMac(ctx.Keys, stored.Uid, material.Span), Convert.FromBase64String(stored.MaterialMac))
             || descriptor.KvVersion != stored.Version || !string.Equals(descriptor.KvPath, container.Path, StringComparison.Ordinal))
         {
@@ -709,6 +836,7 @@ public sealed class KvService : IDisposable
             advanced += await AdvanceRetirementAsync(ns, keys, entry.Key, container, entry.ETag, cancellationToken).ConfigureAwait(false);
         }
 
+        logger.LogKvRetirementPass(ns.Id.Value, pending.Count, advanced);
         return advanced;
     }
 
@@ -728,7 +856,7 @@ public sealed class KvService : IDisposable
             {
                 try
                 {
-                    next = await AdvanceVersionAsync(ns, partition, policy, v, now, ct).ConfigureAwait(false);
+                    next = await AdvanceVersionAsync(ns, container.Mount, partition, policy, v, now, ct).ConfigureAwait(false);
                 }
                 catch (StorageUnavailableException ex)
                 {
@@ -750,11 +878,13 @@ public sealed class KvService : IDisposable
         }
 
         KvContainer updated = container with { Revision = container.Revision + 1, Versions = versions };
-        return await ns.Metadata.TryReplaceAsync(key, MetadataLayout.KvDocument(keys, key, updated), tag, ct).ConfigureAwait(false) is null ? 0 : advanced;
+        bool saved = await ns.Metadata.TryReplaceAsync(key, MetadataLayout.KvDocument(keys, key, updated), tag, ct).ConfigureAwait(false) is not null;
+        logger.LogKvRetirementSaved(container.Mount, advanced, saved ? "saved" : "lost-race");
+        return saved ? advanced : 0;
     }
 
-    private static async Task<KvStoredVersion> AdvanceVersionAsync(
-        GatewayNamespace ns, MaterialPartition partition, DestroyPolicy policy, KvStoredVersion v, DateTimeOffset now, CancellationToken ct)
+    private async Task<KvStoredVersion> AdvanceVersionAsync(
+        GatewayNamespace ns, string mount, MaterialPartition partition, DestroyPolicy policy, KvStoredVersion v, DateTimeOffset now, CancellationToken ct)
     {
         if (!MaterialRecordId.TryParse(v.RecordId, out MaterialRecordId id))
         {
@@ -768,6 +898,7 @@ public sealed class KvService : IDisposable
             {
                 await ns.Material.MarkDestroyedAsync(partition, id, ct).ConfigureAwait(false);
                 next = next with { MaterialDestroyTagged = true };
+                logger.LogKvMaterialTagged(mount, v.Version, id.Value);
             }
 
             if ((next.MaterialDeletionDate ?? now) <= now)
@@ -775,17 +906,23 @@ public sealed class KvService : IDisposable
                 DeletionMode mode = policy.Mode == DestroyMode.Purge ? DeletionMode.Purge : DeletionMode.Window(policy.BackendRecoveryDays);
                 await ns.Material.ScheduleDeletionAsync(partition, id, mode, ct).ConfigureAwait(false);
                 next = next with { MaterialDeletionRequested = true };
+                logger.LogKvMaterialDeletionRequested(mount, v.Version, id.Value, mode.Kind, mode.WindowDays);
+            }
+            else
+            {
+                logger.LogKvMaterialDeletionNotDue(mount, v.Version, id.Value, Timestamp(next.MaterialDeletionDate));
             }
         }
         catch (StorageConflictException)
         {
             next = next with { MaterialDestroyTagged = true, MaterialDeletionRequested = true }; // already gone
+            logger.LogKvMaterialAlreadyGone(mount, v.Version, id.Value);
         }
 
         return next;
     }
 
-    private async Task PurgeQuietlyAsync(Context ctx, string recordId, CancellationToken ct)
+    private async Task PurgeQuietlyAsync(Context ctx, string recordId, string reason, CancellationToken ct)
     {
         if (!MaterialRecordId.TryParse(recordId, out MaterialRecordId id))
         {
@@ -796,6 +933,7 @@ public sealed class KvService : IDisposable
         try
         {
             await ctx.Ns.Material.ScheduleDeletionAsync(new MaterialPartition(ctx.Ns.Id), id, DeletionMode.Purge, ct).ConfigureAwait(false);
+            logger.LogKvRecordDiscarded(ctx.Mount.Path, id.Value, reason);
         }
         catch (Exception ex) when (ex is StorageConflictException or StorageUnavailableException)
         {

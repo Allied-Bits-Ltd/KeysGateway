@@ -75,6 +75,7 @@ public sealed class PlaintextCache : IDisposable
         {
             if (!entries.TryGetValue((ns, recordId), out Entry? entry))
             {
+                Logger.LogPlaintextCacheMiss(recordId, ns.Value);
                 return null;
             }
 
@@ -82,9 +83,11 @@ public sealed class PlaintextCache : IDisposable
             {
                 entries.Remove((ns, recordId));
                 CryptographicOperations.ZeroMemory(entry.Data);
+                Logger.LogPlaintextCacheExpired(recordId, ns.Value);
                 return null;
             }
 
+            Logger.LogPlaintextCacheHit(recordId, ns.Value);
             return KeyMaterial.CopyFrom(entry.Data);
         }
     }
@@ -107,17 +110,24 @@ public sealed class PlaintextCache : IDisposable
 
             if (entries.Count >= capacity)
             {
-                EvictExpired(now);
+                int expired = EvictExpired(now);
+                int evicted = 0;
                 if (entries.Count >= capacity)
                 {
                     KeyValuePair<(NamespaceId, string), Entry> oldest = entries.MinBy(e => e.Value.Expires);
                     entries.Remove(oldest.Key);
                     CryptographicOperations.ZeroMemory(oldest.Value.Data);
+                    evicted = 1;
+                    Logger.LogPlaintextCacheEvicted(oldest.Key.Item2, oldest.Key.Item1.Value);
                 }
+
+                Logger.LogPlaintextCacheFull(capacity, expired, evicted);
             }
 
             entries[(ns, recordId)] = new Entry(data, now + Ttl);
         }
+
+        Logger.LogPlaintextCacheStored(recordId, ns.Value, (int)Ttl.TotalSeconds);
     }
 
     /// <summary>Removes one entry (for example after a destroy).</summary>
@@ -130,6 +140,7 @@ public sealed class PlaintextCache : IDisposable
             if (entries.Remove((ns, recordId), out Entry? old))
             {
                 CryptographicOperations.ZeroMemory(old.Data);
+                Logger.LogPlaintextCacheRemoved(recordId, ns.Value);
             }
         }
     }
@@ -144,17 +155,21 @@ public sealed class PlaintextCache : IDisposable
                 CryptographicOperations.ZeroMemory(entry.Data);
             }
 
+            Logger.LogPlaintextCacheCleared(entries.Count);
             entries.Clear();
         }
     }
 
-    private void EvictExpired(DateTimeOffset now)
+    private int EvictExpired(DateTimeOffset now)
     {
-        foreach (KeyValuePair<(NamespaceId, string), Entry> expired in entries.Where(e => now >= e.Value.Expires).ToList())
+        List<KeyValuePair<(NamespaceId, string), Entry>> expired = entries.Where(e => now >= e.Value.Expires).ToList();
+        foreach (KeyValuePair<(NamespaceId, string), Entry> entry in expired)
         {
-            entries.Remove(expired.Key);
-            CryptographicOperations.ZeroMemory(expired.Value.Data);
+            entries.Remove(entry.Key);
+            CryptographicOperations.ZeroMemory(entry.Value.Data);
         }
+
+        return expired.Count;
     }
 
     private sealed record Entry(byte[] Data, DateTimeOffset Expires);

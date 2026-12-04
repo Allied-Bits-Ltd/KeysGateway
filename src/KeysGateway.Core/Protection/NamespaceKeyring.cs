@@ -56,10 +56,16 @@ public sealed class NamespaceKeyring : IDisposable
     {
         ArgumentNullException.ThrowIfNull(ns);
         Lazy<Task<NamespaceKeys>> lazy = keys.GetOrAdd(ns.Id, _ => new Lazy<Task<NamespaceKeys>>(() => LoadKeysAsync(ns, CancellationToken.None)));
+        bool cached = lazy.IsValueCreated;
         Task<NamespaceKeys> task = lazy.Value;
         if (task.IsFaulted || task.IsCanceled)
         {
             keys.TryRemove(new KeyValuePair<NamespaceId, Lazy<Task<NamespaceKeys>>>(ns.Id, lazy));
+            logger.LogKeyringLoadFailed(ns.Id.Value, task.Exception?.InnerException?.GetType().Name ?? nameof(TaskCanceledException));
+        }
+        else if (cached && task.IsCompletedSuccessfully)
+        {
+            logger.LogKeyringHit(ns.Id.Value);
         }
 
         return task.WaitAsync(ct);
@@ -74,16 +80,18 @@ public sealed class NamespaceKeyring : IDisposable
             MetaEntry? entry = await ns.Metadata.GetAsync(rootKey, ct).ConfigureAwait(false);
             if (entry is not null)
             {
-                return Checked(ns, await UnwrapRootAsync(ns, entry, ct).ConfigureAwait(false));
+                return Checked(ns, await UnwrapRootAsync(ns, entry, logger, ct).ConfigureAwait(false));
             }
 
             if (enforceRootKeyCheck && ns.Options.RootKeyCheck is not null)
             {
+                logger.LogRootKeyMissingPinned(ns.Id.Value, nameof(NamespaceOptions.RootKeyCheck));
                 throw MissingPinnedRoot();
             }
 
             using KeyMaterial fresh = KeyMaterial.Generate(32);
             WrappedKey newWrapped = await ns.Protector.WrapAsync(fresh.Memory, context, ct).ConfigureAwait(false);
+            logger.LogRootKeyCreating(ns.Id.Value, newWrapped.ProviderName, newWrapped.KeyId, newWrapped.Algorithm);
             RootKeyDocument newDoc = new(newWrapped.ProviderName, newWrapped.KeyId, newWrapped.Algorithm, Convert.ToBase64String(newWrapped.Ciphertext.Span), time.GetUtcNow());
             byte[] body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(newDoc, CoreJson.Options);
             if (await ns.Metadata.TryInsertAsync(rootKey, new MetaDocument(body, new Dictionary<string, string>(StringComparer.Ordinal)), ct).ConfigureAwait(false) is not null)
@@ -95,6 +103,7 @@ public sealed class NamespaceKeyring : IDisposable
             }
 
             // Another instance created it first; read theirs.
+            logger.LogRootKeyCreateRace(ns.Id.Value, attempt + 1);
         }
 
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.RootKeyInitializationFailed.GetValue(c)));
@@ -111,48 +120,79 @@ public sealed class NamespaceKeyring : IDisposable
     /// The root key document is malformed, cannot be unwrapped, does not match the configured
     /// <see cref="NamespaceOptions.RootKeyCheck"/>, or is missing although one is configured (IntegrityFailure).
     /// </exception>
-    internal static async Task<NamespaceKeys?> LoadExistingAsync(GatewayNamespace ns, CancellationToken ct)
+    internal static Task<NamespaceKeys?> LoadExistingAsync(GatewayNamespace ns, CancellationToken ct)
+        => LoadExistingAsync(ns, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, ct);
+
+    /// <summary>
+    /// Loads the keys of a namespace whose root key already exists, without creating one, logging the root key and pin
+    /// check (Debug). Returns <see langword="null"/> when the namespace has no root key document.
+    /// </summary>
+    /// <param name="ns">The namespace.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="ct">A cancellation token.</param>
+    /// <returns>The keys (the caller disposes them), or <see langword="null"/>.</returns>
+    internal static async Task<NamespaceKeys?> LoadExistingAsync(GatewayNamespace ns, ILogger logger, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(ns);
         MetaEntry? entry = await ns.Metadata.GetAsync(new MetaKey(new MetaPartition(ns.Id), MetadataLayout.RootKey), ct).ConfigureAwait(false);
         if (entry is null)
         {
-            return ns.Options.RootKeyCheck is null ? null : throw MissingPinnedRoot();
+            if (ns.Options.RootKeyCheck is null)
+            {
+                return null;
+            }
+
+            logger.LogRootKeyMissingPinned(ns.Id.Value, nameof(NamespaceOptions.RootKeyCheck));
+            throw MissingPinnedRoot();
         }
 
-        NamespaceKeys loaded = await UnwrapRootAsync(ns, entry, ct).ConfigureAwait(false);
-        VerifyPin(ns, loaded);
+        NamespaceKeys loaded = await UnwrapRootAsync(ns, entry, logger, ct).ConfigureAwait(false);
+        VerifyPin(ns, loaded, logger);
         return loaded;
     }
 
     /// <summary>Throws (and disposes the keys) if they do not match the configured check value.</summary>
-    private static void VerifyPin(GatewayNamespace ns, NamespaceKeys keys)
+    private static void VerifyPin(GatewayNamespace ns, NamespaceKeys keys, ILogger logger)
     {
-        if (ns.Options.RootKeyCheck is { } expected
-            && !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(keys.CheckValue)))
+        if (ns.Options.RootKeyCheck is not { } expected)
+        {
+            logger.LogRootKeyPinAbsent(ns.Id.Value, nameof(NamespaceOptions.RootKeyCheck));
+            return;
+        }
+
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(keys.CheckValue)))
         {
             keys.Dispose();
+            logger.LogRootKeyPinMismatch(ns.Id.Value, nameof(NamespaceOptions.RootKeyCheck));
             throw new GatewayException(
                 GatewayError.IntegrityFailure,
                 new LocalizedMessage(c => CoreMessages.RootKeyCheckMismatch.Filled(c, nameof(NamespaceOptions.RootKeyCheck))));
         }
+
+        logger.LogRootKeyPinMatched(ns.Id.Value, nameof(NamespaceOptions.RootKeyCheck));
     }
 
     private static GatewayException MissingPinnedRoot() => new(
         GatewayError.IntegrityFailure,
         new LocalizedMessage(c => CoreMessages.RootKeyDocumentMissingWhilePinned.Filled(c, nameof(NamespaceOptions.RootKeyCheck))));
 
-    private static async Task<NamespaceKeys> UnwrapRootAsync(GatewayNamespace ns, MetaEntry entry, CancellationToken ct)
+    private static async Task<NamespaceKeys> UnwrapRootAsync(GatewayNamespace ns, MetaEntry entry, ILogger logger, CancellationToken ct)
     {
-        RootKeyDocument doc;
+        RootKeyDocument? doc;
         try
         {
-            doc = System.Text.Json.JsonSerializer.Deserialize<RootKeyDocument>(entry.Document.Body.Span, CoreJson.Options)
-                ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)));
+            doc = System.Text.Json.JsonSerializer.Deserialize<RootKeyDocument>(entry.Document.Body.Span, CoreJson.Options);
         }
         catch (System.Text.Json.JsonException ex)
         {
+            logger.LogRootKeyDocumentMalformed(ns.Id.Value, ex.GetType().Name);
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)), ex);
+        }
+
+        if (doc is null)
+        {
+            logger.LogRootKeyDocumentMalformed(ns.Id.Value, "null");
+            throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)));
         }
 
         WrappedKey wrapped;
@@ -162,16 +202,19 @@ public sealed class NamespaceKeyring : IDisposable
         }
         catch (FormatException ex)
         {
+            logger.LogRootKeyDocumentMalformed(ns.Id.Value, ex.GetType().Name);
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyDocumentMalformed.GetValue(c)), ex);
         }
 
         try
         {
             using KeyMaterial root = await ns.Protector.UnwrapAsync(wrapped, new ProtectionContext(ns.Id, "ns-root"), ct).ConfigureAwait(false);
+            logger.LogRootKeyLoaded(ns.Id.Value, doc.Provider, doc.KeyId, doc.Algorithm, doc.Created.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
             return new NamespaceKeys(ns.Id, root.Span);
         }
         catch (CryptographicException ex)
         {
+            logger.LogRootKeyUnwrapFailed(ns.Id.Value, doc.Provider, doc.KeyId, ex.GetType().Name);
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.RootKeyUnwrapFailed.GetValue(c)), ex);
         }
     }
@@ -181,7 +224,7 @@ public sealed class NamespaceKeyring : IDisposable
     {
         if (enforceRootKeyCheck)
         {
-            VerifyPin(ns, loaded);
+            VerifyPin(ns, loaded, logger);
             ReportIfNotPinned(ns, loaded.CheckValue);
         }
 
