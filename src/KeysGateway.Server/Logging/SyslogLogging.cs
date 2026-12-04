@@ -31,7 +31,9 @@ internal static class SyslogLogging
 #pragma warning restore CA2000
         if (provider is not null)
         {
-            logging.Services.AddSingleton<ILoggerProvider>(provider);
+            // Registered through a factory: the container disposes what a factory returns (sending the queued messages at
+            // shutdown), but never an instance registered as it is.
+            logging.Services.AddSingleton<ILoggerProvider>(_ => provider);
         }
 
         return errors;

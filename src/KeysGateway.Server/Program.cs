@@ -81,13 +81,17 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 GatewayConfiguration config = new();
 builder.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(config);
 
-// The optional syslog output (Logging:Syslog). It is added before anything logs.
-IReadOnlyList<string> syslogErrors = builder.Logging.AddSyslog(builder.Configuration, Console.Error);
-if (syslogErrors.Count > 0)
+// The optional syslog output (Logging:Syslog) and log file (Logging:File), and the Event Log source
+// (Logging:EventLog:SourceName). They are added before anything logs.
+List<string> loggingErrors = [.. builder.Logging.AddSyslog(builder.Configuration, Console.Error)];
+loggingErrors.AddRange(builder.Logging.AddFileLog(builder.Configuration, builder.Environment.ContentRootPath, Console.Error));
+if (loggingErrors.Count > 0)
 {
-    Console.Error.WriteLine(new GatewayConfigurationException(syslogErrors).Message);
+    Console.Error.WriteLine(new GatewayConfigurationException(loggingErrors).Message);
     return 1;
 }
+
+builder.Services.ConfigureEventLogSource(builder.Configuration);
 
 // The components built here log before the host exists: their events are held and replayed once it does.
 using DeferredLoggerFactory startupLoggers = new();
@@ -238,6 +242,7 @@ builder.Services.AddHostedService(sp => new ConfigurationReloader(
 
 WebApplication app = builder.Build();
 startupLoggers.Attach(app.Services.GetRequiredService<ILoggerFactory>());
+app.Services.ReportFileLogFailuresThroughLog();
 if (localizationWarning is not null)
 {
     app.Logger.LogLocalizationWarning(localizationWarning);

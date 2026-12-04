@@ -596,8 +596,12 @@ Reload: no.
 ### `Logging`
 
 The standard .NET logging section. With no `Logging` section, the default level is `Information` and logs go to the
-console. Under systemd the console output is formatted for the journal; as a Windows service, the .NET Windows service
-integration also writes to the Windows event log.
+console. Under systemd the console output is formatted for the journal. On Windows, warnings and errors also go to the
+Windows Event Log (see [`Logging:EventLog`](#loggingeventlog)). Two more outputs are optional:
+a rolling log file ([`Logging:File`](#loggingfile)) and syslog ([`Logging:Syslog`](#loggingsyslog)).
+
+A Windows service has no console. Its Information events, the audit trail included, therefore reach only the log
+file, and syslog if that is configured. Turn on the log file for a service.
 
 | Category | Contents |
 |---|---|
@@ -629,6 +633,69 @@ effective configuration at start-up. `Trace` adds internal detail for developers
 routing, SQL operations by name, retries and state changes. Neither level ever logs key material, secret values,
 tokens, passwords, peppers or credentials. Both are verbose, so turn them on for the categories you are looking at,
 for example `"KeysGateway.Kmip": "Debug"`. See [Operations](operations.md#log-levels) for what each level contains.
+
+#### `Logging:File`
+
+Writes the log to a file that is rolled over at a size limit. It is off until `Path` is set. The gateway's own code
+writes the file; no logging library is involved.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Path` | — | The log file, for example `logs/keysgateway.log`. A relative path is resolved against the content root, the directory the `appsettings` files are read from. Empty means no log file. |
+| `RollSizeBytes` | `10485760` (10 MiB) | When the next message would make the file larger than this, the file is rolled over (65536 to 2147483647). |
+| `RetainedFiles` | `10` | How many rolled-over files are kept (0–1000). `keysgateway.1.log` is the newest, and the oldest is deleted. With `0`, the file is deleted when it is full. |
+| `FormatterName` | `text` | `text`: one line per message, `<UTC time> <level> <category>[<event ID>] <message>`. Further lines of a message or exception are indented by four spaces, so no logged text can pass for a new event. `json`: one JSON object per line, with `time`, `level`, `category`, `eventId`, `eventName`, `message` and `exception`. |
+| `QueueCapacity` | `10000` | How many messages may wait to be written (1–1,000,000). When the queue is full, the oldest are dropped and counted. |
+| `LogLevel` | `Logging:LogLevel` | The standard per-provider filters: the minimum level per category for the file only. |
+
+The file gets the same messages as the other outputs. No level writes key material, secret values, tokens, passwords
+or credentials, so the audit trail (`KeysGateway.Audit`, event 9001) is safe to keep in it.
+
+The gateway creates a missing directory. On Linux and macOS, the directory it creates is readable by the service
+account only (0700), and so is the file (0600). An existing file is restricted to 0600 when it is opened. On Windows
+the directory and files inherit the ACL of the parent directory. Other programs can read the file while it is
+written.
+
+Logging never waits for the disk. If the file cannot be written (a full disk, missing permission), the gateway keeps
+running. It reports the failure once: on standard error, and as event 5305 through the other outputs (Event Log,
+journal, syslog). Messages are lost until the file can be written again, which is retried every 5 seconds. Then the
+number lost is written into the file, and event 5306 is logged. On Windows, a program that holds the file open without
+delete sharing can prevent the roll-over (event 5307). Writing then goes on in the current file, and the roll-over is
+retried every 5 seconds. When the server stops, queued messages are written for up to 3 seconds. An invalid
+`Logging:File` setting stops the start-up with a configuration error.
+
+Example: a service on Windows that keeps everything from `Information` in the file, and warnings in the Event Log:
+
+```json
+{
+  "Logging": {
+    "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" },
+    "File": {
+      "Path": "C:\\ProgramData\\KeysGateway\\logs\\keysgateway.log",
+      "RetainedFiles": 20
+    }
+  }
+}
+```
+
+#### `Logging:EventLog`
+
+On Windows, .NET writes the log to the Application log of the Windows Event Log.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SourceName` | `KeysGateway` | The event source. |
+| `LogLevel` | `Warning` | The standard per-provider filters. Only warnings and errors are written unless you set, for example, `"LogLevel": { "Default": "Information" }`. |
+
+A source must be registered before anything can be written under it, and registering it needs an administrator. The
+service account cannot do it. The Windows installer registers `KeysGateway`. For an XCOPY installation, or a different
+`SourceName`, register it once from an elevated PowerShell:
+
+```powershell
+[System.Diagnostics.EventLog]::CreateEventSource('KeysGateway', 'Application')
+```
+
+Until the source is registered, nothing reaches the Event Log; the gateway runs on.
 
 #### `Logging:Syslog`
 
@@ -686,8 +753,8 @@ Example: debug-level syslog over TLS to a central server, with the console uncha
 }
 ```
 
-Reload: the `LogLevel` filters follow the standard .NET behaviour and apply when the configuration file changes. The
-other settings take effect at the next start.
+Reload: the `LogLevel` filters of every output follow the standard .NET behaviour and apply when the configuration
+file changes. The other `Logging:Syslog`, `Logging:File` and `Logging:EventLog` settings take effect at the next start.
 
 ## Complete examples
 

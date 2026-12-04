@@ -100,6 +100,19 @@ the level of this category above Information, or the events are dropped.
 The gateway writes no tokens, peppers, keys or secret values to its log. Under systemd (`Type=notify`) or the Windows
 service manager it integrates with the service manager's logging.
 
+Where the log goes:
+
+- **Console:** always. Under systemd, the console output is written to the journal (`journalctl -u keysgateway`).
+- **Windows Event Log:** on Windows, warnings and errors go to the Application log under the source `KeysGateway`
+  (`Logging:EventLog:SourceName`). The installer registers the source. An XCOPY installation registers it once as an
+  administrator (see [`Logging:EventLog`](configuration.md#loggingeventlog)); until then the Event Log gets nothing.
+- **Log file:** when `Logging:File:Path` is set, a file rolled over at a size limit
+  ([`Logging:File`](configuration.md#loggingfile)). A Windows service has no console, so the file is where its
+  Information events, the audit trail included, go.
+- **Syslog:** when `Logging:Syslog:Enabled` is true ([`Logging:Syslog`](configuration.md#loggingsyslog)).
+
+Each output has its own level filters under `Logging:<Output>:LogLevel` (`Console`, `EventLog`, `File`, `Syslog`).
+
 Each project has its own range of event IDs. A test checks that every log message uses an ID from its project's range,
 and that no two messages share an ID:
 
@@ -155,6 +168,9 @@ The events logged today:
 | 5302 | Warning | `{Warning}`: a start-up warning of the configuration (new empty SQLite database, plaintext cache on, unsafe or unreachable backend) | read the warning |
 | 5303 | Warning | `The health endpoints are not served: the Vault API is disabled and Health:Url is not set.` | set `Health:Url` or disable `Health` |
 | 5304 | Warning | `{Count} start-up log events were dropped ...` | more than 4,096 events before the logging providers started; usually `Trace` for everything |
+| 5305 | Warning | `Cannot write the log file {Path} ({Reason}) ...` | the log file is not being written (full disk, permissions); fix it, the gateway retries every 5 seconds |
+| 5306 | Information | `Writing the log file {Path} again` | the log file works again; the number of lost messages is in the file |
+| 5307 | Warning | `Cannot roll over the log file {Path} ({Reason}) ...` | on Windows, usually a program that holds the file open without delete sharing; writing goes on in the current file |
 | 6001 | Information | `Configuration reloaded: ...` | reload applied |
 | 6002 | Error | `The changed configuration is invalid and was not applied; the running settings stay: {Problems}` | fix the configuration |
 | 6003 | Warning | `The configuration changed in settings that need a restart ...` | restart when convenient |

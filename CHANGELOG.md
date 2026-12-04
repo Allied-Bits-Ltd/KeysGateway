@@ -38,9 +38,16 @@ The first release will be 1.0.0.
   configurable facility.
 - Events logged during start-up, before the logging providers exist, are held and written once they start (event
   5304 reports any that were dropped).
+- Optional rolling log file (`Logging:File`, off until `Path` is set): text or JSON lines, rolled over at a size limit
+  with a configurable number of old files kept, owner-only on Linux and macOS. A failed write never stops the gateway
+  (events 5305–5307). A relative path is resolved against the content root.
+- `Logging:EventLog:SourceName` sets the Windows Event Log source.
 
 ### Changed
 
 - The SQLite material store uses the configured busy timeout; it always waited 5 seconds for a locked database.
+- The Windows Event Log source is `KeysGateway` (it was `.NET Runtime` in a console and `KeysGateway.Server` as a
+  service). Register it once as an administrator; the installer does.
+- The syslog output sends its queued messages when the server stops; they could be lost before.
 - `TtlvItem` accessors throw `TtlvWrongTypeException`, a new public type derived from `InvalidOperationException`
   that carries the tag and the actual and expected types. `TtlvFormatException` has a new `Tag` property.
