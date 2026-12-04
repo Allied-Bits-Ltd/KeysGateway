@@ -1,8 +1,8 @@
-using System.Globalization;
 using System.Runtime.CompilerServices;
 
 using KeysGateway.Health;
 using KeysGateway.Storage;
+using KeysGateway.Storage.Sqlite.Translations;
 
 using Microsoft.Data.Sqlite;
 
@@ -24,6 +24,7 @@ namespace KeysGateway.Storage.Sqlite;
 /// </remarks>
 public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, IDisposable
 {
+    // fixed text: SQL
     private const string Schema = """
         CREATE TABLE IF NOT EXISTS kg_material (
             ns TEXT NOT NULL COLLATE BINARY,
@@ -70,7 +71,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.Path) || options.Path.StartsWith(':') || options.Path.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException("A database file path is required.", nameof(options));
+            throw new ArgumentException(SqliteStorageMessages.DatabaseFilePathRequired.CurrentValue, nameof(options));
         }
 
         string fullPath = Path.GetFullPath(options.Path);
@@ -78,7 +79,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         SqliteMaterialStore store = new(fullPath, options.BusyTimeoutMilliseconds, time ?? TimeProvider.System);
         await using SqliteConnection connection = await store.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand wal = connection.CreateCommand();
-        wal.CommandText = "PRAGMA journal_mode=WAL;";
+        wal.CommandText = "PRAGMA journal_mode=WAL;"; // fixed text: SQL
         await wal.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand create = connection.CreateCommand();
         create.CommandText = Schema;
@@ -93,7 +94,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         ArgumentNullException.ThrowIfNull(record);
         await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand insert = connection.CreateCommand();
-        insert.CommandText = "INSERT INTO kg_material (ns, id, format, payload, created) VALUES ($ns, $id, $format, $payload, $created);";
+        insert.CommandText = "INSERT INTO kg_material (ns, id, format, payload, created) VALUES ($ns, $id, $format, $payload, $created);"; // fixed text: SQL
         insert.Parameters.AddWithValue("$ns", partition.Namespace.Value);
         insert.Parameters.AddWithValue("$id", id.Value);
         insert.Parameters.AddWithValue("$format", record.FormatVersion);
@@ -109,12 +110,12 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
             ProtectedRecord? existing = await GetAnyAsync(connection, partition, id, cancellationToken).ConfigureAwait(false);
             if (existing is null || existing.FormatVersion != record.FormatVersion || !existing.Payload.Span.SequenceEqual(record.Payload.Span))
             {
-                throw new StorageConflictException("A material record with this identifier already exists.", ex);
+                throw new StorageConflictException(SqliteStorageMessages.MaterialRecordExists.CurrentValue, ex);
             }
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
         {
-            throw new StorageUnavailableException("The SQLite material database is busy.", ex);
+            throw new StorageUnavailableException(SqliteStorageMessages.MaterialDatabaseBusy.CurrentValue, ex);
         }
     }
 
@@ -123,7 +124,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     {
         await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand select = connection.CreateCommand();
-        select.CommandText = "SELECT format, payload, delete_after, destroyed FROM kg_material WHERE ns = $ns AND id = $id;";
+        select.CommandText = "SELECT format, payload, delete_after, destroyed FROM kg_material WHERE ns = $ns AND id = $id;"; // fixed text: SQL
         select.Parameters.AddWithValue("$ns", partition.Namespace.Value);
         select.Parameters.AddWithValue("$id", id.Value);
         await using SqliteDataReader reader = await select.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -146,13 +147,13 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         command.Parameters.AddWithValue("$id", id.Value);
         if (mode.Kind == DeletionKind.Purge || mode.WindowDays == 0)
         {
-            command.CommandText = "DELETE FROM kg_material WHERE ns = $ns AND id = $id;";
+            command.CommandText = "DELETE FROM kg_material WHERE ns = $ns AND id = $id;"; // fixed text: SQL
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return now;
         }
 
         DateTimeOffset after = now.AddDays(Math.Min(mode.WindowDays, Capabilities.MaxDeletionWindowDays));
-        command.CommandText = "UPDATE kg_material SET delete_after = $after WHERE ns = $ns AND id = $id AND delete_after IS NULL;";
+        command.CommandText = "UPDATE kg_material SET delete_after = $after WHERE ns = $ns AND id = $id AND delete_after IS NULL;"; // fixed text: SQL
         command.Parameters.AddWithValue("$after", after.ToUnixTimeSeconds());
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1 ? after : null;
     }
@@ -162,7 +163,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     {
         await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText = "UPDATE kg_material SET delete_after = NULL WHERE ns = $ns AND id = $id AND delete_after IS NOT NULL;";
+        command.CommandText = "UPDATE kg_material SET delete_after = NULL WHERE ns = $ns AND id = $id AND delete_after IS NOT NULL;"; // fixed text: SQL
         command.Parameters.AddWithValue("$ns", partition.Namespace.Value);
         command.Parameters.AddWithValue("$id", id.Value);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
@@ -173,7 +174,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     {
         await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText = "UPDATE kg_material SET destroyed = 1 WHERE ns = $ns AND id = $id;";
+        command.CommandText = "UPDATE kg_material SET destroyed = 1 WHERE ns = $ns AND id = $id;"; // fixed text: SQL
         command.Parameters.AddWithValue("$ns", partition.Namespace.Value);
         command.Parameters.AddWithValue("$id", id.Value);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -186,7 +187,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         await using (SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
         {
             await using SqliteCommand select = connection.CreateCommand();
-            select.CommandText = "SELECT id, created, destroyed, delete_after FROM kg_material WHERE ns = $ns ORDER BY id;";
+            select.CommandText = "SELECT id, created, destroyed, delete_after FROM kg_material WHERE ns = $ns ORDER BY id;"; // fixed text: SQL
             select.Parameters.AddWithValue("$ns", partition.Namespace.Value);
             await using SqliteDataReader reader = await select.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -212,7 +213,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     {
         await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM kg_material WHERE delete_after IS NOT NULL AND delete_after <= $now;";
+        command.CommandText = "DELETE FROM kg_material WHERE delete_after IS NOT NULL AND delete_after <= $now;"; // fixed text: SQL
         command.Parameters.AddWithValue("$now", time.GetUtcNow().ToUnixTimeSeconds());
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -239,13 +240,13 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         {
             await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             await using SqliteCommand probe = connection.CreateCommand();
-            probe.CommandText = "SELECT count(*) FROM kg_material;";
+            probe.CommandText = "SELECT count(*) FROM kg_material;"; // fixed text: SQL
             _ = await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
             return new BackendHealth(BackendHealthStatus.Healthy, "sqlite-material:" + DatabasePath, []);
         }
         catch (SqliteException ex)
         {
-            return new BackendHealth(BackendHealthStatus.Degraded, "sqlite-material:" + DatabasePath, ["the database is not accessible (SQLite error " + ex.SqliteErrorCode.ToString(CultureInfo.InvariantCulture) + ")"]);
+            return new BackendHealth(BackendHealthStatus.Degraded, "sqlite-material:" + DatabasePath, [SqliteStorageMessages.MaterialDatabaseNotAccessible.Filled(ex.SqliteErrorCode)]);
         }
     }
 
@@ -259,7 +260,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     private static async Task<ProtectedRecord?> GetAnyAsync(SqliteConnection connection, MaterialPartition partition, MaterialRecordId id, CancellationToken ct)
     {
         await using SqliteCommand select = connection.CreateCommand();
-        select.CommandText = "SELECT format, payload FROM kg_material WHERE ns = $ns AND id = $id;";
+        select.CommandText = "SELECT format, payload FROM kg_material WHERE ns = $ns AND id = $id;"; // fixed text: SQL
         select.Parameters.AddWithValue("$ns", partition.Namespace.Value);
         select.Parameters.AddWithValue("$id", id.Value);
         await using SqliteDataReader reader = await select.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -273,7 +274,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         {
             await connection.OpenAsync(ct).ConfigureAwait(false);
             await using SqliteCommand pragmas = connection.CreateCommand();
-            pragmas.CommandText = "PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;";
+            pragmas.CommandText = "PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;"; // fixed text: SQL
             await pragmas.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             return connection;
         }

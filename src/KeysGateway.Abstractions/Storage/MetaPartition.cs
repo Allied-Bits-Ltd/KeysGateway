@@ -1,3 +1,5 @@
+using KeysGateway.Translations;
+
 namespace KeysGateway.Storage;
 
 /// <summary>
@@ -11,7 +13,7 @@ public readonly record struct MetaPartition
     {
         if (ns.IsDefault)
         {
-            throw new ArgumentException("The namespace is uninitialized.", nameof(ns));
+            throw new ArgumentException(AbstractionsMessages.NamespaceUninitialized.CurrentValue, nameof(ns));
         }
 
         Namespace = ns;

@@ -1,3 +1,5 @@
+using KeysGateway.Translations;
+
 namespace KeysGateway.Storage;
 
 /// <summary>
@@ -19,12 +21,12 @@ public readonly record struct MetaKey
     {
         if (partition.Namespace.IsDefault)
         {
-            throw new ArgumentException("The partition is uninitialized.", nameof(partition));
+            throw new ArgumentException(AbstractionsMessages.PartitionUninitialized.CurrentValue, nameof(partition));
         }
 
         if (!IsValidKey(key))
         {
-            throw new ArgumentException("Invalid metadata key.", nameof(key));
+            throw new ArgumentException(AbstractionsMessages.InvalidMetadataKey.CurrentValue, nameof(key));
         }
 
         Partition = partition;

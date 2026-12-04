@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using KeysGateway.Storage.Sql.Translations;
 
 namespace KeysGateway.Storage.Sql;
 
@@ -36,13 +37,13 @@ internal static class IndexCodec
     {
         if (data.Length < 5 || data[0] != Format)
         {
-            throw new InvalidDataException("The stored index is malformed.");
+            throw new InvalidDataException(SqlStorageMessages.StoredIndexMalformed.CurrentValue);
         }
 
         int count = BinaryPrimitives.ReadInt32BigEndian(data[1..]);
         if (count < 0 || count > (data.Length - 5) / 8)
         {
-            throw new InvalidDataException("The stored index is malformed.");
+            throw new InvalidDataException(SqlStorageMessages.StoredIndexMalformed.CurrentValue);
         }
 
         Dictionary<string, string> fields = new(count, StringComparer.Ordinal);
@@ -53,13 +54,13 @@ internal static class IndexCodec
             string value = ReadString(data, ref offset);
             if (!fields.TryAdd(key, value))
             {
-                throw new InvalidDataException("The stored index is malformed.");
+                throw new InvalidDataException(SqlStorageMessages.StoredIndexMalformed.CurrentValue);
             }
         }
 
         if (offset != data.Length)
         {
-            throw new InvalidDataException("The stored index is malformed.");
+            throw new InvalidDataException(SqlStorageMessages.StoredIndexMalformed.CurrentValue);
         }
 
         return fields;
@@ -76,14 +77,14 @@ internal static class IndexCodec
     {
         if (data.Length - offset < 4)
         {
-            throw new InvalidDataException("The stored index is malformed.");
+            throw new InvalidDataException(SqlStorageMessages.StoredIndexMalformed.CurrentValue);
         }
 
         int length = BinaryPrimitives.ReadInt32BigEndian(data[offset..]);
         offset += 4;
         if (length < 0 || length > data.Length - offset)
         {
-            throw new InvalidDataException("The stored index is malformed.");
+            throw new InvalidDataException(SqlStorageMessages.StoredIndexMalformed.CurrentValue);
         }
 
         string value = Encoding.UTF8.GetString(data.Slice(offset, length));

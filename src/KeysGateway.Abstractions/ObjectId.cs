@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using KeysGateway.Translations;
 
 namespace KeysGateway;
 
@@ -14,7 +15,7 @@ public readonly record struct ObjectId
 
     /// <summary>Gets the identifier as 26 lowercase base32 characters.</summary>
     /// <exception cref="InvalidOperationException">The value is the uninitialized default.</exception>
-    public string Value => value ?? throw new InvalidOperationException("Uninitialized ObjectId.");
+    public string Value => value ?? throw new InvalidOperationException(AbstractionsMessages.UninitializedIdentifier.Filled(nameof(ObjectId)));
 
     /// <summary>Gets a value indicating whether this is the uninitialized default value.</summary>
     public bool IsDefault => value is null;

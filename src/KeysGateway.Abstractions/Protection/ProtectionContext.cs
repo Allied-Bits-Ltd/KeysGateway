@@ -11,7 +11,7 @@ public sealed record ProtectionContext(NamespaceId Namespace, string Purpose)
     /// <returns>The pairs.</returns>
     public IReadOnlyList<KeyValuePair<string, string>> ToPairs() =>
     [
-        new("kg:ns", Namespace.Value),
-        new("kg:purpose", Purpose),
+        new("kg:ns", Namespace.Value), // fixed text: protection context key bound to wrapped keys
+        new("kg:purpose", Purpose), // fixed text: protection context key bound to wrapped keys
     ];
 }

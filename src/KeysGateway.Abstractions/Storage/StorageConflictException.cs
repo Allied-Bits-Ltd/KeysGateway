@@ -1,3 +1,5 @@
+using KeysGateway.Translations;
+
 namespace KeysGateway.Storage;
 
 /// <summary>
@@ -7,7 +9,7 @@ public sealed class StorageConflictException : Exception
 {
     /// <summary>Initializes a new instance of the <see cref="StorageConflictException"/> class.</summary>
     public StorageConflictException()
-        : base("The storage operation conflicts with existing data.")
+        : base(AbstractionsMessages.StorageConflict.CurrentValue)
     {
     }
 

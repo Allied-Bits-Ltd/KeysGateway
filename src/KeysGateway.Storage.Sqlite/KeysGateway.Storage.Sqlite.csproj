@@ -8,6 +8,7 @@
     <ProjectReference Include="..\KeysGateway.Storage.Sql\KeysGateway.Storage.Sql.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="AlliedBits.Tlumach" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
   </ItemGroup>
   <ItemGroup>

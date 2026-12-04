@@ -1,0 +1,20 @@
+{
+  "@@locale": "en",
+  "UnknownSchemaVersion": "Unknown schema version.",
+  "WalModeFailed": "The SQLite database could not be switched to WAL journal mode.",
+  "NotSqliteConnection": "The connection is not a SQLite connection.",
+  "DatabaseFilePathRequired": "A database file path is required.",
+  "MaterialRecordExists": "A material record with this identifier already exists.",
+  "MaterialDatabaseBusy": "The SQLite material database is busy.",
+  "MaterialDatabaseNotAccessible": "the database is not accessible (SQLite error {ErrorCode})",
+  "@MaterialDatabaseNotAccessible": {
+    "description": "A health problem of the SQLite material store. ErrorCode is the SQLite result code.",
+    "placeholders": { "ErrorCode": { "type": "int" } }
+  },
+  "BackupDestinationIsDatabase": "The backup destination must differ from the database file.",
+  "MetadataDatabaseUnavailable": "The metadata database is busy or unavailable.",
+  "DatabasePathRequired": "The database path is required.",
+  "BusyTimeoutNegative": "The busy timeout must not be negative.",
+  "PathNotDatabaseFile": "The path must be a database file path.",
+  "NetworkFileSystem": "The SQLite database must be on a local disk; network file systems (SMB, NFS) are not supported because their locking is unreliable."
+}

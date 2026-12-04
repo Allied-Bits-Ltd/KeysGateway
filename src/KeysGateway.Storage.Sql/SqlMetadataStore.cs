@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
+using KeysGateway.Storage.Sql.Translations;
 
 namespace KeysGateway.Storage.Sql;
 
@@ -49,11 +50,11 @@ public class SqlMetadataStore : IMetadataStore
         pIdx = dialect.ParameterName("idx");
         pField = dialect.ParameterName("f");
         pValue = dialect.ParameterName("val");
-        selectSql = $"SELECT version, body, idx FROM kg_meta WHERE ns = {pNs} AND k = {pKey}";
-        insertSql = $"INSERT INTO kg_meta (ns, k, version, body, idx) VALUES ({pNs}, {pKey}, 1, {pBody}, {pIdx})";
-        updateSql = $"UPDATE kg_meta SET body = {pBody}, idx = {pIdx}, version = version + 1 WHERE ns = {pNs} AND k = {pKey} AND version = {pVersion}";
-        deleteIndexSql = $"DELETE FROM kg_meta_index WHERE ns = {pNs} AND k = {pKey}";
-        insertIndexSql = $"INSERT INTO kg_meta_index (ns, k, field, value) VALUES ({pNs}, {pKey}, {pField}, {pValue})";
+        selectSql = $"SELECT version, body, idx FROM kg_meta WHERE ns = {pNs} AND k = {pKey}"; // fixed text: SQL
+        insertSql = $"INSERT INTO kg_meta (ns, k, version, body, idx) VALUES ({pNs}, {pKey}, 1, {pBody}, {pIdx})"; // fixed text: SQL
+        updateSql = $"UPDATE kg_meta SET body = {pBody}, idx = {pIdx}, version = version + 1 WHERE ns = {pNs} AND k = {pKey} AND version = {pVersion}"; // fixed text: SQL
+        deleteIndexSql = $"DELETE FROM kg_meta_index WHERE ns = {pNs} AND k = {pKey}"; // fixed text: SQL
+        insertIndexSql = $"INSERT INTO kg_meta_index (ns, k, field, value) VALUES ({pNs}, {pKey}, {pField}, {pValue})"; // fixed text: SQL
     }
 
     /// <inheritdoc/>
@@ -100,7 +101,7 @@ public class SqlMetadataStore : IMetadataStore
                     if (current > dialect.LatestSchemaVersion)
                     {
                         throw new InvalidOperationException(
-                            $"The metadata database schema version {current} is newer than the supported version {dialect.LatestSchemaVersion}.");
+                            SqlStorageMessages.SchemaVersionTooNew.Filled(current, dialect.LatestSchemaVersion));
                     }
 
                     for (int version = current + 1; version <= dialect.LatestSchemaVersion; version++)
@@ -110,7 +111,7 @@ public class SqlMetadataStore : IMetadataStore
                             await ExecuteAsync(connection, transaction, statement, cancellationToken).ConfigureAwait(false);
                         }
 
-                        DbCommand record = CreateCommand(connection, transaction, $"INSERT INTO kg_schema (version) VALUES ({pVersion})");
+                        DbCommand record = CreateCommand(connection, transaction, $"INSERT INTO kg_schema (version) VALUES ({pVersion})"); // fixed text: SQL
                         await using (record.ConfigureAwait(false))
                         {
                             AddParameter(record, pVersion, DbType.Int64, (long)version);
@@ -264,12 +265,12 @@ public class SqlMetadataStore : IMetadataStore
         ArgumentNullException.ThrowIfNull(filter);
         if (partition.Namespace.IsDefault)
         {
-            throw new ArgumentException("The partition is uninitialized.", nameof(partition));
+            throw new ArgumentException(SqlStorageMessages.PartitionUninitialized.CurrentValue, nameof(partition));
         }
 
         if (page.Limit < 1)
         {
-            throw new ArgumentException("The page is uninitialized.", nameof(page));
+            throw new ArgumentException(SqlStorageMessages.PageUninitialized.CurrentValue, nameof(page));
         }
 
         return QueryIteratorAsync(partition, filter, page, cancellationToken);
@@ -306,7 +307,7 @@ public class SqlMetadataStore : IMetadataStore
 
     private static async Task<int> ReadSchemaVersionAsync(DbConnection connection, DbTransaction? transaction, CancellationToken cancellationToken)
     {
-        DbCommand query = CreateCommand(connection, transaction, "SELECT MAX(version) FROM kg_schema");
+        DbCommand query = CreateCommand(connection, transaction, "SELECT MAX(version) FROM kg_schema"); // fixed text: SQL
         await using (query.ConfigureAwait(false))
         {
             object? result = await query.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
@@ -346,7 +347,7 @@ public class SqlMetadataStore : IMetadataStore
 
     private static string Namespace(MetaKey key)
         => key.Partition.Namespace.IsDefault || key.Key is null
-            ? throw new ArgumentException("The key is uninitialized.", nameof(key))
+            ? throw new ArgumentException(SqlStorageMessages.KeyUninitialized.CurrentValue, nameof(key))
             : key.Partition.Namespace.Value;
 
     private static List<KeyValuePair<string, string>> IndexFields(IReadOnlyDictionary<string, string> index)
@@ -357,7 +358,7 @@ public class SqlMetadataStore : IMetadataStore
         {
             if (pair.Key is null || pair.Value is null)
             {
-                throw new ArgumentException("Index fields and values must not be null.", nameof(index));
+                throw new ArgumentException(SqlStorageMessages.IndexValuesNull.CurrentValue, nameof(index));
             }
 
             fields.Add(pair);
@@ -381,7 +382,7 @@ public class SqlMetadataStore : IMetadataStore
     }
 
     private static StorageUnavailableException Unavailable(DbException ex)
-        => new("The metadata database is busy or unavailable.", ex);
+        => new(SqlStorageMessages.DatabaseUnavailable.CurrentValue, ex);
 
     private async Task InsertIndexRowsAsync(
         DbConnection connection,
@@ -437,7 +438,7 @@ public class SqlMetadataStore : IMetadataStore
                 DbCommand command = connection.CreateCommand();
                 await using (command.ConfigureAwait(false))
                 {
-                    StringBuilder sql = new($"SELECT m.k, m.version, m.body, m.idx FROM kg_meta m WHERE m.ns = {pNs}");
+                    StringBuilder sql = new($"SELECT m.k, m.version, m.body, m.idx FROM kg_meta m WHERE m.ns = {pNs}"); // fixed text: SQL
                     AddParameter(command, pNs, DbType.String, ns);
                     if (filter.KeyPrefix.Length > 0)
                     {
@@ -460,19 +461,19 @@ public class SqlMetadataStore : IMetadataStore
                     {
                         if (condition.Key is null || condition.Value is null)
                         {
-                            throw new ArgumentException("Index filter fields and values must not be null.", nameof(filter));
+                            throw new ArgumentException(SqlStorageMessages.IndexFilterValuesNull.CurrentValue, nameof(filter));
                         }
 
                         string pf = dialect.ParameterName(string.Create(CultureInfo.InvariantCulture, $"f{i}"));
                         string pv = dialect.ParameterName(string.Create(CultureInfo.InvariantCulture, $"v{i}"));
-                        sql.Append(CultureInfo.InvariantCulture, $" AND EXISTS (SELECT 1 FROM kg_meta_index x WHERE x.ns = m.ns AND x.k = m.k AND x.field = {pf} AND x.value = {pv})");
+                        sql.Append(CultureInfo.InvariantCulture, $" AND EXISTS (SELECT 1 FROM kg_meta_index x WHERE x.ns = m.ns AND x.k = m.k AND x.field = {pf} AND x.value = {pv})"); // fixed text: SQL
                         AddParameter(command, pf, DbType.String, condition.Key);
                         AddParameter(command, pv, DbType.String, condition.Value);
                         i++;
                     }
 
                     string pLimit = dialect.ParameterName("lim");
-                    sql.Append(" ORDER BY m.k ").Append(dialect.LimitClause(pLimit));
+                    sql.Append(" ORDER BY m.k ").Append(dialect.LimitClause(pLimit)); // fixed text: SQL
                     AddParameter(command, pLimit, DbType.Int64, (long)page.Limit);
 #pragma warning disable CA2100 // SQL text is assembled from constants and dialect placeholders only; all values are bound parameters.
                     command.CommandText = sql.ToString();

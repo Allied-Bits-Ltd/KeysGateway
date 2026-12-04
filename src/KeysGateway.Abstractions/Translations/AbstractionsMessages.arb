@@ -1,0 +1,16 @@
+{
+  "@@locale": "en",
+  "UninitializedIdentifier": "Uninitialized {Type}.",
+  "@UninitializedIdentifier": {
+    "description": "An identifier value (ObjectId, NamespaceId, MaterialRecordId) is the uninitialized default. Type is the type name.",
+    "placeholders": { "Type": { "type": "String" } }
+  },
+  "InvalidNamespaceIdentifier": "Invalid namespace identifier.",
+  "NamespaceUninitialized": "The namespace is uninitialized.",
+  "PartitionUninitialized": "The partition is uninitialized.",
+  "InvalidKeyPrefix": "Invalid key prefix.",
+  "InvalidMetadataKey": "Invalid metadata key.",
+  "InvalidKey": "Invalid key.",
+  "StorageConflict": "The storage operation conflicts with existing data.",
+  "StorageUnavailable": "The storage backend is unavailable."
+}

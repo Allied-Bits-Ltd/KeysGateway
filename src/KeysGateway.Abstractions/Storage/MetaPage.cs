@@ -1,3 +1,5 @@
+using KeysGateway.Translations;
+
 namespace KeysGateway.Storage;
 
 /// <summary>
@@ -17,7 +19,7 @@ public readonly record struct MetaPage
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MaxLimit);
         if (afterKey is not null && !MetaKey.IsValidKey(afterKey))
         {
-            throw new ArgumentException("Invalid key.", nameof(afterKey));
+            throw new ArgumentException(AbstractionsMessages.InvalidKey.CurrentValue, nameof(afterKey));
         }
 
         AfterKey = afterKey;

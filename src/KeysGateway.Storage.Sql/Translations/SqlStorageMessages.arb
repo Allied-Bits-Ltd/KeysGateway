@@ -1,0 +1,12 @@
+{
+  "@@locale": "en",
+  "StoredIndexMalformed": "The stored index is malformed.",
+  "SchemaVersionTooNew": "The metadata database schema version {Current} is newer than the supported version {Supported}.",
+  "@SchemaVersionTooNew": { "placeholders": { "Current": { "type": "int" }, "Supported": { "type": "int" } } },
+  "PartitionUninitialized": "The partition is uninitialized.",
+  "PageUninitialized": "The page is uninitialized.",
+  "KeyUninitialized": "The key is uninitialized.",
+  "IndexValuesNull": "Index fields and values must not be null.",
+  "IndexFilterValuesNull": "Index filter fields and values must not be null.",
+  "DatabaseUnavailable": "The metadata database is busy or unavailable."
+}

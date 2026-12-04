@@ -8,6 +8,9 @@
     <ProjectReference Include="..\KeysGateway.Abstractions\KeysGateway.Abstractions.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="AlliedBits.Tlumach" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="KeysGateway.Storage.Tests" />
   </ItemGroup>
 </Project>

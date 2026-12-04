@@ -1,3 +1,5 @@
+using KeysGateway.Translations;
+
 namespace KeysGateway.Storage;
 
 /// <summary>
@@ -12,7 +14,7 @@ public sealed record MetaFilter
     {
         if (!MetaKey.IsValidKey(keyPrefix, allowEmpty: true))
         {
-            throw new ArgumentException("Invalid key prefix.", nameof(keyPrefix));
+            throw new ArgumentException(AbstractionsMessages.InvalidKeyPrefix.CurrentValue, nameof(keyPrefix));
         }
 
         ArgumentNullException.ThrowIfNull(indexEquals);

@@ -6,6 +6,9 @@
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="AlliedBits.Tlumach" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="KeysGateway.Core.Tests" />
   </ItemGroup>
 </Project>

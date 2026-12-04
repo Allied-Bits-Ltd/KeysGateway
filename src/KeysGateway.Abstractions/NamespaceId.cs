@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using KeysGateway.Translations;
 
 namespace KeysGateway;
 
@@ -21,7 +22,7 @@ public readonly record struct NamespaceId
 
     /// <summary>Gets the identifier.</summary>
     /// <exception cref="InvalidOperationException">The value is the uninitialized default.</exception>
-    public string Value => value ?? throw new InvalidOperationException("Uninitialized NamespaceId.");
+    public string Value => value ?? throw new InvalidOperationException(AbstractionsMessages.UninitializedIdentifier.Filled(nameof(NamespaceId)));
 
     /// <summary>Gets a value indicating whether this is the uninitialized default value.</summary>
     public bool IsDefault => value is null;
@@ -56,7 +57,7 @@ public readonly record struct NamespaceId
     /// <returns>The identifier.</returns>
     /// <exception cref="FormatException">The text is not a valid namespace identifier.</exception>
     public static NamespaceId Parse(string value)
-        => TryParse(value, out NamespaceId id) ? id : throw new FormatException("Invalid namespace identifier.");
+        => TryParse(value, out NamespaceId id) ? id : throw new FormatException(AbstractionsMessages.InvalidNamespaceIdentifier.CurrentValue);
 
     /// <inheritdoc/>
     public override string ToString() => value ?? string.Empty;

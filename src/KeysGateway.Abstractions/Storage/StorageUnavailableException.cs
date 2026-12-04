@@ -1,3 +1,5 @@
+using KeysGateway.Translations;
+
 namespace KeysGateway.Storage;
 
 /// <summary>
@@ -7,7 +9,7 @@ public sealed class StorageUnavailableException : Exception
 {
     /// <summary>Initializes a new instance of the <see cref="StorageUnavailableException"/> class.</summary>
     public StorageUnavailableException()
-        : base("The storage backend is unavailable.")
+        : base(AbstractionsMessages.StorageUnavailable.CurrentValue)
     {
     }
 

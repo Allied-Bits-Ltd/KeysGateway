@@ -1,3 +1,5 @@
+using KeysGateway.Storage.Sqlite.Translations;
+
 namespace KeysGateway.Storage.Sqlite;
 
 /// <summary>
@@ -23,7 +25,7 @@ internal static class SqlitePathGuard
         if (IsNetworkPath(fullPath))
         {
             throw new ArgumentException(
-                "The SQLite database must be on a local disk; network file systems (SMB, NFS) are not supported because their locking is unreliable.",
+                SqliteStorageMessages.NetworkFileSystem.CurrentValue,
                 nameof(fullPath));
         }
     }

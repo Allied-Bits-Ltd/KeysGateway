@@ -1,5 +1,6 @@
 using System.Globalization;
 using KeysGateway.Storage.Sql;
+using KeysGateway.Storage.Sqlite.Translations;
 using Microsoft.Data.Sqlite;
 
 namespace KeysGateway.Storage.Sqlite;
@@ -88,7 +89,7 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
         StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (string.Equals(destination, databasePath, comparison))
         {
-            throw new ArgumentException("The backup destination must differ from the database file.", nameof(destinationPath));
+            throw new ArgumentException(SqliteStorageMessages.BackupDestinationIsDatabase.CurrentValue, nameof(destinationPath));
         }
 
         OwnerOnlyFiles.CreateEmpty(destination); // owner-only, and fails if anything (even a dangling link) is there
@@ -115,7 +116,7 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
         }
         catch (SqliteException ex) when (Dialect.IsTransient(ex))
         {
-            throw new StorageUnavailableException("The metadata database is busy or unavailable.", ex);
+            throw new StorageUnavailableException(SqliteStorageMessages.MetadataDatabaseUnavailable.CurrentValue, ex);
         }
     }
 
@@ -147,17 +148,17 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.Path))
         {
-            throw new ArgumentException("The database path is required.", nameof(options));
+            throw new ArgumentException(SqliteStorageMessages.DatabasePathRequired.CurrentValue, nameof(options));
         }
 
         if (options.BusyTimeoutMilliseconds < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), options.BusyTimeoutMilliseconds, "The busy timeout must not be negative.");
+            throw new ArgumentOutOfRangeException(nameof(options), options.BusyTimeoutMilliseconds, SqliteStorageMessages.BusyTimeoutNegative.CurrentValue);
         }
 
         if (options.Path.StartsWith(':') || options.Path.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException("The path must be a database file path.", nameof(options));
+            throw new ArgumentException(SqliteStorageMessages.PathNotDatabaseFile.CurrentValue, nameof(options));
         }
 
         string fullPath = Path.GetFullPath(options.Path);
