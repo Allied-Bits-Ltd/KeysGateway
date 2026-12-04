@@ -81,6 +81,14 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 GatewayConfiguration config = new();
 builder.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(config);
 
+// The optional syslog output (Logging:Syslog). It is added before anything logs.
+IReadOnlyList<string> syslogErrors = builder.Logging.AddSyslog(builder.Configuration, Console.Error);
+if (syslogErrors.Count > 0)
+{
+    Console.Error.WriteLine(new GatewayConfigurationException(syslogErrors).Message);
+    return 1;
+}
+
 // The components built here log before the host exists: their events are held and replayed once it does.
 using DeferredLoggerFactory startupLoggers = new();
 GatewayRuntime runtime;
