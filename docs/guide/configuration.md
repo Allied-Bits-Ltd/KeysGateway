@@ -623,6 +623,72 @@ Example: keep the gateway at `Information`, quiet down ASP.NET Core, and write J
 Do not set `KeysGateway.Audit` above `Information` if you need the audit trail. The event IDs are listed in
 [Operations](operations.md).
 
+`Debug` adds what the gateway decided and why: which client rule or token matched, which namespace, backend and key
+were used, cache hits and misses, why a request was refused, each backend call with its outcome and duration, and the
+effective configuration at start-up. `Trace` adds internal detail for developers: KMIP message structure, request
+routing, SQL operations by name, retries and state changes. Neither level ever logs key material, secret values,
+tokens, passwords, peppers or credentials. Both are verbose, so turn them on for the categories you are looking at,
+for example `"KeysGateway.Kmip": "Debug"`. See [Operations](operations.md#log-levels) for what each level contains.
+
+#### `Logging:Syslog`
+
+Sends the log to a syslog server, or to the local syslog daemon, in addition to the console. It is off by default.
+The gateway's own code sends the messages; no syslog library or agent is involved.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | `false` | Turns the syslog output on. |
+| `Transport` | `Udp` | `Udp` (RFC 5426), `Tcp` (RFC 6587, octet-counting framing), `Tls` (RFC 5425), or `Local` (the local socket, Linux and other Unix systems only). |
+| `Host` | — | The syslog server: a host name or IP address. Required for `Udp`, `Tcp` and `Tls`. |
+| `Port` | `514`; `6514` for `Tls` | The server port. |
+| `LocalSocketPath` | `/dev/log` | The local syslog socket (`Local`). |
+| `Facility` | `daemon` | `kern`, `user`, `mail`, `daemon`, `auth`, `syslog`, `lpr`, `news`, `uucp`, `cron`, `authpriv`, `ftp`, `ntp`, `audit`, `alert`, `clock`, `local0` … `local7`. |
+| `AppName` | `keysgateway` | The APP-NAME field. |
+| `Hostname` | the machine name | The HOSTNAME field. |
+| `EnterpriseNumber` | — | Your IANA private enterprise number. When it is set, each message carries the structured data `[keysgateway@<number> category="…" event="…"]`. Without it, the category starts the message text. |
+| `MaxMessageSize` | `2048` | The largest message in bytes, header included (480–65000). Longer messages are cut at a character boundary. Check what your server accepts before you raise it for `Udp`. |
+| `QueueCapacity` | `10000` | How many messages wait while the server is slow or unreachable (1–1,000,000). When the queue is full, the oldest message is dropped. The number dropped is sent as a warning once the server is reachable again. |
+| `CaFile` | — | `Tls`: a PEM file of the CA certificates that the server certificate must chain to. Without it, the system trust store is used. |
+| `ServerName` | `Host` | `Tls`: the name the server certificate must carry. |
+| `ClientCertificatePath`, `ClientCertificateKeyPath` | — | `Tls`: a PEM client certificate and its private key, for servers that require mutual TLS. Set both or neither. |
+| `CheckCertificateRevocation` | `false` | `Tls`: also check online that the server certificate is not revoked. Its certificate must then name a reachable CRL or OCSP responder. |
+| `LogLevel` | `Logging:LogLevel` | The standard per-provider filters: the minimum level per category for syslog only. |
+
+Messages use the RFC 5424 format. The event ID is the MSGID, and severities map from the log levels as follows:
+Critical → 2 (crit), Error → 3 (err), Warning → 4 (warning), Information → 6 (info), Debug and Trace → 7 (debug).
+`Local` uses the traditional local format, `<PRI>Mmm dd hh:mm:ss APP[PID]: MSG`, because every local daemon reads it,
+journald included. On a systemd host the console output already goes to the journal, so `Local` matters mainly where
+journald forwards to a separate syslog daemon or isn't used.
+
+The TLS server certificate is always validated: it must chain to a trusted CA and carry the expected name. There is no
+setting to turn that off. TLS 1.2 and 1.3 are used.
+
+Logging never waits for the network. If sending fails, the gateway writes one line to standard error, keeps the
+messages queued, and retries every 1 to 30 seconds. When sending works again, it writes another line. When the server
+stops, queued messages are sent for up to 3 seconds. UDP delivery is not confirmed: use `Tcp` or `Tls` when lost
+messages matter. An invalid `Logging:Syslog` setting stops the start-up with a configuration error.
+
+Example: debug-level syslog over TLS to a central server, with the console unchanged:
+
+```json
+{
+  "Logging": {
+    "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" },
+    "Syslog": {
+      "Enabled": true,
+      "Transport": "Tls",
+      "Host": "<syslog-server>",
+      "CaFile": "<config-dir>/syslog-ca.pem",
+      "Facility": "local4",
+      "LogLevel": { "Default": "Warning", "KeysGateway": "Debug", "KeysGateway.Audit": "Information" }
+    }
+  }
+}
+```
+
+Reload: the `LogLevel` filters follow the standard .NET behaviour and apply when the configuration file changes. The
+other settings take effect at the next start.
+
 ## Complete examples
 
 All values in angle brackets are placeholders. Replace them, and keep the files readable only by the account that
