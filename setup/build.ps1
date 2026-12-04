@@ -95,6 +95,11 @@ try {
         foreach ($k in $expanded) { if (-not $kinds.Contains($k)) { $kinds.Add($k) } }
     }
     if ($kinds.Count -eq 0) { throw 'No packages given.' }
+    # A bad installer translation fails here, before the long build.
+    if ($kinds.Contains('windows') -or $kinds.Contains('linux')) {
+        Import-Module (Join-Path $PSScriptRoot 'Localization' 'SetupMessages.psm1') -Force
+        Test-SetupMessages
+    }
     if ($SkipSigning -and $RequireSigning) { throw '-SkipSigning and -RequireSigning exclude each other.' }
 
     if ($LinuxBuild -notin 'container', 'remote') { throw "Unknown -LinuxBuild '$LinuxBuild'. Use container or remote." }

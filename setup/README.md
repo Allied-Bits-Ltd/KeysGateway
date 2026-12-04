@@ -80,6 +80,23 @@ for all four packages, then runs the package of the host runtime identifier (con
 `-VersionOverride`). With `-DockerContext` it also runs the Linux package in an `ubuntu:24.04` container on that
 context and probes the health endpoint from inside the container.
 
+## Installer translations
+
+The installers have their own message set in `setup/Localization/`: `SetupMessages.arb` (English, the reference, with
+`@key` metadata that declares the `{Name}` placeholders) and `SetupMessages_<lang>.arb` (one per language, plain
+key and text). Keys start with `Win` (Inno Setup), `Sh` (shell scripts) or `Common` (both). The module
+`SetupMessages.psm1` checks the files and converts them at build time into `artifacts/obj/localization/`
+(`Export-InnoMessages`: `SetupMessages_<lang>.isl` and `Languages.iss`; `Export-ShellMessages`: `messages/<lang>.msg`).
+`build.ps1` runs `Test-SetupMessages` first whenever a `windows` or `linux` package is requested.
+
+To add a language: copy `SetupMessages_de.arb` to `SetupMessages_<lang>.arb` (`ll` or `ll_CC`, for example `fr` or
+`pt_BR`), set `@@locale` to the same code and translate the texts with the same placeholders; a key you leave out falls
+back to English (a warning). For the Windows installer add the language code and the message file of Inno Setup to the
+`InnoLanguageFiles` table in `SetupMessages.psm1` (the build fails for a language without an entry). Texts are UTF-8;
+shell-visible texts (`Sh*`, `Common*`) must not contain a backslash. `pwsh setup/test/localization-test.ps1` tests the
+tooling (it also compiles a small script with Inno Setup when `ISCC.exe` is present). The German texts still need a
+review by a native speaker.
+
 ## Adding the platform packagers
 
 The Windows and Linux packagers are separate scripts that `build.ps1` calls when requested and when they exist:
