@@ -39,6 +39,9 @@ public sealed class GatewayConfiguration
     /// <summary>Gets or sets caching.</summary>
     public CacheConfiguration Cache { get; set; } = new();
 
+    /// <summary>Gets or sets the language of the gateway's messages.</summary>
+    public LocalizationConfiguration Localization { get; set; } = new();
+
     /// <summary>Gets a value indicating whether the gateway runs in Production mode.</summary>
     public bool IsProduction => !string.Equals(Mode, "Development", StringComparison.OrdinalIgnoreCase);
 }

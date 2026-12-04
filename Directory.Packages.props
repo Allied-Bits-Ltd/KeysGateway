@@ -34,6 +34,12 @@
     <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
   </ItemGroup>
 
+  <!-- Runtime: localization of messages (Allied Bits). Includes the source generator that turns the translation
+       files into typed classes; no further runtime packages on net10.0. -->
+  <ItemGroup>
+    <PackageVersion Include="AlliedBits.Tlumach" Version="2.2.0" />
+  </ItemGroup>
+
   <!-- Runtime: SQLite metadata store provider. Brings SQLitePCLRaw and native SQLite. -->
   <ItemGroup>
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.15" />

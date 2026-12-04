@@ -208,7 +208,7 @@ public sealed partial class VaultRequestHandler
             {
                 GatewayError.PermissionDenied => (403, "permission denied"),
                 GatewayError.ObjectNotFound => (404, string.Empty),
-                GatewayError.InvalidRequest or GatewayError.DuplicateName or GatewayError.TooLarge => (400, ex.Message),
+                GatewayError.InvalidRequest or GatewayError.DuplicateName or GatewayError.TooLarge => (400, ex.ProtocolMessage),
                 GatewayError.NotSupported => (405, "unsupported operation"),
                 GatewayError.Conflict => (409, "concurrent modification; retry the request"),
                 GatewayError.BackendUnavailable => (503, "backend temporarily unavailable"),

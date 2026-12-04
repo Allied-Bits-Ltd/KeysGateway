@@ -28,7 +28,7 @@ public sealed class DestroyHandler(ManagedObjectService service) : IKmipOperatio
         catch (GatewayException ex) when (ex.Error == GatewayError.WrongState)
         {
             // The OASIS SKLC test cases (1.4 and 2.0) expect Permission Denied for destroying an Active key.
-            throw new KmipException(KmipResultReason.PermissionDenied, ex.Message);
+            throw ex.LocalizedMessage is { } text ? new KmipException(KmipResultReason.PermissionDenied, text) : new KmipException(KmipResultReason.PermissionDenied, ex.Message);
         }
 
         context.IdPlaceholder = uid;

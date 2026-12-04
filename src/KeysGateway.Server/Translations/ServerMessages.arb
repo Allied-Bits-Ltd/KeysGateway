@@ -1,0 +1,15 @@
+{
+  "@@locale": "en",
+  "LocalizationInvalidCulture": "KeysGateway:Localization:Culture: '{Culture}' is not a valid culture name; the messages are in English.",
+  "@LocalizationInvalidCulture": { "placeholders": { "Culture": { "type": "String" } } },
+  "LocalizationNoTranslation": "KeysGateway:Localization:Culture: there is no translation for '{Culture}'; the messages are in English.",
+  "@LocalizationNoTranslation": { "placeholders": { "Culture": { "type": "String" } } },
+  "LogLocalizationWarning": "{Warning}",
+  "@LogLocalizationWarning": {
+    "description": "A problem with the configured language, already formatted (LocalizationInvalidCulture or LocalizationNoTranslation).",
+    "x-log-level": "Warning",
+    "x-log-event-id": 5301,
+    "x-log-event-name": "LocalizationWarning",
+    "placeholders": { "Warning": { "type": "String" } }
+  }
+}

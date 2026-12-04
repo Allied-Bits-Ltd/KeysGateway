@@ -25,6 +25,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- With invariant globalization, culture objects exist only if this is false; the language of the messages
+         (KeysGateway:Localization:Culture) needs them. Their formatting data stays invariant. -->
+    <PredefinedCulturesOnly>false</PredefinedCulturesOnly>
   </PropertyGroup>
   <PropertyGroup>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
@@ -47,4 +50,10 @@
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <Optimize>true</Optimize>
   </PropertyGroup>
+  <!-- Translations (Tlumach): each project keeps its message texts in Translations/<Set>.cfg (generator input) and
+       <Set>.arb / <Set>_<culture>.arb (embedded). See docs/guide/localization.md. -->
+  <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/Translations')">
+    <AdditionalFiles Include="Translations/*.cfg" />
+    <EmbeddedResource Include="Translations/*.arb" />
+  </ItemGroup>
 </Project>

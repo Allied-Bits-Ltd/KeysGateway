@@ -18,6 +18,7 @@
     <ProjectReference Include="..\KeysGateway.Backends.Azure\KeysGateway.Backends.Azure.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="AlliedBits.Tlumach" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
   </ItemGroup>

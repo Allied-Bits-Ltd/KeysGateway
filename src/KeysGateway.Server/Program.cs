@@ -11,6 +11,7 @@ using KeysGateway.Server;
 using KeysGateway.Server.Configuration;
 using KeysGateway.Server.Health;
 using KeysGateway.Server.Reload;
+using KeysGateway.Server.Translations;
 using KeysGateway.Vault;
 
 using Microsoft.AspNetCore.Connections.Features;
@@ -22,6 +23,10 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 //   KeysGateway.Server pepper create   create a random token pepper (base64) for KEYSGATEWAY_TOKEN_PEPPER
 //   KeysGateway.Server kmip-credential create <username>   create a password for a KMIP client rule credential
 //   KeysGateway.Server admin <backup|check|rebuild-metadata> ...   offline administration (admin help)
+// The language of the messages is set first, so that every message, including configuration errors, uses it.
+LocalizationConfiguration language = GatewayLocalization.ReadSettings(args);
+string? localizationWarning = GatewayLocalization.Warning(GatewayLocalization.Apply(language.Culture, language.LocalizeProtocolMessages), language.Culture);
+
 if (args.Length >= 1 && args[0] == "admin")
 {
     // Host options (--contentRoot, --environment, --Section:Key overrides) configure the host; the rest is the command.
@@ -44,6 +49,11 @@ if (args.Length >= 1 && args[0] == "admin")
     adminHost.Logging.ClearProviders();
     adminHost.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
     using IHost host = adminHost.Build();
+    if (localizationWarning is not null)
+    {
+        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("KeysGateway.Server").LogLocalizationWarning(localizationWarning);
+    }
+
     GatewayConfiguration adminConfig = new();
     adminHost.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(adminConfig);
     using CancellationTokenSource cancel = new();
@@ -54,6 +64,11 @@ if (args.Length >= 1 && args[0] == "admin")
     };
     return await KeysGateway.Server.Admin.AdminCommands.RunAsync(
         adminArgs, adminConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error, host.Services.GetRequiredService<ILoggerFactory>(), cancel.Token).ConfigureAwait(false);
+}
+
+if (localizationWarning is not null && args.Length >= 1 && args[0] is "token" or "pepper" or "kmip-credential")
+{
+    Console.Error.WriteLine(localizationWarning);
 }
 
 if (CredentialCommands.TryRun(args, Environment.GetEnvironmentVariable, Console.Out, Console.Error) is { } credentialExit)
@@ -205,6 +220,11 @@ builder.Services.AddHostedService(sp => new ConfigurationReloader(
     sp.GetRequiredService<ILogger<ConfigurationReloader>>()));
 
 WebApplication app = builder.Build();
+if (localizationWarning is not null)
+{
+    app.Logger.LogLocalizationWarning(localizationWarning);
+}
+
 foreach (string warning in runtime.Warnings)
 {
 #pragma warning disable CA1848, CA2254 // Start-up warnings are rare, pre-formatted and contain no secrets.

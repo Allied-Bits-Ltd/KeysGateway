@@ -479,13 +479,13 @@ public sealed partial class KmipEngine
         catch (KmipException ex)
         {
             LogOperationFailed(context.Principal.Id, op, ex.Reason);
-            return FailedItem(operation, batchId, ex.Status, ex.Reason, ex.Message);
+            return FailedItem(operation, batchId, ex.Status, ex.Reason, ex.ProtocolMessage);
         }
         catch (GatewayException ex)
         {
             KmipResultReason mapped = KmipErrorMapping.Map(ex.Error, context.Version);
             LogOperationFailed(context.Principal.Id, op, mapped);
-            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, mapped, ex.Message);
+            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, mapped, ex.ProtocolMessage);
         }
         catch (StorageUnavailableException ex)
         {
