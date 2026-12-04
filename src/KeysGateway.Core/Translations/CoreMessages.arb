@@ -377,7 +377,7 @@
   "LogPlaintextCacheStored": "Plaintext cache: stored record {RecordId} in {Namespace} for {TtlSeconds} s",
   "@LogPlaintextCacheStored": {"x-log-level": "Trace", "x-log-event-id": 1343, "x-log-event-name": "LogPlaintextCacheStored", "placeholders": {"RecordId": {"type": "String"}, "Namespace": {"type": "String"}, "TtlSeconds": {"type": "int"}}},
   "LogPlaintextCacheFull": "Plaintext cache at its capacity of {Capacity} entries: {Expired} expired entries removed, {Evicted} live entries evicted",
-  "@LogPlaintextCacheFull": {"x-log-level": "Debug", "x-log-event-id": 1344, "x-log-event-name": "LogPlaintextCacheFull", "placeholders": {"Capacity": {"type": "int"}, "Expired": {"type": "int"}, "Evicted": {"type": "int"}}},
+  "@LogPlaintextCacheFull": {"x-log-level": "Trace", "x-log-event-id": 1344, "x-log-event-name": "LogPlaintextCacheFull", "placeholders": {"Capacity": {"type": "int"}, "Expired": {"type": "int"}, "Evicted": {"type": "int"}}},
   "LogPlaintextCacheEvicted": "Plaintext cache: the entry for record {RecordId} in {Namespace} was evicted and zeroed",
   "@LogPlaintextCacheEvicted": {"x-log-level": "Trace", "x-log-event-id": 1345, "x-log-event-name": "LogPlaintextCacheEvicted", "placeholders": {"RecordId": {"type": "String"}, "Namespace": {"type": "String"}}},
   "LogPlaintextCacheRemoved": "Plaintext cache: the entry for record {RecordId} in {Namespace} was removed and zeroed",

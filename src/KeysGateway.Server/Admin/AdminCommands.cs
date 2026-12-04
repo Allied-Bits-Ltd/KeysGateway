@@ -94,7 +94,7 @@ internal static class AdminCommands
             exitCode = args[0] switch
             {
                 "backup" => await BackupAsync(runtime, options, output, error, ct).ConfigureAwait(false),
-                "check" => await CheckAsync(runtime, options, output, error, ct).ConfigureAwait(false),
+                "check" => await CheckAsync(runtime, options, output, error, loggers, ct).ConfigureAwait(false),
                 _ => await RebuildAsync(runtime, options, output, error, loggers, ct).ConfigureAwait(false),
             };
             return exitCode;
@@ -164,8 +164,9 @@ internal static class AdminCommands
         }
     }
 
-    private static async Task<int> CheckAsync(GatewayRuntime runtime, Options options, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> CheckAsync(GatewayRuntime runtime, Options options, TextWriter output, TextWriter error, ILoggerFactory loggers, CancellationToken ct)
     {
+        ILogger logger = loggers.CreateLogger(typeof(MetadataConsistencyChecker));
         List<GatewayNamespace> namespaces = options.All("--namespace").Count == 0
             ? [.. runtime.Registry.Namespaces.OrderBy(n => n.Id.Value, StringComparer.Ordinal)]
             : [.. options.All("--namespace").Select(n => Namespace(runtime, n))];
@@ -173,7 +174,7 @@ internal static class AdminCommands
         List<ConsistencyReport> reports = [];
         foreach (GatewayNamespace ns in namespaces)
         {
-            ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(ns, options.Flag("--deep"), ct).ConfigureAwait(false);
+            ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(ns, options.Flag("--deep"), logger, ct).ConfigureAwait(false);
             reports.Add(report);
             string objects = report.Objects.Count == 0 ? "0" : string.Join(", ", report.Objects.OrderBy(o => o.Key, StringComparer.Ordinal).Select(o => $"{o.Value} {o.Key.ToLowerInvariant()}"));
             int objectCount = report.Objects.Values.Sum();
