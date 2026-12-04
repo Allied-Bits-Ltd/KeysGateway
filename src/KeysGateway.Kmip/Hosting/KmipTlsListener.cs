@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using KeysGateway.Core.Diagnostics;
 using KeysGateway.Core.Security;
 using KeysGateway.Kmip.Server;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
 
 using Microsoft.Extensions.Hosting;
@@ -28,7 +29,7 @@ namespace KeysGateway.Kmip.Hosting;
 /// <item>Request and response buffers are zeroed after use because they may contain key material.</item>
 /// </list>
 /// </remarks>
-public sealed partial class KmipTlsListener : BackgroundService
+public sealed class KmipTlsListener : BackgroundService
 {
     private readonly KmipServerOptions options;
     private readonly KmipEngine engine;
@@ -72,17 +73,17 @@ public sealed partial class KmipTlsListener : BackgroundService
     public void Reload(KmipServerOptions updated)
     {
         ArgumentNullException.ThrowIfNull(updated);
-        X509Certificate2 certificate = updated.ServerCertificate ?? throw new ArgumentException("The KMIP listener needs a server certificate.", nameof(updated));
+        X509Certificate2 certificate = updated.ServerCertificate ?? throw new ArgumentException(KmipMessages.ListenerNeedsServerCertificate.CurrentValue, nameof(updated));
         if (!certificate.HasPrivateKey)
         {
-            throw new ArgumentException("The KMIP server certificate has no private key.", nameof(updated));
+            throw new ArgumentException(KmipMessages.ServerCertificateHasNoPrivateKey.CurrentValue, nameof(updated));
         }
 
         ClientCertificateAuthenticator nextAuthenticator = new(updated); // validates the rules
         SslStreamCertificateContext nextContext = SslStreamCertificateContext.Create(certificate, updated.ServerCertificateChain, offline: true);
         authenticator = nextAuthenticator;
         certificateContext = nextContext;
-        LogReloaded(updated.ClientRules.Count, certificate.Thumbprint);
+        logger.LogReloaded(updated.ClientRules.Count, certificate.Thumbprint);
     }
 
     /// <inheritdoc/>
@@ -97,10 +98,10 @@ public sealed partial class KmipTlsListener : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         X509Certificate2 serverCertificate = options.ServerCertificate
-            ?? throw new InvalidOperationException("The KMIP listener has no server certificate.");
+            ?? throw new InvalidOperationException(KmipMessages.ListenerHasNoServerCertificate.CurrentValue);
         if (!serverCertificate.HasPrivateKey)
         {
-            throw new InvalidOperationException("The KMIP server certificate has no private key.");
+            throw new InvalidOperationException(KmipMessages.ServerCertificateHasNoPrivateKey.CurrentValue);
         }
 
         certificateContext = SslStreamCertificateContext.Create(serverCertificate, options.ServerCertificateChain, offline: true);
@@ -123,7 +124,7 @@ public sealed partial class KmipTlsListener : BackgroundService
         }
 
         IPEndPoint bound = (IPEndPoint)listener.LocalEndPoint!;
-        LogListening(bound);
+        logger.LogListening(bound);
         started.TrySetResult(bound);
 
         List<Task> active = [];
@@ -138,7 +139,7 @@ public sealed partial class KmipTlsListener : BackgroundService
                 string address = (client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "?";
                 if (!TryEnterHandshake(address))
                 {
-                    LogConnectionLimit(client.RemoteEndPoint);
+                    logger.LogConnectionLimit(client.RemoteEndPoint);
                     GatewayMetrics.TlsRejected("kmip", "limit");
                     client.Dispose();
                     continue;
@@ -187,13 +188,13 @@ public sealed partial class KmipTlsListener : BackgroundService
             {
                 // Windows applies the OS cipher policy during the handshake; enforce the modern cipher-suite policy here instead.
                 GatewayMetrics.TlsRejected("kmip", "cipher");
-                LogCipherRefused(remote, ssl.NegotiatedCipherSuite);
+                logger.LogCipherRefused(remote, ssl.NegotiatedCipherSuite);
                 return;
             }
 
             if (!await connections.WaitAsync(0, stoppingToken).ConfigureAwait(false))
             {
-                LogConnectionLimit(socket.RemoteEndPoint);
+                logger.LogConnectionLimit(socket.RemoteEndPoint);
                 GatewayMetrics.TlsRejected("kmip", "limit");
                 return;
             }
@@ -207,24 +208,24 @@ public sealed partial class KmipTlsListener : BackgroundService
             {
                 clientCert = X509CertificateLoader.LoadCertificate(ssl.RemoteCertificate.GetRawCertData());
                 context = auth.CreateContext(clientCert, remote);
-                LogConnected(remote, context.Principal?.Id ?? "(no matching client rule)", ssl.SslProtocol);
+                logger.LogConnected(remote, context.Principal?.Id ?? KmipMessages.PrincipalNoMatchingClientRule.CurrentValue, ssl.SslProtocol);
             }
             else
             {
                 context = new KmipConnectionContext(null, remote);
-                LogConnected(remote, "(no client certificate)", ssl.SslProtocol);
+                logger.LogConnected(remote, KmipMessages.PrincipalNoClientCertificate.CurrentValue, ssl.SslProtocol);
             }
 
             await ServeAsync(ssl, new Session(auth, context, clientCert, remote), stoppingToken).ConfigureAwait(false);
         }
         catch (AuthenticationException)
         {
-            LogHandshakeFailed(remote, "authentication failed");
+            logger.LogHandshakeFailed(remote, KmipMessages.HandshakeAuthenticationFailed.CurrentValue);
             GatewayMetrics.TlsRejected("kmip", "handshake");
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {
-            LogTimeout(remote);
+            logger.LogTimeout(remote);
         }
         catch (OperationCanceledException)
         {
@@ -232,17 +233,17 @@ public sealed partial class KmipTlsListener : BackgroundService
         }
         catch (IOException)
         {
-            LogDisconnected(remote);
+            logger.LogDisconnected(remote);
         }
         catch (TtlvFormatException ex)
         {
-            LogFramingError(remote, ex.ErrorCode);
+            logger.LogFramingError(remote, ex.ErrorCode);
         }
 #pragma warning disable CA1031 // Last resort: one connection's unexpected failure must be logged, not lost with the task.
         catch (Exception ex) when (ex is not OperationCanceledException)
 #pragma warning restore CA1031
         {
-            LogUnexpected(remote, ex.GetType().Name);
+            logger.LogUnexpected(remote, ex.GetType().Name);
         }
         finally
         {
@@ -377,42 +378,6 @@ public sealed partial class KmipTlsListener : BackgroundService
         return result;
     }
 
-    [LoggerMessage(EventId = 3010, Level = LogLevel.Error, Message = "KMIP connection from {Remote} failed unexpectedly: {ExceptionType}; connection closed")]
-    private partial void LogUnexpected(string remote, string exceptionType);
-
-    [LoggerMessage(EventId = 3009, Level = LogLevel.Warning, Message = "KMIP connection from {Remote} dropped: cipher suite {Suite} is not allowed by the TLS policy")]
-    private partial void LogCipherRefused(string remote, TlsCipherSuite suite);
-
-    [LoggerMessage(EventId = 3008, Level = LogLevel.Information, Message = "KMIP access settings reloaded: {Rules} client rule(s), server certificate {Thumbprint}")]
-    private partial void LogReloaded(int rules, string thumbprint);
-
-    [LoggerMessage(EventId = 3001, Level = LogLevel.Information, Message = "KMIP listener on {Endpoint}")]
-    private partial void LogListening(IPEndPoint endpoint);
-
-    [LoggerMessage(EventId = 3002, Level = LogLevel.Information, Message = "KMIP connection from {Remote} as {Principal} over {Protocol}")]
-    private partial void LogConnected(string remote, string principal, SslProtocols protocol);
-
-    [LoggerMessage(EventId = 3003, Level = LogLevel.Warning, Message = "KMIP TLS handshake from {Remote} failed: {Reason}")]
-    private partial void LogHandshakeFailed(string remote, string reason);
-
-    [LoggerMessage(EventId = 3004, Level = LogLevel.Information, Message = "KMIP connection from {Remote} timed out")]
-    private partial void LogTimeout(string remote);
-
-    [LoggerMessage(EventId = 3005, Level = LogLevel.Debug, Message = "KMIP connection from {Remote} closed")]
-    private partial void LogDisconnected(string remote);
-
-    [LoggerMessage(EventId = 3006, Level = LogLevel.Warning, Message = "KMIP framing error from {Remote}: {Error}; connection closed")]
-    private partial void LogFramingError(string remote, TtlvErrorCode error);
-
-    [LoggerMessage(EventId = 3007, Level = LogLevel.Warning, Message = "KMIP connection from {Remote} refused: connection limit reached")]
-    private partial void LogConnectionLimit(EndPoint? remote);
-
-    [LoggerMessage(EventId = 3011, Level = LogLevel.Information, Message = "KMIP connection from {Remote} re-matched after a reload: now {Principal}")]
-    private partial void LogRematched(string remote, string principal);
-
-    [LoggerMessage(EventId = 3012, Level = LogLevel.Warning, Message = "KMIP connection from {Remote} closed: the client certificate has expired")]
-    private partial void LogCertificateExpired(string remote);
-
     /// <summary>
     /// The identity of one connection. After a reload, the next request re-matches the client certificate against the
     /// current client rules (a removed or narrowed rule applies to open connections too), and an expired certificate
@@ -434,7 +399,7 @@ public sealed partial class KmipTlsListener : BackgroundService
 
             if (certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
             {
-                owner.LogCertificateExpired(remote);
+                owner.logger.LogCertificateExpired(remote);
                 return false;
             }
 
@@ -442,7 +407,7 @@ public sealed partial class KmipTlsListener : BackgroundService
             {
                 authenticator = current;
                 Context = current.CreateContext(certificate, remote);
-                owner.LogRematched(remote, Context.Principal?.Id ?? "(no matching client rule)");
+                owner.logger.LogRematched(remote, Context.Principal?.Id ?? KmipMessages.PrincipalNoMatchingClientRule.CurrentValue);
             }
 
             return true;

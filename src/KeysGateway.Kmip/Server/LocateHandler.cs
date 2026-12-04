@@ -2,7 +2,9 @@ using System.Globalization;
 
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -22,7 +24,7 @@ public sealed class LocateHandler(ManagedObjectService service) : IKmipOperation
         payload ??= TtlvItem.Structure(KmipTag.RequestPayload);
         if (payload.Find(KmipTag.ObjectGroupMember) is not null)
         {
-            throw KmipException.NotSupported("Object Group Member filtering is not supported.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.ObjectGroupMemberFilterNotSupported.GetValue(c)));
         }
 
         if (payload.Find(KmipTag.StorageStatusMask) is { } mask
@@ -46,20 +48,20 @@ public sealed class LocateHandler(ManagedObjectService service) : IKmipOperation
             {
                 KmipAttributes.Name when query.Name is null => query with
                 {
-                    Name = a.Value.Find(KmipTag.NameValue)?.TextValue ?? throw KmipException.InvalidField("A Name has no Name Value."),
+                    Name = a.Value.Find(KmipTag.NameValue)?.TextValue ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.NameHasNoNameValue.GetValue(c))),
                 },
-                "Object Type" => query with { Kind = KmipObjects.KindOf(a.Value.EnumerationValue) },
-                "Object Group" when query.Group is null => query with { Group = a.Value.TextValue },
+                "Object Type" => query with { Kind = KmipObjects.KindOf(a.Value.EnumerationValue) }, // fixed text: KMIP attribute name
+                "Object Group" when query.Group is null => query with { Group = a.Value.TextValue }, // fixed text: KMIP attribute name
                 "State" => query with { State = (ObjectState)a.Value.EnumerationValue },
-                "Cryptographic Algorithm" => query with { Algorithm = KmipAttributes.AlgorithmName(a.Value.EnumerationValue) },
-                "Cryptographic Length" => query with { LengthBits = a.Value.IntegerValue },
-                _ => throw KmipException.NotSupported("Locate does not support filtering on this attribute."),
+                "Cryptographic Algorithm" => query with { Algorithm = KmipAttributes.AlgorithmName(a.Value.EnumerationValue) }, // fixed text: KMIP attribute name
+                "Cryptographic Length" => query with { LengthBits = a.Value.IntegerValue }, // fixed text: KMIP attribute name
+                _ => throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.LocateFilterNotSupported.GetValue(c))),
             };
         }
 
         if (query.MaxItems is < 0 || query.Offset < 0)
         {
-            throw KmipException.InvalidField("Maximum Items and Offset Items must not be negative.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.LocateLimitsNegative.GetValue(c)));
         }
 
         LocateResult result = await service.LocateAsync(context.Principal, query, cancellationToken).ConfigureAwait(false);

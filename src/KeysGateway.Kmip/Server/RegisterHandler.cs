@@ -2,7 +2,9 @@ using System.Globalization;
 
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -21,7 +23,7 @@ public sealed class RegisterHandler(ManagedObjectService service) : IKmipOperati
         ArgumentNullException.ThrowIfNull(context);
         if (payload is null)
         {
-            throw KmipException.InvalidField("The request payload is missing.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.RequestPayloadMissing.GetValue(c)));
         }
 
         ManagedObjectKind kind = KmipObjects.KindOf(KmipObjects.Required(payload, KmipTag.ObjectType, TtlvType.Enumeration).EnumerationValue);
@@ -30,7 +32,7 @@ public sealed class RegisterHandler(ManagedObjectService service) : IKmipOperati
         {
             if (payload.Find(KmipTag.ProtectionStorageMasks) is not null)
             {
-                throw KmipException.NotSupported("Protection Storage Masks are not supported.");
+                throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.ProtectionStorageMasksNotSupported.GetValue(c)));
             }
 
             attributes = KmipAttributes.ParseV2(payload.Find(KmipTag.Attributes));
@@ -40,15 +42,15 @@ public sealed class RegisterHandler(ManagedObjectService service) : IKmipOperati
             TtlvItem? template = payload.Find(KmipTag.TemplateAttribute);
             if (template?.Find(KmipTag.Name) is not null)
             {
-                throw KmipException.NotSupported("Templates are not supported.");
+                throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.TemplatesNotSupported.GetValue(c)));
             }
 
             attributes = KmipAttributes.ParseV1(template?.FindAll(KmipTag.Attribute) ?? []);
         }
 
-        if (attributes.FirstOrDefault(a => string.Equals(a.Name, "Object Type", StringComparison.Ordinal)) is { } declared && KmipObjects.KindOf(declared.Value.EnumerationValue) != kind)
+        if (attributes.FirstOrDefault(a => string.Equals(a.Name, "Object Type", StringComparison.Ordinal)) is { } declared && KmipObjects.KindOf(declared.Value.EnumerationValue) != kind) // fixed text: KMIP attribute name
         {
-            throw KmipException.InvalidField("The Object Type attribute differs from the request.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.ObjectTypeAttributeDiffers.GetValue(c)));
         }
 
         KmipTag objectTag = KmipObjects.ObjectTypeOf(kind) switch

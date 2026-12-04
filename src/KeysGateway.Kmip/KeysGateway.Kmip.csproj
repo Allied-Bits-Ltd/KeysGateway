@@ -9,6 +9,7 @@
     <ProjectReference Include="..\KeysGateway.Core\KeysGateway.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="AlliedBits.Tlumach" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options" />

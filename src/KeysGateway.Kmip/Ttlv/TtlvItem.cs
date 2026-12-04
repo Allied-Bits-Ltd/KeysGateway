@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 
 // Factory names follow the KMIP item type names.
 #pragma warning disable CA1720
@@ -32,7 +33,7 @@ public sealed class TtlvItem
     {
         if ((uint)tag > 0xFFFFFF)
         {
-            throw new ArgumentOutOfRangeException(nameof(tag), "A TTLV tag is a 24-bit value.");
+            throw new ArgumentOutOfRangeException(nameof(tag), KmipMessages.TtlvTagOutOfRange.CurrentValue);
         }
 
         Tag = tag;
@@ -82,7 +83,7 @@ public sealed class TtlvItem
     /// Use <see cref="TryGetDateTime"/> for untrusted input.</exception>
     public DateTimeOffset DateTimeValue => TryGetDateTime(out DateTimeOffset value)
         ? value
-        : throw new InvalidOperationException($"TTLV item {Tag} holds a date-time outside the supported range.");
+        : throw new InvalidOperationException(KmipMessages.TtlvDateTimeOutOfRange.Filled(Tag.ToString()));
 
     /// <summary>Gets the value of an Interval item in seconds.</summary>
     public uint IntervalValue => Type == TtlvType.Interval ? (uint)scalar : throw WrongType(TtlvType.Interval);
@@ -112,7 +113,7 @@ public sealed class TtlvItem
         TtlvType.LongInteger or TtlvType.Boolean or TtlvType.DateTime or TtlvType.DateTimeExtended => 8,
         TtlvType.BigInteger or TtlvType.ByteString => ((byte[])reference!).Length,
         TtlvType.TextString => StrictUtf8.GetByteCount((string)reference!),
-        _ => throw new InvalidOperationException("Unknown TTLV type."),
+        _ => throw new InvalidOperationException(KmipMessages.TtlvUnknownType.CurrentValue),
     };
 
     /// <summary>Gets the raw scalar value (internal use by the codec).</summary>
@@ -133,7 +134,7 @@ public sealed class TtlvItem
         {
             if (child is null)
             {
-                throw new ArgumentException("A structure cannot contain null items.", nameof(children));
+                throw new ArgumentException(KmipMessages.TtlvStructureNullItem.CurrentValue, nameof(children));
             }
         }
 
@@ -184,7 +185,7 @@ public sealed class TtlvItem
     {
         if (encoded.Length == 0 || encoded.Length % 8 != 0)
         {
-            throw new ArgumentException("A Big Integer encoding must be a non-empty multiple of 8 bytes.", nameof(encoded));
+            throw new ArgumentException(KmipMessages.TtlvBigIntegerLength.CurrentValue, nameof(encoded));
         }
 
         return new TtlvItem(tag, TtlvType.BigInteger, 0, encoded.ToArray());
@@ -387,7 +388,7 @@ public sealed class TtlvItem
     }
 
     private InvalidOperationException WrongType(TtlvType expected)
-        => new($"TTLV item {Tag} has type {Type}, not {expected}.");
+        => new(KmipMessages.TtlvItemWrongType.Filled(Tag.ToString(), Type.ToString(), expected.ToString()));
 
     private void Append(StringBuilder sb, int indent)
     {
@@ -405,7 +406,7 @@ public sealed class TtlvItem
             case TtlvType.TextString:
             case TtlvType.ByteString:
             case TtlvType.BigInteger:
-                sb.Append(CultureInfo.InvariantCulture, $": <{ValueLength} bytes redacted>");
+                sb.Append(CultureInfo.InvariantCulture, $": <{ValueLength} bytes redacted>"); // fixed text: TTLV dump format for diagnostics, not a message
                 break;
             case TtlvType.Boolean:
                 sb.Append(": ").Append(scalar != 0 ? "true" : "false");

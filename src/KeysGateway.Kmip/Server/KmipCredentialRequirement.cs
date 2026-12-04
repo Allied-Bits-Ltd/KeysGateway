@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 
+using KeysGateway.Kmip.Translations;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -27,12 +29,12 @@ public sealed class KmipCredentialRequirement
         ArgumentNullException.ThrowIfNull(pepper);
         if (pepper.Length < 32)
         {
-            throw new ArgumentException("The credential pepper must be at least 32 bytes.", nameof(pepper));
+            throw new ArgumentException(KmipMessages.CredentialPepperTooShort.CurrentValue, nameof(pepper));
         }
 
         if (passwordHash.Length != 64 || !passwordHash.All(char.IsAsciiHexDigit))
         {
-            throw new ArgumentException("The password hash must be 64 hexadecimal characters.", nameof(passwordHash));
+            throw new ArgumentException(KmipMessages.PasswordHashFormat.CurrentValue, nameof(passwordHash));
         }
 
         this.username = username;

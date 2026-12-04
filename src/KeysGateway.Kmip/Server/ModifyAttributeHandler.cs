@@ -1,6 +1,8 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -23,11 +25,11 @@ public sealed class ModifyAttributeHandler(ManagedObjectService service) : IKmip
         KmipAttributeEntry? current = null;
         if (version.IsV2)
         {
-            entry = KmipAttributeRequests.V2(payload, KmipTag.NewAttribute) ?? throw KmipException.InvalidField("The New Attribute is missing.");
+            entry = KmipAttributeRequests.V2(payload, KmipTag.NewAttribute) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.NewAttributeMissing.GetValue(c)));
             current = KmipAttributeRequests.V2(payload, KmipTag.CurrentAttribute);
             if (current is not null && !string.Equals(current.Name, entry.Name, StringComparison.Ordinal))
             {
-                throw KmipException.InvalidField("The Current Attribute and the New Attribute differ in name.");
+                throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeNamesDiffer.GetValue(c)));
             }
         }
         else
@@ -46,7 +48,7 @@ public sealed class ModifyAttributeHandler(ManagedObjectService service) : IKmip
             }
             else if (version.IsV2 && KmipAttributeSet.IsMultiInstance(entry.Name))
             {
-                throw new KmipException(KmipResultReason.MultiValuedAttribute, "The attribute can have several instances; specify the Current Attribute.");
+                throw new KmipException(KmipResultReason.MultiValuedAttribute, new LocalizedMessage(c => KmipMessages.MultiInstanceAttributeNeedsCurrent.GetValue(c)));
             }
 
             set.Replace(entry.Name, index, entry.Value, version);

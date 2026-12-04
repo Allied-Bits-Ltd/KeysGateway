@@ -1,5 +1,7 @@
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -28,7 +30,7 @@ public sealed class QueryHandler : IKmipOperationHandler
         {
             if (item.Type != TtlvType.Enumeration || (item.EnumerationValue < 0x8000_0000 && !Enum.IsDefined((KmipQueryFunction)item.EnumerationValue)))
             {
-                throw KmipException.InvalidField("A Query Function is not recognized.");
+                throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.QueryFunctionNotRecognized.GetValue(c)));
             }
 
             functions.Add((KmipQueryFunction)item.EnumerationValue);

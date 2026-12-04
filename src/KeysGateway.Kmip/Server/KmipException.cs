@@ -3,6 +3,7 @@ using System.Globalization;
 using KeysGateway.Core;
 using KeysGateway.Core.Security;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
@@ -33,7 +34,7 @@ public sealed class KmipException : Exception
 
     /// <summary>Initializes a new instance of the <see cref="KmipException"/> class.</summary>
     public KmipException()
-        : this(KmipResultReason.GeneralFailure, "The operation failed.")
+        : this(KmipResultReason.GeneralFailure, new LocalizedMessage(c => KmipMessages.OperationFailed.GetValue(c)))
     {
     }
 

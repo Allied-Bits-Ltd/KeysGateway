@@ -3,6 +3,8 @@ using System.Globalization;
 using KeysGateway.Core;
 using KeysGateway.Core.Security;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -44,12 +46,12 @@ public sealed class KmipOperationContext
         {
             if (uid.Type != Ttlv.TtlvType.TextString)
             {
-                throw KmipException.NotSupported("Only text Unique Identifiers are supported.");
+                throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.OnlyTextUniqueIdentifiers.GetValue(c)));
             }
 
             return uid.TextValue;
         }
 
-        return IdPlaceholder ?? throw KmipException.InvalidField("The Unique Identifier is missing and no ID Placeholder is set.");
+        return IdPlaceholder ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.UniqueIdentifierMissing.GetValue(c)));
     }
 }

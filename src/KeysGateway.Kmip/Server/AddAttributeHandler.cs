@@ -1,6 +1,8 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -20,7 +22,7 @@ public sealed class AddAttributeHandler(ManagedObjectService service) : IKmipOpe
         string uid = context.ResolveUniqueIdentifier(payload);
         KmipVersion version = context.Version;
         KmipAttributeEntry entry = version.IsV2
-            ? KmipAttributeRequests.V2(payload, KmipTag.NewAttribute) ?? throw KmipException.InvalidField("The New Attribute is missing.")
+            ? KmipAttributeRequests.V2(payload, KmipTag.NewAttribute) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.NewAttributeMissing.GetValue(c)))
             : KmipAttributeRequests.V1(payload, allowIndex: false);
 
         int index = 0;

@@ -1,3 +1,7 @@
+using System.Globalization;
+
+using KeysGateway.Kmip.Translations;
+
 namespace KeysGateway.Kmip.Ttlv;
 
 /// <summary>
@@ -14,7 +18,7 @@ public sealed class TtlvFormatException : Exception
     /// <param name="errorCode">The reason the encoding was rejected.</param>
     /// <param name="offset">The byte offset at which the problem was detected.</param>
     public TtlvFormatException(TtlvErrorCode errorCode, long offset)
-        : base($"Invalid TTLV encoding: {errorCode} at offset {offset}.")
+        : base(KmipMessages.TtlvInvalidEncoding.Filled(errorCode.ToString(), offset.ToString(CultureInfo.InvariantCulture)))
     {
         ErrorCode = errorCode;
         Offset = offset;

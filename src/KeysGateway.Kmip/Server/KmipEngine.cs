@@ -4,7 +4,9 @@ using System.Security.Cryptography;
 using KeysGateway.Core;
 using KeysGateway.Core.Diagnostics;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 using KeysGateway.Storage;
 
 using Microsoft.Extensions.Logging;
@@ -28,7 +30,7 @@ namespace KeysGateway.Kmip.Server;
 /// <item>Clients whose certificate matched no client rule get Permission Denied for every batch item.</item>
 /// </list>
 /// </remarks>
-public sealed partial class KmipEngine
+public sealed class KmipEngine
 {
     private static readonly KmipVersion[] Supported = [new(1, 0), new(1, 1), new(1, 2), new(1, 3), new(1, 4), new(2, 0)];
 
@@ -108,8 +110,8 @@ public sealed partial class KmipEngine
             }
             catch (TtlvFormatException ex)
             {
-                LogMalformed(connection.RemoteEndpoint, ex.ErrorCode);
-                response = ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, "The request is not a valid TTLV message.");
+                logger.LogMalformed(connection.RemoteEndpoint, ex.ErrorCode);
+                response = ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, KmipMessages.RequestNotTtlv.GetValue(MessageLanguages.Protocol));
                 return TtlvWriter.Encode(response);
             }
 
@@ -121,8 +123,8 @@ public sealed partial class KmipEngine
             {
                 // Safety net: a field of the wrong type outside the per-item handlers must still get an answer, not a
                 // dropped connection. Item handlers map this to Invalid Field themselves.
-                LogWrongFieldType(connection.RemoteEndpoint);
-                response = ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, "The request contains a field of the wrong type.");
+                logger.LogWrongFieldType(connection.RemoteEndpoint);
+                response = ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, KmipMessages.RequestFieldWrongType.GetValue(MessageLanguages.Protocol));
             }
 
             return TtlvWriter.Encode(response);
@@ -203,7 +205,7 @@ public sealed partial class KmipEngine
     {
         if (message.Tag != KmipTag.RequestMessage)
         {
-            return ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, "Expected a Request Message.");
+            return ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, KmipMessages.ExpectedRequestMessage.GetValue(MessageLanguages.Protocol));
         }
 
         TtlvItem? header = message.Find(KmipTag.RequestHeader);
@@ -212,7 +214,7 @@ public sealed partial class KmipEngine
         TtlvItem? minor = pv?.Find(KmipTag.ProtocolVersionMinor);
         if (header is null || major is not { Type: TtlvType.Integer } || minor is not { Type: TtlvType.Integer })
         {
-            return ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, "The request header or protocol version is missing.");
+            return ErrorResponse(KmipVersion.V14, KmipResultReason.InvalidMessage, KmipMessages.HeaderOrVersionMissing.GetValue(MessageLanguages.Protocol));
         }
 
         KmipVersion version = Negotiate(new KmipVersion(major.IntegerValue, minor.IntegerValue), out bool versionSupported);
@@ -220,23 +222,19 @@ public sealed partial class KmipEngine
         if (!versionSupported)
         {
             KmipResultReason versionReason = version.IsV2 ? KmipResultReason.UnsupportedProtocolVersion : KmipResultReason.InvalidMessage;
-            return Response(version, correlation, [Failed(versionReason, "The protocol version is not supported.")]);
+            return Response(version, correlation, [Failed(versionReason, KmipMessages.ProtocolVersionNotSupported.GetValue(MessageLanguages.Protocol))]);
         }
 
         List<TtlvItem> batch = [.. message.FindAll(KmipTag.BatchItem)];
-        string? headerError = ValidateHeader(header, batch.Count);
-        if (headerError is not null)
+        if (ValidateHeader(header, batch.Count) is { } headerError)
         {
-            bool unsupported = !headerError.StartsWith("Invalid", StringComparison.Ordinal);
-            KmipResultReason reason = unsupported ? KmipResultReason.FeatureNotSupported : KmipResultReason.InvalidMessage;
-            string text = headerError[(headerError.IndexOf(':', StringComparison.Ordinal) + 1)..].Trim();
-            return Response(version, correlation, [Failed(reason, text)]);
+            return Response(version, correlation, [Failed(headerError.Reason, headerError.Message)]);
         }
 
         if (batch.Count > MaxBatchItems)
         {
             // Bounds the work, cloud calls and response size one request can cause.
-            return Response(version, correlation, [Failed(KmipResultReason.InvalidMessage, $"The request has more than {MaxBatchItems} batch items.")]);
+            return Response(version, correlation, [Failed(KmipResultReason.InvalidMessage, KmipMessages.TooManyBatchItems.Filled(MessageLanguages.Protocol, MaxBatchItems))]);
         }
 
         bool continueOnError = header.Find(KmipTag.BatchErrorContinuationOption) is { Type: TtlvType.Enumeration } option
@@ -247,14 +245,14 @@ public sealed partial class KmipEngine
         if (rateLimiter is not null && !rateLimiter.TryAcquire("kmip", connection.Principal?.Id, connection.RemoteEndpoint, batch.Count))
         {
             GatewayMetrics.RateLimitRejected("kmip");
-            LogRateLimited(connection.Principal?.Id ?? "(unauthenticated)", connection.RemoteEndpoint);
-            return Response(version, correlation, DenyAll(batch, connection, KmipResultReason.GeneralFailure, "Rate limit exceeded; retry later.", RequestOutcome.RateLimited));
+            logger.LogRateLimited(connection.Principal?.Id ?? KmipMessages.PrincipalUnauthenticated.CurrentValue, connection.RemoteEndpoint);
+            return Response(version, correlation, DenyAll(batch, connection, KmipResultReason.GeneralFailure, KmipMessages.RateLimitExceeded.GetValue(MessageLanguages.Protocol), RequestOutcome.RateLimited));
         }
 
         if (connection.Principal is null)
         {
-            LogUnknownClient(connection.RemoteEndpoint, batch.Count);
-            return Response(version, correlation, DenyAll(batch, connection, KmipResultReason.PermissionDenied, "The client certificate is not authorized.", RequestOutcome.Denied));
+            logger.LogUnknownClient(batch.Count, connection.RemoteEndpoint);
+            return Response(version, correlation, DenyAll(batch, connection, KmipResultReason.PermissionDenied, KmipMessages.ClientCertificateNotAuthorized.GetValue(MessageLanguages.Protocol), RequestOutcome.Denied));
         }
 
         if (CheckCredential(header.Find(KmipTag.Authentication), connection) is { } authFailure)
@@ -279,7 +277,7 @@ public sealed partial class KmipEngine
                     built.ClearSensitiveData();
                 }
 
-                return Response(version, correlation, [Failed(KmipResultReason.ResponseTooLarge, "The response would exceed the server's maximum response size.")]);
+                return Response(version, correlation, [Failed(KmipResultReason.ResponseTooLarge, KmipMessages.ResponseExceedsServerLimit.GetValue(MessageLanguages.Protocol))]);
             }
 
             bool failed = result.Find(KmipTag.ResultStatus)?.EnumerationValue != (uint)KmipResultStatus.Success;
@@ -293,7 +291,7 @@ public sealed partial class KmipEngine
         if (header.Find(KmipTag.MaximumResponseSize) is { Type: TtlvType.Integer } max && response.EncodedLength > max.IntegerValue)
         {
             response.ClearSensitiveData();
-            return Response(version, correlation, [Failed(KmipResultReason.ResponseTooLarge, "The response exceeds the Maximum Response Size.")]);
+            return Response(version, correlation, [Failed(KmipResultReason.ResponseTooLarge, KmipMessages.ResponseExceedsMaximumResponseSize.GetValue(MessageLanguages.Protocol))]);
         }
 
         return response;
@@ -334,9 +332,10 @@ public sealed partial class KmipEngine
         }
 
         // One audit event per refused message, not per item: a refused client must not be able to multiply audit records.
-        string principal = connection.Principal?.Id ?? "(unmatched certificate)";
+        string principal = connection.Principal?.Id ?? "(unmatched certificate)"; // fixed text: principal value of the audit line
         string ns = connection.Principal?.Namespace.Value ?? string.Empty;
         string operations = string.Join(",", batch.Select(i => OperationName(i.Find(KmipTag.Operation))).Distinct(StringComparer.Ordinal));
+        // fixed text: detail value of the audit line, a fixed format
         audit?.Record("kmip", principal, connection.RemoteEndpoint, ns, operations, string.Empty, outcome, $"{reason} ({batch.Count} item(s))");
 
         return results;
@@ -355,29 +354,29 @@ public sealed partial class KmipEngine
 
     private static bool WrongType(TtlvItem header, KmipTag tag, TtlvType expected) => header.Find(tag) is { } field && field.Type != expected;
 
-    private static string? ValidateHeader(TtlvItem header, int batchItems)
+    private static (KmipResultReason Reason, string Message)? ValidateHeader(TtlvItem header, int batchItems)
     {
         TtlvItem? count = header.Find(KmipTag.BatchCount);
         if (count is not { Type: TtlvType.Integer } || count.IntegerValue != batchItems || batchItems == 0)
         {
-            return "Invalid: the Batch Count does not match the batch items.";
+            return (KmipResultReason.InvalidMessage, KmipMessages.HeaderBatchCountMismatch.GetValue(MessageLanguages.Protocol));
         }
 
         // Header fields of the wrong type are refused, never ignored (found by the engine fuzz test).
         if (WrongType(header, KmipTag.BatchErrorContinuationOption, TtlvType.Enumeration) || WrongType(header, KmipTag.AsynchronousIndicator, TtlvType.Boolean)
             || WrongType(header, KmipTag.MaximumResponseSize, TtlvType.Integer))
         {
-            return "Invalid: a request header field has the wrong type.";
+            return (KmipResultReason.InvalidMessage, KmipMessages.HeaderFieldWrongType.GetValue(MessageLanguages.Protocol));
         }
 
         if (header.Find(KmipTag.AsynchronousIndicator) is { Type: TtlvType.Boolean, BooleanValue: true })
         {
-            return "Async: asynchronous operations are not supported.";
+            return (KmipResultReason.FeatureNotSupported, KmipMessages.HeaderAsynchronousNotSupported.GetValue(MessageLanguages.Protocol));
         }
 
         if (header.Find(KmipTag.BatchErrorContinuationOption)?.EnumerationValue == (uint)KmipBatchErrorContinuationOption.Undo)
         {
-            return "Undo: the Undo batch error continuation option is not supported.";
+            return (KmipResultReason.FeatureNotSupported, KmipMessages.HeaderUndoNotSupported.GetValue(MessageLanguages.Protocol));
         }
 
         return null;
@@ -394,22 +393,22 @@ public sealed partial class KmipEngine
         {
             return authentication is null
                 ? null
-                : (KmipResultReason.FeatureNotSupported, "Credentials in the request header are not configured for this client; authentication uses TLS client certificates.");
+                : (KmipResultReason.FeatureNotSupported, KmipMessages.HeaderCredentialsNotConfigured.GetValue(MessageLanguages.Protocol));
         }
 
         TtlvItem[] credentials = [.. authentication?.FindAll(KmipTag.Credential) ?? []];
         if (credentials.Length != 1)
         {
-            LogCredentialFailed(connection.Principal!.Id, connection.RemoteEndpoint, credentials.Length == 0 ? "missing" : "several credentials");
-            return (KmipResultReason.AuthenticationNotSuccessful, "Authentication failed.");
+            logger.LogCredentialFailed(connection.Principal!.Id, connection.RemoteEndpoint, credentials.Length == 0 ? KmipMessages.CredentialFailureMissing.CurrentValue : KmipMessages.CredentialFailureSeveral.CurrentValue);
+            return (KmipResultReason.AuthenticationNotSuccessful, KmipMessages.AuthenticationFailed.GetValue(MessageLanguages.Protocol));
         }
 
         TtlvItem credential = credentials[0];
         if (credential.Find(KmipTag.CredentialType) is not { Type: TtlvType.Enumeration } type
             || type.EnumerationValue != (uint)KmipCredentialType.UsernameAndPassword)
         {
-            LogCredentialFailed(connection.Principal!.Id, connection.RemoteEndpoint, "unsupported credential type");
-            return (KmipResultReason.FeatureNotSupported, "Only Username and Password credentials are supported.");
+            logger.LogCredentialFailed(connection.Principal!.Id, connection.RemoteEndpoint, KmipMessages.CredentialFailureUnsupportedType.CurrentValue);
+            return (KmipResultReason.FeatureNotSupported, KmipMessages.OnlyUsernameAndPasswordCredentials.GetValue(MessageLanguages.Protocol));
         }
 
         TtlvItem? value = credential.Find(KmipTag.CredentialValue);
@@ -417,8 +416,8 @@ public sealed partial class KmipEngine
             || value.Find(KmipTag.Password) is not { Type: TtlvType.TextString } password
             || !required.Verify(user.TextValue, password.TextValue))
         {
-            LogCredentialFailed(connection.Principal!.Id, connection.RemoteEndpoint, "wrong username or password");
-            return (KmipResultReason.AuthenticationNotSuccessful, "Authentication failed.");
+            logger.LogCredentialFailed(connection.Principal!.Id, connection.RemoteEndpoint, KmipMessages.CredentialFailureWrongPassword.CurrentValue);
+            return (KmipResultReason.AuthenticationNotSuccessful, KmipMessages.AuthenticationFailed.GetValue(MessageLanguages.Protocol));
         }
 
         return null;
@@ -431,18 +430,18 @@ public sealed partial class KmipEngine
         if (item.FindAll(KmipTag.MessageExtension).Any(e => e.Find(KmipTag.CriticalityIndicator) is { BooleanValue: true }))
         {
             KmipResultReason extensionReason = context.Version.IsV2 ? KmipResultReason.UnknownMessageExtension : KmipResultReason.FeatureNotSupported;
-            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, extensionReason, "A critical message extension is not supported.");
+            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, extensionReason, KmipMessages.CriticalMessageExtensionNotSupported.GetValue(MessageLanguages.Protocol));
         }
 
         if (operation is not { Type: TtlvType.Enumeration })
         {
-            return FailedItem(null, batchId, KmipResultStatus.OperationFailed, KmipResultReason.InvalidMessage, "The batch item has no Operation.");
+            return FailedItem(null, batchId, KmipResultStatus.OperationFailed, KmipResultReason.InvalidMessage, KmipMessages.BatchItemHasNoOperation.GetValue(MessageLanguages.Protocol));
         }
 
         KmipOperation op = (KmipOperation)operation.EnumerationValue;
         if (!handlers.TryGetValue(op, out IKmipOperationHandler? handler))
         {
-            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.OperationNotSupported, "The operation is not supported.");
+            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.OperationNotSupported, KmipMessages.OperationNotSupported.GetValue(MessageLanguages.Protocol));
         }
 
         TtlvItem? requestPayload = item.Find(KmipTag.RequestPayload);
@@ -450,13 +449,13 @@ public sealed partial class KmipEngine
         {
             // A structure of the other protocol generation would otherwise be ignored, silently dropping attributes.
             string generation = context.Version.IsV2 ? "1.x" : "2.x";
-            LogOperationRejected(op, "KMIP " + generation + " structure");
+            logger.LogOperationRejected(op, KmipMessages.RejectedStructureOfOtherGeneration.Filled(generation));
             return FailedItem(
                 operation,
                 batchId,
                 KmipResultStatus.OperationFailed,
                 KmipResultReason.InvalidField,
-                $"The {KmipTagNames.GetName(foreign.Tag)} structure is KMIP {generation} syntax and is not valid in a KMIP {context.Version.Major}.{context.Version.Minor} request.");
+                KmipMessages.StructureOfOtherGeneration.Filled(MessageLanguages.Protocol, KmipTagNames.GetName(foreign.Tag) ?? string.Empty, generation, context.Version.ToString()));
         }
 
         try
@@ -478,59 +477,35 @@ public sealed partial class KmipEngine
         }
         catch (KmipException ex)
         {
-            LogOperationFailed(context.Principal.Id, op, ex.Reason);
+            logger.LogOperationFailed(op, context.Principal.Id, ex.Reason);
             return FailedItem(operation, batchId, ex.Status, ex.Reason, ex.ProtocolMessage);
         }
         catch (GatewayException ex)
         {
             KmipResultReason mapped = KmipErrorMapping.Map(ex.Error, context.Version);
-            LogOperationFailed(context.Principal.Id, op, mapped);
+            logger.LogOperationFailed(op, context.Principal.Id, mapped);
             return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, mapped, ex.ProtocolMessage);
         }
         catch (StorageUnavailableException ex)
         {
-            LogBackendUnavailable(op, ex);
-            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, "A backend is temporarily unavailable.");
+            logger.LogBackendUnavailable(ex, op);
+            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, KmipMessages.BackendTemporarilyUnavailable.GetValue(MessageLanguages.Protocol));
         }
         catch (Exception ex) when (ex is InvalidOperationException or CryptographicException or FormatException or OverflowException)
         {
             // Malformed field types surface as InvalidOperationException from typed accessors.
             bool invalidField = ex is InvalidOperationException;
-            LogOperationRejected(op, invalidField ? "invalid field" : "internal");
+            logger.LogOperationRejected(op, invalidField ? KmipMessages.RejectedInvalidField.CurrentValue : KmipMessages.RejectedInternal.CurrentValue);
             return invalidField
-                ? FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.InvalidField, "A field has an invalid type or value.")
-                : FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, "The operation failed.");
+                ? FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.InvalidField, KmipMessages.FieldInvalidTypeOrValue.GetValue(MessageLanguages.Protocol))
+                : FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, KmipMessages.OperationFailed.GetValue(MessageLanguages.Protocol));
         }
 #pragma warning disable CA1031 // Last resort: a handler bug must fail its item, not drop the connection after earlier items ran.
         catch (Exception ex) when (ex is not OperationCanceledException)
 #pragma warning restore CA1031
         {
-            LogOperationRejected(op, "unexpected " + ex.GetType().Name);
-            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, "The operation failed.");
+            logger.LogOperationRejected(op, KmipMessages.RejectedUnexpected.Filled(ex.GetType().Name));
+            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, KmipMessages.OperationFailed.GetValue(MessageLanguages.Protocol));
         }
     }
-
-    [LoggerMessage(EventId = 2008, Level = LogLevel.Warning, Message = "KMIP request from {Remote} refused: a field outside the batch items has the wrong type")]
-    private partial void LogWrongFieldType(string remote);
-
-    [LoggerMessage(EventId = 2007, Level = LogLevel.Warning, Message = "KMIP request of {Principal} from {Remote} refused: rate limit exceeded")]
-    private partial void LogRateLimited(string principal, string remote);
-
-    [LoggerMessage(EventId = 2001, Level = LogLevel.Warning, Message = "Malformed KMIP message from {Remote}: {Error}")]
-    private partial void LogMalformed(string remote, TtlvErrorCode error);
-
-    [LoggerMessage(EventId = 2002, Level = LogLevel.Warning, Message = "Denied {Count} batch item(s) from unknown client {Remote}")]
-    private partial void LogUnknownClient(string remote, int count);
-
-    [LoggerMessage(EventId = 2003, Level = LogLevel.Information, Message = "KMIP {Operation} by {Principal} failed: {Reason}")]
-    private partial void LogOperationFailed(string principal, KmipOperation operation, KmipResultReason reason);
-
-    [LoggerMessage(EventId = 2004, Level = LogLevel.Error, Message = "KMIP {Operation} failed: backend unavailable")]
-    private partial void LogBackendUnavailable(KmipOperation operation, Exception exception);
-
-    [LoggerMessage(EventId = 2006, Level = LogLevel.Warning, Message = "KMIP header credential of {Principal} from {Remote} refused: {Reason}")]
-    private partial void LogCredentialFailed(string principal, string remote, string reason);
-
-    [LoggerMessage(EventId = 2005, Level = LogLevel.Warning, Message = "KMIP {Operation} rejected: {ExceptionType}")]
-    private partial void LogOperationRejected(KmipOperation operation, string exceptionType);
 }

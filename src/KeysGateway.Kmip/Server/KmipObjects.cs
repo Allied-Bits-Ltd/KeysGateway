@@ -2,7 +2,9 @@ using System.Globalization;
 
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -11,8 +13,8 @@ namespace KeysGateway.Kmip.Server;
 /// </summary>
 public static class KmipObjects
 {
-    private const string SecretDataTypeKey = "kmip:secretDataType";
-    private const string OpaqueDataTypeKey = "kmip:opaqueDataType";
+    private const string SecretDataTypeKey = "kmip:secretDataType"; // fixed text: stored attribute key
+    private const string OpaqueDataTypeKey = "kmip:opaqueDataType"; // fixed text: stored attribute key
 
     /// <summary>Maps a core kind to a KMIP object type.</summary>
     /// <param name="kind">The kind.</param>
@@ -34,7 +36,7 @@ public static class KmipObjects
         KmipObjectType.SymmetricKey => ManagedObjectKind.SymmetricKey,
         KmipObjectType.SecretData => ManagedObjectKind.SecretData,
         KmipObjectType.OpaqueObject => ManagedObjectKind.OpaqueData,
-        _ => throw KmipException.NotSupported("Only Symmetric Key, Secret Data and Opaque Object are supported."),
+        _ => throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.OnlySupportedObjectTypes.GetValue(c))),
     };
 
     /// <summary>
@@ -73,13 +75,13 @@ public static class KmipObjects
                 if (algorithm is not null && request.Algorithm.Length > 0 && !string.Equals(algorithm, request.Algorithm, StringComparison.Ordinal))
                 {
                     material.Dispose();
-                    throw KmipException.InvalidField("The Cryptographic Algorithm in the key block differs from the attributes.");
+                    throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.KeyBlockAlgorithmDiffers.GetValue(c)));
                 }
 
                 if (length is not null && request.LengthBits is not null && length != request.LengthBits)
                 {
                     material.Dispose();
-                    throw KmipException.InvalidField("The Cryptographic Length in the key block differs from the attributes.");
+                    throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.KeyBlockLengthDiffers.GetValue(c)));
                 }
 
                 return request with
@@ -106,7 +108,7 @@ public static class KmipObjects
             case ManagedObjectKind.OpaqueData:
                 if (format is not null)
                 {
-                    throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, "Opaque objects have no key format.");
+                    throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, new LocalizedMessage(c => KmipMessages.OpaqueObjectsHaveNoKeyFormat.GetValue(c)));
                 }
 
                 return TtlvItem.Structure(
@@ -116,7 +118,7 @@ public static class KmipObjects
             case ManagedObjectKind.SecretData:
                 if (format is not null && format != (uint)KmipKeyFormatType.Opaque)
                 {
-                    throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, "Secret data is available in Opaque format only.");
+                    throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, new LocalizedMessage(c => KmipMessages.SecretDataOpaqueFormatOnly.GetValue(c)));
                 }
 
                 return TtlvItem.Structure(
@@ -134,7 +136,7 @@ public static class KmipObjects
                     KmipKeyFormatType.Raw => TtlvItem.ByteString(KmipTag.KeyMaterial, material),
                     KmipKeyFormatType.TransparentSymmetricKey => TtlvItem.Structure(
                         KmipTag.KeyMaterial, TtlvItem.ByteString(KmipTag.Key, material)),
-                    _ => throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, "Symmetric keys are available in Raw and Transparent Symmetric Key formats."),
+                    _ => throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, new LocalizedMessage(c => KmipMessages.SymmetricKeyFormats.GetValue(c))),
                 };
                 List<TtlvItem> block =
                 [
@@ -160,8 +162,8 @@ public static class KmipObjects
     public static TtlvItem Required(TtlvItem parent, KmipTag tag, TtlvType type)
     {
         ArgumentNullException.ThrowIfNull(parent);
-        TtlvItem item = parent.Find(tag) ?? throw KmipException.InvalidField($"A required field is missing: {KmipTagNames.GetName(tag) ?? tag.ToString()}.");
-        return item.Type == type ? item : throw KmipException.InvalidField($"A field has the wrong type: {KmipTagNames.GetName(tag) ?? tag.ToString()}.");
+        TtlvItem item = parent.Find(tag) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.RequiredFieldMissing.Filled(c, KmipTagNames.GetName(tag) ?? tag.ToString())));
+        return item.Type == type ? item : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.FieldHasWrongType.Filled(c, KmipTagNames.GetName(tag) ?? tag.ToString())));
     }
 
     private static uint ParseStored(ManagedObject obj, string key)
@@ -171,22 +173,22 @@ public static class KmipObjects
     {
         if (block.Find(KmipTag.KeyWrappingData) is not null)
         {
-            throw KmipException.NotSupported("Registering wrapped keys is not supported.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.WrappedKeysNotSupported.GetValue(c)));
         }
 
         if (block.Find(KmipTag.KeyCompressionType) is not null)
         {
-            throw KmipException.NotSupported("Key compression is not supported.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.KeyCompressionNotSupported.GetValue(c)));
         }
 
         uint format = Required(block, KmipTag.KeyFormatType, TtlvType.Enumeration).EnumerationValue;
         TtlvItem keyValue = Required(block, KmipTag.KeyValue, TtlvType.Structure);
         if (keyValue.Find(KmipTag.Attribute) is not null || keyValue.Find(KmipTag.Attributes) is not null)
         {
-            throw KmipException.NotSupported("Attributes inside a Key Value are not supported; send them as request attributes.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.KeyValueAttributesNotSupported.GetValue(c)));
         }
 
-        TtlvItem keyMaterial = keyValue.Find(KmipTag.KeyMaterial) ?? throw KmipException.InvalidField("The Key Value has no Key Material.");
+        TtlvItem keyMaterial = keyValue.Find(KmipTag.KeyMaterial) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.KeyValueHasNoKeyMaterial.GetValue(c)));
         ReadOnlyMemory<byte> bytes;
         if (format == (uint)expected && keyMaterial.Type == TtlvType.ByteString)
         {
@@ -198,12 +200,12 @@ public static class KmipObjects
         }
         else
         {
-            throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, "The key format is not supported for this object type.");
+            throw new KmipException(KmipResultReason.KeyFormatTypeNotSupported, new LocalizedMessage(c => KmipMessages.KeyFormatNotSupportedForObjectType.GetValue(c)));
         }
 
         if (bytes.Length == 0)
         {
-            throw KmipException.InvalidField("The key material is empty.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.KeyMaterialEmpty.GetValue(c)));
         }
 
         string? algorithm = block.Find(KmipTag.CryptographicAlgorithm) is { Type: TtlvType.Enumeration } a ? KmipAttributes.AlgorithmName(a.EnumerationValue) : null;

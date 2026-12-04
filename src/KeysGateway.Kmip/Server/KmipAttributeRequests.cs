@@ -1,5 +1,7 @@
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -14,10 +16,10 @@ internal static class KmipAttributeRequests
     /// <returns>The attribute.</returns>
     public static KmipAttributeEntry V1(TtlvItem? payload, bool allowIndex)
     {
-        TtlvItem attribute = payload?.Find(KmipTag.Attribute) ?? throw KmipException.InvalidField("The Attribute is missing.");
+        TtlvItem attribute = payload?.Find(KmipTag.Attribute) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeMissing.GetValue(c)));
         if (!allowIndex && attribute.Find(KmipTag.AttributeIndex) is not null)
         {
-            throw KmipException.InvalidField("The Attribute Index must not be specified.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeIndexNotAllowed.GetValue(c)));
         }
 
         return KmipAttributes.ParseV1([attribute])[0];
@@ -37,7 +39,7 @@ internal static class KmipAttributeRequests
 
         if (holder.Type != TtlvType.Structure || holder.Children.Count != 1)
         {
-            throw KmipException.InvalidField("An attribute holder must contain exactly one attribute.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeHolderNeedsOneAttribute.GetValue(c)));
         }
 
         return KmipAttributes.ParseV2(holder)[0];

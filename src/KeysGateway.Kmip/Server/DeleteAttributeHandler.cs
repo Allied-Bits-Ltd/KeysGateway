@@ -1,6 +1,8 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -33,14 +35,14 @@ public sealed class DeleteAttributeHandler(ManagedObjectService service) : IKmip
             else
             {
                 TtlvItem reference = payload?.Find(KmipTag.AttributeReference)
-                    ?? throw KmipException.InvalidField("Either the Current Attribute or an Attribute Reference is required.");
+                    ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CurrentAttributeOrReferenceRequired.GetValue(c)));
                 name = KmipAttributes.ReferenceName(reference);
                 all = true;
             }
         }
         else
         {
-            TtlvItem nameItem = payload?.Find(KmipTag.AttributeName) ?? throw KmipException.InvalidField("The Attribute Name is missing.");
+            TtlvItem nameItem = payload?.Find(KmipTag.AttributeName) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeNameMissing.GetValue(c)));
             name = nameItem.TextValue;
             index = payload.Find(KmipTag.AttributeIndex)?.IntegerValue ?? 0;
         }
@@ -55,7 +57,7 @@ public sealed class DeleteAttributeHandler(ManagedObjectService service) : IKmip
                 int count = set.Get(name).Count;
                 if (count == 0)
                 {
-                    throw new KmipException(KmipResultReason.AttributeNotFound, "The object has no such attribute.");
+                    throw new KmipException(KmipResultReason.AttributeNotFound, new LocalizedMessage(c => KmipMessages.ObjectHasNoSuchAttribute.GetValue(c)));
                 }
 
                 for (int i = count - 1; i >= 0; i--)

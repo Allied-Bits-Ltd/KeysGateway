@@ -1,6 +1,8 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -19,13 +21,13 @@ public sealed class CreateHandler(ManagedObjectService service) : IKmipOperation
         ArgumentNullException.ThrowIfNull(context);
         if (payload is null)
         {
-            throw KmipException.InvalidField("The request payload is missing.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.RequestPayloadMissing.GetValue(c)));
         }
 
         uint objectType = KmipObjects.Required(payload, KmipTag.ObjectType, TtlvType.Enumeration).EnumerationValue;
         if (objectType != (uint)KmipObjectType.SymmetricKey)
         {
-            throw KmipException.NotSupported("Create generates symmetric keys only.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.CreateSymmetricKeysOnly.GetValue(c)));
         }
 
         IReadOnlyList<KmipAttributeEntry> attributes;
@@ -33,7 +35,7 @@ public sealed class CreateHandler(ManagedObjectService service) : IKmipOperation
         {
             if (payload.Find(KmipTag.ProtectionStorageMasks) is not null)
             {
-                throw KmipException.NotSupported("Protection Storage Masks are not supported.");
+                throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.ProtectionStorageMasksNotSupported.GetValue(c)));
             }
 
             attributes = KmipAttributes.ParseV2(payload.Find(KmipTag.Attributes));
@@ -43,23 +45,23 @@ public sealed class CreateHandler(ManagedObjectService service) : IKmipOperation
             TtlvItem? template = payload.Find(KmipTag.TemplateAttribute);
             if (template?.Find(KmipTag.Name) is not null)
             {
-                throw KmipException.NotSupported("Templates are not supported.");
+                throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.TemplatesNotSupported.GetValue(c)));
             }
 
             attributes = KmipAttributes.ParseV1(template?.FindAll(KmipTag.Attribute) ?? []);
         }
 
-        if (attributes.FirstOrDefault(a => string.Equals(a.Name, "Object Type", StringComparison.Ordinal)) is { } declared
+        if (attributes.FirstOrDefault(a => string.Equals(a.Name, "Object Type", StringComparison.Ordinal)) is { } declared // fixed text: KMIP attribute name
             && declared.Value.EnumerationValue != objectType)
         {
-            throw KmipException.InvalidField("The Object Type attribute differs from the request.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.ObjectTypeAttributeDiffers.GetValue(c)));
         }
 
         using KeyMaterial placeholder = KeyMaterial.CopyFrom([0]);
         RegisterRequest parsed = KmipAttributes.ApplyToRegister(attributes, new RegisterRequest { Kind = ManagedObjectKind.SymmetricKey, Material = placeholder }, context.Version);
         if (parsed.Algorithm.Length == 0 || parsed.LengthBits is not { } length)
         {
-            throw KmipException.InvalidField("Create needs the Cryptographic Algorithm and Cryptographic Length attributes.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CreateNeedsAlgorithmAndLength.GetValue(c)));
         }
 
         ManagedObject created = await service.CreateAsync(

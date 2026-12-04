@@ -2,7 +2,9 @@ using System.Globalization;
 
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -33,7 +35,7 @@ public sealed class GetAttributesHandler(ManagedObjectService service) : IKmipOp
             else if (item.Tag == KmipTag.AttributeReference && context.Version.IsV2)
             {
                 requested.Add(item.Type == TtlvType.Enumeration
-                    ? KmipTagNames.GetName((KmipTag)item.EnumerationValue) ?? throw KmipException.InvalidField("Unknown attribute reference.")
+                    ? KmipTagNames.GetName((KmipTag)item.EnumerationValue) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.UnknownAttributeReference.GetValue(c)))
                     : (item.Find(KmipTag.VendorIdentification)?.TextValue ?? "x") + "-" + (item.Find(KmipTag.AttributeName)?.TextValue ?? string.Empty));
             }
         }

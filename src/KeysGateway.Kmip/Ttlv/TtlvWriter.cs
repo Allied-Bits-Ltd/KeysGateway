@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Text;
 
+using KeysGateway.Kmip.Translations;
+
 namespace KeysGateway.Kmip.Ttlv;
 
 /// <summary>
@@ -20,7 +22,7 @@ public static class TtlvWriter
         ArgumentNullException.ThrowIfNull(item);
         byte[] buffer = new byte[item.EncodedLength];
         int written = Write(item, buffer);
-        System.Diagnostics.Debug.Assert(written == buffer.Length, "Encoded length mismatch.");
+        System.Diagnostics.Debug.Assert(written == buffer.Length, KmipMessages.TtlvEncodedLengthMismatch.CurrentValue);
         return buffer;
     }
 
@@ -36,7 +38,7 @@ public static class TtlvWriter
         int total = item.EncodedLength;
         if (destination.Length < total)
         {
-            throw new ArgumentException("The destination is too small.", nameof(destination));
+            throw new ArgumentException(KmipMessages.TtlvDestinationTooSmall.CurrentValue, nameof(destination));
         }
 
         destination = destination[..total];
@@ -82,7 +84,7 @@ public static class TtlvWriter
                 value[count..].Clear();
                 break;
             default:
-                throw new InvalidOperationException("Unknown TTLV type.");
+                throw new InvalidOperationException(KmipMessages.TtlvUnknownType.CurrentValue);
         }
 
         return total;

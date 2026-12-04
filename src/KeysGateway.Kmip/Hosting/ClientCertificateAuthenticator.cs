@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 using KeysGateway.Core.Security;
+using KeysGateway.Kmip.Translations;
 
 // Helpers are ordered by flow.
 #pragma warning disable SA1204
@@ -27,18 +28,18 @@ public sealed class ClientCertificateAuthenticator
             if (rule.SubjectCommonName is null && rule.SanDns is null && rule.SanUri is null && rule.SanEmail is null
                 && rule.Issuer is null && rule.CertificateSha256 is null && rule.SpkiSha256 is null)
             {
-                throw new ArgumentException($"Client rule '{rule.Name}' has no matching criteria.", nameof(options));
+                throw new ArgumentException(KmipMessages.ClientRuleHasNoCriteria.Filled(rule.Name), nameof(options));
             }
 
             // A blank criterion would match certificates that lack that field (for example no CN at all).
             if (new[] { rule.SubjectCommonName, rule.SanDns, rule.SanUri, rule.SanEmail, rule.Issuer, rule.CertificateSha256, rule.SpkiSha256 }.Any(v => v is not null && string.IsNullOrWhiteSpace(v)))
             {
-                throw new ArgumentException($"Client rule '{rule.Name}' has an empty matching criterion.", nameof(options));
+                throw new ArgumentException(KmipMessages.ClientRuleHasEmptyCriterion.Filled(rule.Name), nameof(options));
             }
 
             if ((rule.CredentialUsername is null) != (rule.CredentialPasswordHash is null))
             {
-                throw new ArgumentException($"Client rule '{rule.Name}' needs both CredentialUsername and CredentialPasswordHash, or neither.", nameof(options));
+                throw new ArgumentException(KmipMessages.ClientRuleCredentialIncomplete.Filled(rule.Name, nameof(KmipClientRule.CredentialUsername), nameof(KmipClientRule.CredentialPasswordHash)), nameof(options));
             }
 
             if (rule.CredentialUsername is not null)

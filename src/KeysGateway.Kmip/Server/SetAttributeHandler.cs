@@ -1,6 +1,8 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -20,14 +22,14 @@ public sealed class SetAttributeHandler(ManagedObjectService service) : IKmipOpe
         KmipVersion version = context.Version;
         if (!version.IsV2)
         {
-            throw new KmipException(KmipResultReason.OperationNotSupported, "Set Attribute is a KMIP 2.0 operation.");
+            throw new KmipException(KmipResultReason.OperationNotSupported, new LocalizedMessage(c => KmipMessages.SetAttributeIsKmip2.GetValue(c)));
         }
 
         string uid = context.ResolveUniqueIdentifier(payload);
-        KmipAttributeEntry entry = KmipAttributeRequests.V2(payload, KmipTag.NewAttribute) ?? throw KmipException.InvalidField("The New Attribute is missing.");
+        KmipAttributeEntry entry = KmipAttributeRequests.V2(payload, KmipTag.NewAttribute) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.NewAttributeMissing.GetValue(c)));
         if (KmipAttributeSet.IsMultiInstance(entry.Name))
         {
-            throw new KmipException(KmipResultReason.MultiValuedAttribute, "Set Attribute applies to single-instance attributes only.");
+            throw new KmipException(KmipResultReason.MultiValuedAttribute, new LocalizedMessage(c => KmipMessages.SetAttributeSingleInstanceOnly.GetValue(c)));
         }
 
         ManagedObject Change(ManagedObject obj)

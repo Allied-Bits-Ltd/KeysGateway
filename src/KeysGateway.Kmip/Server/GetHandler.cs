@@ -2,7 +2,9 @@ using System.Globalization;
 
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -22,17 +24,17 @@ public sealed class GetHandler(ManagedObjectService service) : IKmipOperationHan
         string uid = context.ResolveUniqueIdentifier(payload);
         if (payload?.Find(KmipTag.KeyWrappingSpecification) is not null)
         {
-            throw KmipException.NotSupported("Key wrapping on Get is not supported.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.KeyWrappingOnGetNotSupported.GetValue(c)));
         }
 
         if (payload?.Find(KmipTag.KeyCompressionType) is not null)
         {
-            throw KmipException.NotSupported("Key compression is not supported.");
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.KeyCompressionNotSupported.GetValue(c)));
         }
 
         if (payload?.Find(KmipTag.KeyWrapType) is { } wrapType && wrapType.EnumerationValue != (uint)KmipKeyWrapType.AsRegistered)
         {
-            throw new KmipException(KmipResultReason.KeyWrapTypeNotSupported, "Only the As Registered key wrap type is supported.");
+            throw new KmipException(KmipResultReason.KeyWrapTypeNotSupported, new LocalizedMessage(c => KmipMessages.OnlyAsRegisteredKeyWrapType.GetValue(c)));
         }
 
         uint? format = payload?.Find(KmipTag.KeyFormatType)?.EnumerationValue;

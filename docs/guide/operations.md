@@ -112,7 +112,7 @@ service manager it integrates with the service manager's logging.
 | 1103 | Warning | `KV metadata deleted in {Mount} by {Principal}` | expected only for deliberate deletions |
 | 1104 | Warning | `KV material cleanup in {Mount} deferred: {Reason}` | the reconciler retries |
 | 1201–1205 | Warning, Information | metadata rebuild steps | written by `admin rebuild-metadata` |
-| 2002 | Warning | `Denied {Count} batch item(s) from unknown client {Remote}` | add or fix a client rule |
+| 2002 | Warning | `Denied {Count} batch items from unknown client {Remote}` | add or fix a client rule |
 | 2003 | Information | `KMIP {Operation} by {Principal} failed: {Reason}` | client-side error |
 | 2004 | Error | `KMIP {Operation} failed: backend unavailable` | check the material store and KEK |
 | 2006 | Warning | `KMIP header credential of {Principal} from {Remote} refused: {Reason}` | check the client's username and password |

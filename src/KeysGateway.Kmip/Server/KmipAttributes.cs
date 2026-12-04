@@ -2,7 +2,9 @@ using System.Globalization;
 
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -28,7 +30,7 @@ public static class KmipAttributes
 
     private static readonly HashSet<string> SingleInstance = new(StringComparer.Ordinal)
     {
-        "Cryptographic Algorithm", "Cryptographic Length", "Cryptographic Usage Mask", "Activation Date", "Object Type", "Sensitive", "Extractable",
+        "Cryptographic Algorithm", "Cryptographic Length", "Cryptographic Usage Mask", "Activation Date", "Object Type", "Sensitive", "Extractable", // fixed text: KMIP attribute name
     };
 
     /// <summary>The prefix of stored protocol attributes.</summary>
@@ -46,19 +48,19 @@ public static class KmipAttributes
     /// </summary>
     internal static readonly HashSet<string> Preserved = new(StringComparer.Ordinal)
     {
-        "Contact Information", "Description", "Comment", "Application Specific Information", "Alternative Name",
-        "Link", "Cryptographic Parameters", "Cryptographic Domain Parameters", "Key Format Type", "Quantum Safe",
-        "Certificate Type", "Object Group Member",
+        "Contact Information", "Description", "Comment", "Application Specific Information", "Alternative Name", // fixed text: KMIP attribute name
+        "Link", "Cryptographic Parameters", "Cryptographic Domain Parameters", "Key Format Type", "Quantum Safe", // fixed text: KMIP attribute name
+        "Certificate Type", "Object Group Member", // fixed text: KMIP attribute name
     };
 
     /// <summary>Attributes that only the server sets.</summary>
     internal static readonly HashSet<string> ReadOnly = new(StringComparer.Ordinal)
     {
-        "Unique Identifier", "State", "Initial Date", "Last Change Date", "Digest", "Lease Time", "Archive Date",
-        "Destroy Date", "Compromise Date", "Compromise Occurrence Date", "Revocation Reason", "Original Creation Date",
-        "Key Value Present", "Key Value Location", "Fresh", "Always Sensitive", "Never Extractable", "Random Number Generator",
-        "Certificate Identifier", "Certificate Issuer", "Certificate Subject", "Certificate Length", "X.509 Certificate Identifier",
-        "X.509 Certificate Issuer", "X.509 Certificate Subject", "Digital Signature Algorithm", "Usage Limits",
+        "Unique Identifier", "State", "Initial Date", "Last Change Date", "Digest", "Lease Time", "Archive Date", // fixed text: KMIP attribute name
+        "Destroy Date", "Compromise Date", "Compromise Occurrence Date", "Revocation Reason", "Original Creation Date", // fixed text: KMIP attribute name
+        "Key Value Present", "Key Value Location", "Fresh", "Always Sensitive", "Never Extractable", "Random Number Generator", // fixed text: KMIP attribute name
+        "Certificate Identifier", "Certificate Issuer", "Certificate Subject", "Certificate Length", "X.509 Certificate Identifier", // fixed text: KMIP attribute name
+        "X.509 Certificate Issuer", "X.509 Certificate Subject", "Digital Signature Algorithm", "Usage Limits", // fixed text: KMIP attribute name
     };
 
     /// <summary>Parses KMIP 1.x Attribute structures.</summary>
@@ -71,12 +73,12 @@ public static class KmipAttributes
         Dictionary<string, HashSet<int>> used = new(StringComparer.Ordinal);
         foreach (TtlvItem item in items)
         {
-            TtlvItem name = item.Find(KmipTag.AttributeName) ?? throw KmipException.InvalidField("An Attribute has no Attribute Name.");
+            TtlvItem name = item.Find(KmipTag.AttributeName) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeHasNoName.GetValue(c)));
             TtlvItem? index = item.Find(KmipTag.AttributeIndex);
-            TtlvItem value = item.Find(KmipTag.AttributeValue) ?? throw KmipException.InvalidField("An Attribute has no Attribute Value.");
+            TtlvItem value = item.Find(KmipTag.AttributeValue) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeHasNoValue.GetValue(c)));
             if (name.Type != TtlvType.TextString || (index is not null && index.Type != TtlvType.Integer))
             {
-                throw KmipException.InvalidField("An Attribute is malformed.");
+                throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeMalformed.GetValue(c)));
             }
 
             // An omitted index means the next instance of that name (defaulting every instance to 0
@@ -90,7 +92,7 @@ public static class KmipAttributes
             int position = index?.IntegerValue ?? Enumerable.Range(0, indexes.Count + 1).First(i => !indexes.Contains(i));
             if (position < 0 || !indexes.Add(position))
             {
-                throw KmipException.InvalidField("An attribute instance is given twice.");
+                throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeInstanceGivenTwice.GetValue(c)));
             }
 
             result.Add(new KmipAttributeEntry(name.TextValue, position, value));
@@ -117,14 +119,14 @@ public static class KmipAttributes
             TtlvItem value;
             if (item.Tag == KmipTag.Attribute)
             {
-                string vendor = item.Find(KmipTag.VendorIdentification)?.TextValue ?? throw KmipException.InvalidField("A Vendor Attribute is malformed.");
-                string attrName = item.Find(KmipTag.AttributeName)?.TextValue ?? throw KmipException.InvalidField("A Vendor Attribute is malformed.");
-                value = item.Find(KmipTag.AttributeValue) ?? throw KmipException.InvalidField("A Vendor Attribute is malformed.");
+                string vendor = item.Find(KmipTag.VendorIdentification)?.TextValue ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.VendorAttributeMalformed.GetValue(c)));
+                string attrName = item.Find(KmipTag.AttributeName)?.TextValue ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.VendorAttributeMalformed.GetValue(c)));
+                value = item.Find(KmipTag.AttributeValue) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.VendorAttributeMalformed.GetValue(c)));
                 name = vendor + "-" + attrName;
             }
             else
             {
-                name = KmipTagNames.GetName(item.Tag) ?? throw KmipException.NotSupported("An attribute tag is not recognized.");
+                name = KmipTagNames.GetName(item.Tag) ?? throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.AttributeTagNotRecognized.GetValue(c)));
                 value = item;
             }
 
@@ -209,23 +211,23 @@ public static class KmipAttributes
         {
             if (SingleInstance.Contains(a.Name) && !single.Add(a.Name))
             {
-                throw KmipException.InvalidField("A single-instance attribute is given twice.");
+                throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.SingleInstanceAttributeGivenTwice.GetValue(c)));
             }
 
             if (a.Name.StartsWith(ReservedPrefix, StringComparison.Ordinal))
             {
-                throw new KmipException(version.IsV2 ? KmipResultReason.ReadOnlyAttribute : KmipResultReason.InvalidField, "The x-kg- attribute names are reserved for the gateway.");
+                throw new KmipException(version.IsV2 ? KmipResultReason.ReadOnlyAttribute : KmipResultReason.InvalidField, new LocalizedMessage(c => KmipMessages.ReservedAttributeNames.Filled(c, ReservedPrefix)));
             }
 
             switch (a.Name)
             {
                 case Name:
                 {
-                    TtlvItem value = a.Value.Find(KmipTag.NameValue) ?? throw KmipException.InvalidField("A Name has no Name Value.");
+                    TtlvItem value = a.Value.Find(KmipTag.NameValue) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.NameHasNoNameValue.GetValue(c)));
                     TtlvItem? type = a.Value.Find(KmipTag.NameType);
                     if (value.Type != TtlvType.TextString)
                     {
-                        throw KmipException.InvalidField("A Name Value must be a text string.");
+                        throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.NameValueMustBeText.GetValue(c)));
                     }
 
                     if (type is not null && type.EnumerationValue != (uint)KmipNameType.UninterpretedTextString)
@@ -237,29 +239,29 @@ public static class KmipAttributes
                     break;
                 }
 
-                case "Object Group":
+                case "Object Group": // fixed text: KMIP attribute name
                     groups.Add(RequireType(a, TtlvType.TextString).TextValue);
                     break;
-                case "Cryptographic Algorithm":
+                case "Cryptographic Algorithm": // fixed text: KMIP attribute name
                     algorithm = AlgorithmName(RequireType(a, TtlvType.Enumeration).EnumerationValue);
                     break;
-                case "Cryptographic Length":
+                case "Cryptographic Length": // fixed text: KMIP attribute name
                     length = RequireType(a, TtlvType.Integer).IntegerValue;
                     break;
-                case "Cryptographic Usage Mask":
+                case "Cryptographic Usage Mask": // fixed text: KMIP attribute name
                     mask = RequireType(a, TtlvType.Integer).IntegerValue;
                     break;
-                case "Activation Date":
+                case "Activation Date": // fixed text: KMIP attribute name
                     activation = RequireType(a, TtlvType.DateTime).TryGetDateTime(out DateTimeOffset date)
                         ? date
-                        : throw KmipException.InvalidField("The Activation Date is out of range.");
+                        : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.ActivationDateOutOfRange.GetValue(c)));
                     break;
-                case "Object Type":
+                case "Object Type": // fixed text: KMIP attribute name
                     break; // checked against the payload by the caller
                 case "Sensitive" when RequireType(a, TtlvType.Boolean).BooleanValue:
-                    throw KmipException.NotSupported("Sensitive objects are not supported: the gateway returns key material to authorized clients.");
+                    throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.SensitiveObjectsNotSupported.GetValue(c)));
                 case "Extractable" when !RequireType(a, TtlvType.Boolean).BooleanValue:
-                    throw KmipException.NotSupported("Non-extractable objects are not supported for registered material.");
+                    throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.NonExtractableObjectsNotSupported.GetValue(c)));
                 case "Sensitive":
                 case "Extractable":
                     preserved[ProtocolKey(a)] = Convert.ToBase64String(TtlvWriter.Encode(a.Value));
@@ -269,12 +271,12 @@ public static class KmipAttributes
                     {
                         throw new KmipException(
                             version.IsV2 ? KmipResultReason.ReadOnlyAttribute : KmipResultReason.InvalidField,
-                            "A server-managed attribute cannot be set by the client.");
+                            new LocalizedMessage(c => KmipMessages.ServerManagedAttribute.GetValue(c)));
                     }
 
                     if (!Preserved.Contains(a.Name) && !IsCustom(a.Name))
                     {
-                        throw KmipException.NotSupported("An attribute is not supported by this gateway.");
+                        throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.AttributeNotSupported.GetValue(c)));
                     }
 
                     preserved[ProtocolKey(a)] = Convert.ToBase64String(TtlvWriter.Encode(a.Value));
@@ -304,8 +306,8 @@ public static class KmipAttributes
         ArgumentNullException.ThrowIfNull(obj);
         List<KmipAttributeEntry> result =
         [
-            new("Unique Identifier", 0, TtlvItem.TextString(KmipTag.UniqueIdentifier, obj.Uid)),
-            new("Object Type", 0, TtlvItem.Enumeration(KmipTag.ObjectType, (uint)KmipObjects.ObjectTypeOf(obj.Kind))),
+            new("Unique Identifier", 0, TtlvItem.TextString(KmipTag.UniqueIdentifier, obj.Uid)), // fixed text: KMIP attribute name
+            new("Object Type", 0, TtlvItem.Enumeration(KmipTag.ObjectType, (uint)KmipObjects.ObjectTypeOf(obj.Kind))), // fixed text: KMIP attribute name
         ];
 
         for (int i = 0; i < obj.Names.Count; i++)
@@ -321,36 +323,36 @@ public static class KmipAttributes
 
         for (int i = 0; i < obj.Groups.Count; i++)
         {
-            result.Add(new("Object Group", i, TtlvItem.TextString(KmipTag.ObjectGroup, obj.Groups[i])));
+            result.Add(new("Object Group", i, TtlvItem.TextString(KmipTag.ObjectGroup, obj.Groups[i]))); // fixed text: KMIP attribute name
         }
 
         if (AlgorithmValue(obj.Algorithm) is { } alg)
         {
-            result.Add(new("Cryptographic Algorithm", 0, TtlvItem.Enumeration(KmipTag.CryptographicAlgorithm, alg)));
+            result.Add(new("Cryptographic Algorithm", 0, TtlvItem.Enumeration(KmipTag.CryptographicAlgorithm, alg))); // fixed text: KMIP attribute name
         }
 
         if (obj.LengthBits is { } length)
         {
-            result.Add(new("Cryptographic Length", 0, TtlvItem.Integer(KmipTag.CryptographicLength, length)));
+            result.Add(new("Cryptographic Length", 0, TtlvItem.Integer(KmipTag.CryptographicLength, length))); // fixed text: KMIP attribute name
         }
 
         if (obj.UsageMask is { } mask)
         {
-            result.Add(new("Cryptographic Usage Mask", 0, TtlvItem.Integer(KmipTag.CryptographicUsageMask, mask)));
+            result.Add(new("Cryptographic Usage Mask", 0, TtlvItem.Integer(KmipTag.CryptographicUsageMask, mask))); // fixed text: KMIP attribute name
         }
 
         result.Add(new("State", 0, TtlvItem.Enumeration(KmipTag.State, (uint)obj.State)));
-        result.Add(new("Initial Date", 0, TtlvItem.DateTime(KmipTag.InitialDate, obj.Created)));
-        result.Add(new("Last Change Date", 0, TtlvItem.DateTime(KmipTag.LastChangeDate, obj.LastChange)));
+        result.Add(new("Initial Date", 0, TtlvItem.DateTime(KmipTag.InitialDate, obj.Created))); // fixed text: KMIP attribute name
+        result.Add(new("Last Change Date", 0, TtlvItem.DateTime(KmipTag.LastChangeDate, obj.LastChange))); // fixed text: KMIP attribute name
         if (obj.ActivationDate is { } activation)
         {
-            result.Add(new("Activation Date", 0, TtlvItem.DateTime(KmipTag.ActivationDate, activation)));
+            result.Add(new("Activation Date", 0, TtlvItem.DateTime(KmipTag.ActivationDate, activation))); // fixed text: KMIP attribute name
         }
 
-        AddDate(result, "Deactivation Date", KmipTag.DeactivationDate, obj.DeactivationDate);
-        AddDate(result, "Destroy Date", KmipTag.DestroyDate, obj.DestroyDate);
-        AddDate(result, "Compromise Date", KmipTag.CompromiseDate, obj.CompromiseDate);
-        AddDate(result, "Compromise Occurrence Date", KmipTag.CompromiseOccurrenceDate, obj.CompromiseOccurrenceDate);
+        AddDate(result, "Deactivation Date", KmipTag.DeactivationDate, obj.DeactivationDate); // fixed text: KMIP attribute name
+        AddDate(result, "Destroy Date", KmipTag.DestroyDate, obj.DestroyDate); // fixed text: KMIP attribute name
+        AddDate(result, "Compromise Date", KmipTag.CompromiseDate, obj.CompromiseDate); // fixed text: KMIP attribute name
+        AddDate(result, "Compromise Occurrence Date", KmipTag.CompromiseOccurrenceDate, obj.CompromiseOccurrenceDate); // fixed text: KMIP attribute name
         if (obj.RevocationReasonCode is { } code)
         {
             List<TtlvItem> reason = [TtlvItem.Enumeration(KmipTag.RevocationReasonCode, (uint)code)];
@@ -359,7 +361,7 @@ public static class KmipAttributes
                 reason.Add(TtlvItem.TextString(KmipTag.RevocationMessage, message));
             }
 
-            result.Add(new("Revocation Reason", 0, TtlvItem.Structure(KmipTag.RevocationReason, reason)));
+            result.Add(new("Revocation Reason", 0, TtlvItem.Structure(KmipTag.RevocationReason, reason))); // fixed text: KMIP attribute name
         }
 
         if (obj.MaterialDeletionDate is { } deletion)
@@ -410,11 +412,11 @@ public static class KmipAttributes
         ArgumentNullException.ThrowIfNull(reference);
         if (reference.Type == TtlvType.Enumeration)
         {
-            return KmipTagNames.GetName((KmipTag)reference.EnumerationValue) ?? throw KmipException.InvalidField("Unknown attribute reference.");
+            return KmipTagNames.GetName((KmipTag)reference.EnumerationValue) ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.UnknownAttributeReference.GetValue(c)));
         }
 
-        string vendor = reference.Find(KmipTag.VendorIdentification)?.TextValue ?? throw KmipException.InvalidField("A vendor attribute reference is malformed.");
-        string attr = reference.Find(KmipTag.AttributeName)?.TextValue ?? throw KmipException.InvalidField("A vendor attribute reference is malformed.");
+        string vendor = reference.Find(KmipTag.VendorIdentification)?.TextValue ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.VendorAttributeReferenceMalformed.GetValue(c)));
+        string attr = reference.Find(KmipTag.AttributeName)?.TextValue ?? throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.VendorAttributeReferenceMalformed.GetValue(c)));
         return vendor + "-" + attr;
     }
 
@@ -440,7 +442,7 @@ public static class KmipAttributes
     public static string AlgorithmName(uint value)
         => Enum.IsDefined((KmipCryptographicAlgorithm)value) && value != 0
             ? ((KmipCryptographicAlgorithm)value).ToString()
-            : throw KmipException.InvalidField("The Cryptographic Algorithm is not recognized.");
+            : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CryptographicAlgorithmNotRecognized.GetValue(c)));
 
     /// <summary>Gets a value indicating whether a name is a vendor (custom) attribute.</summary>
     /// <param name="name">The name.</param>
@@ -461,7 +463,7 @@ public static class KmipAttributes
         List<KeyValuePair<string, string>> attributes = [.. protocolAttributes.Where(p => p.Key.StartsWith(AttrPrefix, StringComparison.Ordinal))];
         if (attributes.Count > MaxProtocolAttributes || attributes.Exists(p => p.Value.Length > maxEncodedChars))
         {
-            throw KmipException.InvalidField($"An object may keep at most {MaxProtocolAttributes} attribute instances of at most {MaxAttributeValueBytes} bytes each.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.TooManyAttributeInstances.Filled(c, MaxProtocolAttributes, MaxAttributeValueBytes)));
         }
     }
 
@@ -469,5 +471,5 @@ public static class KmipAttributes
         => string.Create(CultureInfo.InvariantCulture, $"{ProtocolPrefix}attr:{a.Name}#{a.Index}");
 
     private static TtlvItem RequireType(KmipAttributeEntry a, TtlvType type)
-        => a.Value.Type == type ? a.Value : throw KmipException.InvalidField("An attribute value has the wrong type.");
+        => a.Value.Type == type ? a.Value : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.AttributeValueWrongType.GetValue(c)));
 }

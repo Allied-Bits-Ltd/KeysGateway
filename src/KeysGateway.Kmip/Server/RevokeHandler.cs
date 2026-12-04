@@ -1,6 +1,8 @@
 using KeysGateway.Core.Objects;
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Localization;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -20,20 +22,20 @@ public sealed class RevokeHandler(ManagedObjectService service) : IKmipOperation
         string uid = context.ResolveUniqueIdentifier(payload);
         if (payload is null)
         {
-            throw new KmipException(KmipResultReason.InvalidMessage, "The Revoke request has no Request Payload.");
+            throw new KmipException(KmipResultReason.InvalidMessage, new LocalizedMessage(c => KmipMessages.RevokeHasNoRequestPayload.GetValue(c)));
         }
 
         TtlvItem reason = KmipObjects.Required(payload, KmipTag.RevocationReason, TtlvType.Structure);
         uint code = KmipObjects.Required(reason, KmipTag.RevocationReasonCode, TtlvType.Enumeration).EnumerationValue;
         if (code == 0 || (code < 0x8000_0000 && !Enum.IsDefined((KmipRevocationReasonCode)code)))
         {
-            throw KmipException.InvalidField("The Revocation Reason Code is not recognized.");
+            throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.RevocationReasonCodeNotRecognized.GetValue(c)));
         }
 
         string? message = null;
         if (reason.Find(KmipTag.RevocationMessage) is { } m)
         {
-            message = m.Type == TtlvType.TextString ? m.TextValue : throw KmipException.InvalidField("The Revocation Message must be a text string.");
+            message = m.Type == TtlvType.TextString ? m.TextValue : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.RevocationMessageMustBeText.GetValue(c)));
         }
 
         bool compromise = code is (uint)KmipRevocationReasonCode.KeyCompromise or (uint)KmipRevocationReasonCode.CACompromise;
@@ -42,12 +44,12 @@ public sealed class RevokeHandler(ManagedObjectService service) : IKmipOperation
         {
             if (!compromise)
             {
-                throw KmipException.InvalidField("A Compromise Occurrence Date is only allowed with a compromise reason.");
+                throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CompromiseDateOnlyWithCompromise.GetValue(c)));
             }
 
             occurrence = date.Type == TtlvType.DateTime && date.TryGetDateTime(out DateTimeOffset value)
                 ? value
-                : throw KmipException.InvalidField("The Compromise Occurrence Date is invalid.");
+                : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CompromiseDateInvalid.GetValue(c)));
         }
 
         await service.RevokeAsync(context.Principal, uid, new RevocationRequest(compromise, (int)code, message, occurrence), cancellationToken).ConfigureAwait(false);

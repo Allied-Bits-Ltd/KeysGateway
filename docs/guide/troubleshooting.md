@@ -50,7 +50,7 @@ Message.
 
 | Result Message | Cause | Fix |
 |---|---|---|
-| `The client certificate is not authorized.` | the certificate is trusted but matches no client rule. The log shows `KMIP connection from <address> as (no matching client rule) ...` (3002) and `Denied <n> batch item(s) from unknown client <address>` (2002) | add a client rule, or correct its criteria (the CN rule compares the CN attribute only, case-sensitively) |
+| `The client certificate is not authorized.` | the certificate is trusted but matches no client rule. The log shows `KMIP connection from <address> as (no matching client rule) ...` (3002) and `Denied <n> batch items from unknown client <address>` (2002) | add a client rule, or correct its criteria (the CN rule compares the CN attribute only, case-sensitively) |
 | `The client is not permitted to perform this operation.` | the rule lacks a permission | add the permission to the rule's `Permissions` (default `DatabaseClient`) |
 | `Destruction is not allowed in this namespace.` | Destroy while `AllowDestroy` is false | intended by default; enable it only if you need it |
 | `An Active object cannot be destroyed; revoke it first.` | Destroy of an Active object | Revoke first |
