@@ -8,6 +8,9 @@ using KeysGateway.Core.Translations;
 using KeysGateway.Localization;
 using KeysGateway.Storage;
 
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace KeysGateway.Core.Admin;
 
 /// <summary>
@@ -32,38 +35,68 @@ public static class MetadataConsistencyChecker
     /// <param name="deep">Decrypt and verify every live material record.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The report.</returns>
-    public static async Task<ConsistencyReport> CheckAsync(GatewayNamespace ns, bool deep, CancellationToken cancellationToken)
+    public static Task<ConsistencyReport> CheckAsync(GatewayNamespace ns, bool deep, CancellationToken cancellationToken)
+        => CheckAsync(ns, deep, NullLogger.Instance, cancellationToken);
+
+    /// <summary>Checks one namespace, logging each step (Debug).</summary>
+    /// <param name="ns">The namespace (its metadata store, material store and protector).</param>
+    /// <param name="deep">Decrypt and verify every live material record.</param>
+    /// <param name="logger">The logger. Material and secrets are never logged.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The report.</returns>
+    public static async Task<ConsistencyReport> CheckAsync(GatewayNamespace ns, bool deep, ILogger logger, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(ns);
+        ArgumentNullException.ThrowIfNull(logger);
         List<ConsistencyFinding> findings = [];
         List<MetaEntry> entries = await ReadAllAsync(ns, cancellationToken).ConfigureAwait(false);
+        logger.LogCheckStarted(ns.Id.Value, deep, entries.Count);
 
         NamespaceKeys? keys = null;
+        ConsistencyReport report;
         try
         {
             try
             {
-                keys = await NamespaceKeyring.LoadExistingAsync(ns, cancellationToken).ConfigureAwait(false);
+                keys = await NamespaceKeyring.LoadExistingAsync(ns, logger, cancellationToken).ConfigureAwait(false);
             }
             catch (GatewayException ex)
             {
+                logger.LogCheckRootKeyUnusable(ns.Id.Value, ex.Message);
                 findings.Add(Error("ROOT_KEY_UNUSABLE", MetadataLayout.RootKey, CoreMessages.FindingRootKeyUnusable.Filled(ex.Message)));
-                return new ConsistencyReport { Namespace = ns.Id, Deep = deep, Findings = findings };
+                return Finish(new ConsistencyReport { Namespace = ns.Id, Deep = deep, Findings = findings }, logger);
             }
 
-            return await CheckOrReportAsync(ns, keys, entries, deep, findings, cancellationToken).ConfigureAwait(false);
+            report = await CheckOrReportAsync(ns, keys, entries, deep, findings, logger, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             keys?.Dispose();
         }
+
+        return Finish(report, logger);
+    }
+
+    private static ConsistencyReport Finish(ConsistencyReport report, ILogger logger)
+    {
+        if (logger.IsEnabled(LogLevel.Debug))
+        {
+            foreach (ConsistencyFinding finding in report.Findings)
+            {
+                logger.LogCheckFinding(report.Namespace.Value, finding.Severity, finding.Code, finding.Subject);
+            }
+        }
+
+        logger.LogCheckFinished(report.Namespace.Value, report.Findings.Count);
+        return report;
     }
 
     private static async Task<ConsistencyReport> CheckOrReportAsync(
-        GatewayNamespace ns, NamespaceKeys? keys, List<MetaEntry> entries, bool deep, List<ConsistencyFinding> findings, CancellationToken ct)
+        GatewayNamespace ns, NamespaceKeys? keys, List<MetaEntry> entries, bool deep, List<ConsistencyFinding> findings, ILogger logger, CancellationToken ct)
     {
         if (keys is null)
         {
+            logger.LogCheckRootKeyAbsent(ns.Id.Value, entries.Count);
             if (entries.Count > 0)
             {
                 findings.Add(Error("ROOT_KEY_MISSING", MetadataLayout.RootKey, CoreMessages.FindingRootKeyMissing.CurrentValue));
@@ -76,11 +109,12 @@ public static class MetadataConsistencyChecker
             return new ConsistencyReport { Namespace = ns.Id, Deep = deep, Findings = findings };
         }
 
-        return await CheckWithKeysAsync(ns, keys, entries, deep, findings, ct).ConfigureAwait(false);
+        logger.LogCheckRootKeyLoaded(ns.Id.Value);
+        return await CheckWithKeysAsync(ns, keys, entries, deep, findings, logger, ct).ConfigureAwait(false);
     }
 
     private static async Task<ConsistencyReport> CheckWithKeysAsync(
-        GatewayNamespace ns, NamespaceKeys keys, List<MetaEntry> entries, bool deep, List<ConsistencyFinding> findings, CancellationToken ct)
+        GatewayNamespace ns, NamespaceKeys keys, List<MetaEntry> entries, bool deep, List<ConsistencyFinding> findings, ILogger logger, CancellationToken ct)
     {
         Dictionary<string, ManagedObject> objects = new(StringComparer.Ordinal);
         Dictionary<string, NameIndexEntry> names = new(StringComparer.Ordinal);
@@ -127,6 +161,8 @@ public static class MetadataConsistencyChecker
                 findings.Add(Warning("UNKNOWN_KEY", key, CoreMessages.FindingUnknownKey.CurrentValue));
             }
         }
+
+        logger.LogCheckDocumentsVerified(ns.Id.Value, objects.Count, names.Count, containers.Count, findings.Count);
 
         // Name index: every committed object's names must point back at it, and no name may be held twice.
         Dictionary<string, List<string>> holders = new(StringComparer.Ordinal);
@@ -200,7 +236,7 @@ public static class MetadataConsistencyChecker
                 continue;
             }
 
-            live.Add((subject, recordId.Value, () => VerifyObjectMaterialAsync(ns, keys, obj, recordId, ct)));
+            live.Add((subject, recordId.Value, () => VerifyObjectMaterialAsync(ns, keys, obj, recordId, logger, ct)));
         }
 
         int versions = 0;
@@ -223,10 +259,11 @@ public static class MetadataConsistencyChecker
                     continue;
                 }
 
-                live.Add((subject, recordId.Value, () => VerifyKvMaterialAsync(ns, keys, container, v, recordId, ct)));
+                live.Add((subject, recordId.Value, () => VerifyKvMaterialAsync(ns, keys, container, v, recordId, logger, ct)));
             }
         }
 
+        logger.LogCheckMaterialListed(ns.Id.Value, listed.Count, live.Count);
         int verified = 0;
         foreach ((string subject, string recordId, Func<Task> verify) in live)
         {
@@ -254,6 +291,11 @@ public static class MetadataConsistencyChecker
                     findings.Add(Error("MATERIAL_INTEGRITY", subject, ex.Message));
                 }
             }
+        }
+
+        if (deep)
+        {
+            logger.LogCheckMaterialVerified(ns.Id.Value, verified);
         }
 
         foreach (MaterialRecordInfo info in listed.Values.Where(i => !i.IsDestroyed && !i.IsPendingDeletion && !referenced.Contains(i.Id.Value)))
@@ -350,12 +392,12 @@ public static class MetadataConsistencyChecker
     private static bool SameIndex(Dictionary<string, string> expected, IReadOnlyDictionary<string, string> actual)
         => expected.Count == actual.Count && expected.All(p => actual.TryGetValue(p.Key, out string? v) && string.Equals(v, p.Value, StringComparison.Ordinal));
 
-    private static async Task VerifyObjectMaterialAsync(GatewayNamespace ns, NamespaceKeys keys, ManagedObject obj, MaterialRecordId recordId, CancellationToken ct)
+    private static async Task VerifyObjectMaterialAsync(GatewayNamespace ns, NamespaceKeys keys, ManagedObject obj, MaterialRecordId recordId, ILogger logger, CancellationToken ct)
     {
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, ct).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.MaterialRecordUnreadable.GetValue(c)));
         EnvelopeHeader expected = new(ns.Id.Value, obj.Uid, recordId.Value, obj.Kind, obj.Algorithm, obj.MaterialLength);
-        (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, ct).ConfigureAwait(false);
+        (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, logger, ct).ConfigureAwait(false);
         using (material)
         {
             if (!CryptographicOperations.FixedTimeEquals(MetadataLayout.MaterialMac(keys, obj.Uid, material.Span), Convert.FromBase64String(obj.MaterialMac!)))
@@ -365,12 +407,13 @@ public static class MetadataConsistencyChecker
         }
     }
 
-    private static async Task VerifyKvMaterialAsync(GatewayNamespace ns, NamespaceKeys keys, KvContainer container, KvStoredVersion v, MaterialRecordId recordId, CancellationToken ct)
+    private static async Task VerifyKvMaterialAsync(
+        GatewayNamespace ns, NamespaceKeys keys, KvContainer container, KvStoredVersion v, MaterialRecordId recordId, ILogger logger, CancellationToken ct)
     {
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, ct).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.MaterialRecordUnreadable.GetValue(c)));
         EnvelopeHeader expected = new(ns.Id.Value, v.Uid, recordId.Value, ManagedObjectKind.KvSecretVersion, string.Empty, v.Length);
-        (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, ct).ConfigureAwait(false);
+        (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, logger, ct).ConfigureAwait(false);
         using (material)
         {
             if (!CryptographicOperations.FixedTimeEquals(MetadataLayout.MaterialMac(keys, v.Uid, material.Span), Convert.FromBase64String(v.MaterialMac))

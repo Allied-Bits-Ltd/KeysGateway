@@ -68,6 +68,7 @@ public sealed class MetadataRebuilder
             throw new InvalidOperationException(CoreMessages.RebuildTargetNotEmpty.Filled(target.Id.Value));
         }
 
+        logger.LogRebuildTargetEmpty(target.Id.Value);
         logger.LogRebuildStarted(target.Id.Value);
         (List<MaterialRecordInfo> records, int passes) = await ListStableAsync(target, cancellationToken).ConfigureAwait(false);
 
@@ -85,12 +86,14 @@ public sealed class MetadataRebuilder
         {
             if (info.IsDestroyed)
             {
+                logger.LogRebuildRecordSkipped(target.Id.Value, info.Id.Value, "destroyed");
                 destroyed.Add(info.Id.Value);
                 continue;
             }
 
             if (info.IsPendingDeletion)
             {
+                logger.LogRebuildRecordSkipped(target.Id.Value, info.Id.Value, "pending-deletion");
                 pending.Add(info.Id.Value);
                 continue;
             }
@@ -98,8 +101,12 @@ public sealed class MetadataRebuilder
             Candidate? candidate = await ReadAsync(target, keys, info.Id, failed, cancellationToken).ConfigureAwait(false);
             if (candidate is null)
             {
+                logger.LogRebuildRecordFailed(target.Id.Value, info.Id.Value, failed[^1].Reason);
                 continue;
             }
+
+            logger.LogRebuildRecordRead(
+                target.Id.Value, info.Id.Value, candidate.Header.ObjectId, candidate.Header.Kind, candidate.Descriptor.Created.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
 
             if (candidate.Header.Kind == ManagedObjectKind.KvSecretVersion)
             {
@@ -110,6 +117,7 @@ public sealed class MetadataRebuilder
                 else
                 {
                     failed.Add(new RebuildIssue(info.Id.Value, CoreMessages.RebuildKvDescriptorIncomplete.CurrentValue));
+                    logger.LogRebuildRecordFailed(target.Id.Value, info.Id.Value, failed[^1].Reason);
                 }
             }
             else
@@ -180,9 +188,11 @@ public sealed class MetadataRebuilder
                 records.Add(info);
             }
 
+            logger.LogRebuildListingPass(ns.Id.Value, pass, records.Count);
             HashSet<string> ids = new(records.Select(r => r.Id.Value + (r.IsDestroyed ? "!d" : string.Empty) + (r.IsPendingDeletion ? "!p" : string.Empty)), StringComparer.Ordinal);
             if (previous is not null && previous.SetEquals(ids))
             {
+                logger.LogRebuildListingStable(ns.Id.Value, pass, records.Count);
                 return ([.. records.OrderBy(r => r.Id.Value, StringComparer.Ordinal)], pass);
             }
 
@@ -192,7 +202,7 @@ public sealed class MetadataRebuilder
         throw new InvalidOperationException(CoreMessages.RebuildListingUnstable.CurrentValue);
     }
 
-    private static async Task<Candidate?> ReadAsync(GatewayNamespace ns, NamespaceKeys keys, MaterialRecordId id, List<RebuildIssue> failed, CancellationToken ct)
+    private async Task<Candidate?> ReadAsync(GatewayNamespace ns, NamespaceKeys keys, MaterialRecordId id, List<RebuildIssue> failed, CancellationToken ct)
     {
         ProtectedRecord? record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), id, ct).ConfigureAwait(false);
         if (record is null)
@@ -203,7 +213,7 @@ public sealed class MetadataRebuilder
 
         try
         {
-            (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected: null, ns.Protector, ct).ConfigureAwait(false);
+            (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected: null, ns.Protector, logger, ct).ConfigureAwait(false);
             using (material)
             {
                 EnvelopeHeader header = EnvelopeRecord.ReadHeader(record);
@@ -233,11 +243,14 @@ public sealed class MetadataRebuilder
         {
             if (group.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Skip(1).Any())
             {
+                logger.LogRebuildObjectConflict(ns.Id.Value, group.Count, uid);
                 conflicts.Add(new RebuildIssue(uid, CoreMessages.RebuildObjectConflict.CurrentValue));
                 continue;
             }
 
-            chosen.Add(group.OrderByDescending(c => c.Descriptor.Created).ThenByDescending(c => c.RecordId, StringComparer.Ordinal).First());
+            Candidate pick = group.OrderByDescending(c => c.Descriptor.Created).ThenByDescending(c => c.RecordId, StringComparer.Ordinal).First();
+            logger.LogRebuildObjectChosen(ns.Id.Value, uid, group.Count, pick.RecordId);
+            chosen.Add(pick);
         }
 
         // Newest first, so that the newest object keeps a contested name.
@@ -255,6 +268,7 @@ public sealed class MetadataRebuilder
                 }
                 else
                 {
+                    logger.LogRebuildNameConflict(ns.Id.Value, c.Header.ObjectId);
                     conflicts.Add(new RebuildIssue(c.Header.ObjectId, CoreMessages.RebuildNameConflict.CurrentValue));
                 }
             }
@@ -313,12 +327,15 @@ public sealed class MetadataRebuilder
             {
                 // Same version, same material: a re-wrap. Different material: an orphan from a lost compare-and-swap
                 // race; the winner cannot be told apart, so the earliest is kept and the choice reported.
+                int records = byVersion.Count();
                 if (byVersion.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Skip(1).Any())
                 {
+                    logger.LogRebuildKvVersionConflict(ns.Id.Value, records, mount, byVersion.Key);
                     conflicts.Add(new RebuildIssue($"{mount}/{path}#v{byVersion.Key}", CoreMessages.RebuildKvVersionConflict.CurrentValue));
                 }
 
                 Candidate c = byVersion.OrderBy(x => x.Descriptor.Created).ThenBy(x => x.RecordId, StringComparer.Ordinal).First();
+                logger.LogRebuildKvVersionChosen(ns.Id.Value, mount, byVersion.Key, records, c.RecordId);
                 versions.Add(new KvStoredVersion
                 {
                     Version = byVersion.Key,

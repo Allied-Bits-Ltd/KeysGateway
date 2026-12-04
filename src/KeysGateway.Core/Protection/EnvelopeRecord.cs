@@ -8,6 +8,9 @@ using KeysGateway.Localization;
 using KeysGateway.Protection;
 using KeysGateway.Storage;
 
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace KeysGateway.Core.Protection;
 
 /// <summary>
@@ -38,9 +41,22 @@ public static class EnvelopeRecord
     /// <param name="protector">The namespace key protector.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The protected record.</returns>
-    public static async Task<ProtectedRecord> ProtectAsync(
+    public static Task<ProtectedRecord> ProtectAsync(
         EnvelopeHeader header, SealedDescriptor descriptor, ReadOnlyMemory<byte> material, IKeyProtector protector, CancellationToken cancellationToken)
+        => ProtectAsync(header, descriptor, material, protector, NullLogger.Instance, cancellationToken);
+
+    /// <summary>Encrypts material into a protected record, logging which key wrapped the data key.</summary>
+    /// <param name="header">The header.</param>
+    /// <param name="descriptor">The sealed descriptor.</param>
+    /// <param name="material">The plaintext material.</param>
+    /// <param name="protector">The namespace key protector.</param>
+    /// <param name="logger">The logger (Debug: the wrapping key; never material or wrapped keys).</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The protected record.</returns>
+    public static async Task<ProtectedRecord> ProtectAsync(
+        EnvelopeHeader header, SealedDescriptor descriptor, ReadOnlyMemory<byte> material, IKeyProtector protector, ILogger logger, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(header);
         ArgumentNullException.ThrowIfNull(protector);
         if (header.LengthBytes != material.Length)
@@ -80,7 +96,9 @@ public static class EnvelopeRecord
         ms.Write(nonce);
         ms.Write(tag);
         WriteBlock32(ms, ciphertext);
-        return new ProtectedRecord(FormatVersion, ms.ToArray());
+        ProtectedRecord result = new(FormatVersion, ms.ToArray());
+        logger.LogRecordSealed(header.RecordId, header.ObjectId, header.Kind, header.Namespace, wrapped.ProviderName, wrapped.KeyId, wrapped.Algorithm, result.Payload.Length);
+        return result;
     }
 
     /// <summary>Reads the cleartext header of a record without decrypting it.</summary>
@@ -96,10 +114,40 @@ public static class EnvelopeRecord
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The descriptor and the plaintext material, which the caller must dispose.</returns>
     /// <exception cref="GatewayException">The record is malformed, does not match, or fails authentication.</exception>
-    public static async Task<(SealedDescriptor Descriptor, KeyMaterial Material)> UnprotectAsync(
+    public static Task<(SealedDescriptor Descriptor, KeyMaterial Material)> UnprotectAsync(
         ProtectedRecord record, EnvelopeHeader? expected, IKeyProtector protector, CancellationToken cancellationToken)
+        => UnprotectAsync(record, expected, protector, NullLogger.Instance, cancellationToken);
+
+    /// <summary>Decrypts a record, logging which key unwrapped the data key and the outcome of the integrity check.</summary>
+    /// <param name="record">The record.</param>
+    /// <param name="expected">The header the caller expects (from the metadata); every field must match.</param>
+    /// <param name="protector">The namespace key protector.</param>
+    /// <param name="logger">The logger (Debug: the unwrapping key and the check outcome; never material or wrapped keys).</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The descriptor and the plaintext material, which the caller must dispose.</returns>
+    /// <exception cref="GatewayException">The record is malformed, does not match, or fails authentication.</exception>
+    public static async Task<(SealedDescriptor Descriptor, KeyMaterial Material)> UnprotectAsync(
+        ProtectedRecord record, EnvelopeHeader? expected, IKeyProtector protector, ILogger logger, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(protector);
+        ArgumentNullException.ThrowIfNull(logger);
+        try
+        {
+            (SealedDescriptor descriptor, KeyMaterial material, Parsed parsed) = await OpenAsync(record, expected, protector, logger, cancellationToken).ConfigureAwait(false);
+            logger.LogRecordOpened(
+                parsed.Header.RecordId, parsed.Header.ObjectId, parsed.Header.Namespace, parsed.Wrapped.ProviderName, parsed.Wrapped.KeyId, parsed.Wrapped.Algorithm);
+            return (descriptor, material);
+        }
+        catch (GatewayException ex)
+        {
+            logger.LogRecordCheckFailed(expected?.RecordId ?? "-", expected?.Namespace ?? "-", ex.Message);
+            throw;
+        }
+    }
+
+    private static async Task<(SealedDescriptor Descriptor, KeyMaterial Material, Parsed Parsed)> OpenAsync(
+        ProtectedRecord record, EnvelopeHeader? expected, IKeyProtector protector, ILogger logger, CancellationToken cancellationToken)
+    {
         Parsed parsed = Parse(record);
         if (expected is not null && parsed.Header != expected)
         {
@@ -113,6 +161,7 @@ public static class EnvelopeRecord
         }
         catch (CryptographicException ex)
         {
+            logger.LogRecordUnwrapFailed(parsed.Header.RecordId, parsed.Wrapped.ProviderName, parsed.Wrapped.KeyId, ex.GetType().Name);
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.DataKeyUnwrapFailed.GetValue(c)), ex);
         }
 
@@ -143,7 +192,7 @@ public static class EnvelopeRecord
                 }
 
                 KeyMaterial material = KeyMaterial.CopyFrom(plaintext.AsSpan(offset));
-                return (descriptor, material);
+                return (descriptor, material, parsed);
             }
             catch (AuthenticationTagMismatchException ex)
             {

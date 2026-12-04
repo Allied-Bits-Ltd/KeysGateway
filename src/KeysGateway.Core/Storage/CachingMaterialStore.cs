@@ -1,3 +1,4 @@
+using KeysGateway.Core.Translations;
 using KeysGateway.Health;
 using KeysGateway.Storage;
 
@@ -20,6 +21,7 @@ public sealed class CachingMaterialStore : IMaterialStore, IBackendHealthCheck
     private readonly Dictionary<(string Ns, string Id), LinkedListNode<Entry>> map = [];
     private readonly LinkedList<Entry> order = new();
     private readonly Lock sync = new();
+    private bool reportedFull;
 
     /// <summary>Initializes a new instance of the <see cref="CachingMaterialStore"/> class.</summary>
     /// <param name="inner">The store to cache.</param>
@@ -73,14 +75,20 @@ public sealed class CachingMaterialStore : IMaterialStore, IBackendHealthCheck
             {
                 order.Remove(node);
                 order.AddFirst(node);
+                Logger.LogMaterialCacheHit(id.Value, partition.Namespace.Value);
                 return node.Value.Record;
             }
         }
 
+        Logger.LogMaterialCacheMiss(id.Value, partition.Namespace.Value, inner.Capabilities.ProviderName);
         ProtectedRecord? record = await inner.GetAsync(partition, id, cancellationToken).ConfigureAwait(false);
         if (record is not null)
         {
             Add(partition, id, record);
+        }
+        else
+        {
+            Logger.LogMaterialCacheNotFound(id.Value, partition.Namespace.Value, inner.Capabilities.ProviderName);
         }
 
         return record;
@@ -89,7 +97,7 @@ public sealed class CachingMaterialStore : IMaterialStore, IBackendHealthCheck
     /// <inheritdoc/>
     public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
     {
-        Remove(partition, id);
+        Remove(partition, id, nameof(ScheduleDeletionAsync));
         return inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
     }
 
@@ -100,7 +108,7 @@ public sealed class CachingMaterialStore : IMaterialStore, IBackendHealthCheck
     /// <inheritdoc/>
     public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
     {
-        Remove(partition, id);
+        Remove(partition, id, nameof(MarkDestroyedAsync));
         return inner.MarkDestroyedAsync(partition, id, cancellationToken);
     }
 
@@ -117,6 +125,8 @@ public sealed class CachingMaterialStore : IMaterialStore, IBackendHealthCheck
     private void Add(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record)
     {
         (string, string) key = (partition.Namespace.Value, id.Value);
+        List<(string Ns, string Id)>? evicted = null;
+        bool firstFull = false;
         lock (sync)
         {
             if (map.TryGetValue(key, out LinkedListNode<Entry>? existing))
@@ -130,18 +140,38 @@ public sealed class CachingMaterialStore : IMaterialStore, IBackendHealthCheck
             {
                 order.RemoveLast();
                 map.Remove(last.Value.Key);
+                (evicted ??= []).Add(last.Value.Key);
+                firstFull |= !reportedFull;
+                reportedFull = true;
             }
+        }
+
+        if (firstFull)
+        {
+            Logger.LogMaterialCacheFull(capacity);
+        }
+
+        foreach ((string ns, string recordId) in evicted ?? [])
+        {
+            Logger.LogMaterialCacheEvicted(recordId, ns);
         }
     }
 
-    private void Remove(MaterialPartition partition, MaterialRecordId id)
+    private void Remove(MaterialPartition partition, MaterialRecordId id, string operation)
     {
+        bool removed;
         lock (sync)
         {
-            if (map.Remove((partition.Namespace.Value, id.Value), out LinkedListNode<Entry>? node))
+            removed = map.Remove((partition.Namespace.Value, id.Value), out LinkedListNode<Entry>? node);
+            if (removed)
             {
-                order.Remove(node);
+                order.Remove(node!);
             }
+        }
+
+        if (removed)
+        {
+            Logger.LogMaterialCacheRemoved(id.Value, partition.Namespace.Value, operation);
         }
     }
 

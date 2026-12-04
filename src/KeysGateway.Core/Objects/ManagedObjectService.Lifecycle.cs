@@ -22,17 +22,26 @@ namespace KeysGateway.Core.Objects;
 public sealed partial class ManagedObjectService
 {
     private const int MaxCasAttempts = 8;
+    private const string OpActivate = "activate";
+    private const string OpRevoke = "revoke";
+    private const string OpDestroy = "destroy";
+    private const string OpUpdateAttributes = "update-attributes";
 
     /// <summary>Generates a new symmetric key (KMIP Create).</summary>
     /// <param name="principal">The authenticated principal.</param>
     /// <param name="request">The request.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The new object's metadata.</returns>
-    public async Task<ManagedObject> CreateAsync(GatewayPrincipal principal, CreateKeyRequest request, CancellationToken cancellationToken)
+    public Task<ManagedObject> CreateAsync(GatewayPrincipal principal, CreateKeyRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(request);
-        principal.Demand(GatewayPermissions.Create);
+        return RunAsync(OpCreate, principal, () => CreateCoreAsync(principal, request, cancellationToken));
+    }
+
+    private async Task<ManagedObject> CreateCoreAsync(GatewayPrincipal principal, CreateKeyRequest request, CancellationToken cancellationToken)
+    {
+        Demand(principal, GatewayPermissions.Create, OpCreate);
         if (!string.Equals(request.Algorithm, "AES", StringComparison.Ordinal))
         {
             throw new GatewayException(GatewayError.NotSupported, new LocalizedMessage(c => CoreMessages.OnlyAesKeysGenerated.GetValue(c)));
@@ -47,7 +56,7 @@ public sealed partial class ManagedObjectService
         try
         {
             using KeyMaterial material = KeyMaterial.CopyFrom(buffer);
-            return await RegisterAsync(
+            return await RegisterCoreAsync(
                 principal,
                 new RegisterRequest
                 {
@@ -61,6 +70,7 @@ public sealed partial class ManagedObjectService
                     ActivationDate = request.ActivationDate,
                     ProtocolAttributes = request.ProtocolAttributes,
                 },
+                OpCreate,
                 cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -77,7 +87,6 @@ public sealed partial class ManagedObjectService
     public Task<ManagedObject> ActivateAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
-        principal.Demand(GatewayPermissions.Lifecycle);
         static ManagedObject Activate(ManagedObject obj, DateTimeOffset now) => obj.State switch
         {
             ObjectState.PreActive => obj with { State = ObjectState.Active, ActivationDate = now },
@@ -85,7 +94,7 @@ public sealed partial class ManagedObjectService
             _ => throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.ActivateRequiresPreActive.GetValue(c))),
         };
 
-        return ChangeAsync(principal, id, "activate", Activate, cancellationToken);
+        return RunAsync(OpActivate, principal, () => ChangeAsync(principal, Open(principal, GatewayPermissions.Lifecycle, OpActivate), id, OpActivate, Activate, cancellationToken));
     }
 
     /// <summary>Revokes an object (KMIP Revoke).</summary>
@@ -102,11 +111,6 @@ public sealed partial class ManagedObjectService
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(revocation);
-        principal.Demand(GatewayPermissions.Lifecycle);
-        if (revocation.Message is { Length: > 1024 })
-        {
-            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.RevocationMessageTooLong.GetValue(c)));
-        }
 
         ManagedObject Revoke(ManagedObject obj, DateTimeOffset now)
         {
@@ -135,7 +139,16 @@ public sealed partial class ManagedObjectService
             };
         }
 
-        return ChangeAsync(principal, id, "revoke", Revoke, cancellationToken);
+        return RunAsync(OpRevoke, principal, () =>
+        {
+            GatewayNamespace ns = Open(principal, GatewayPermissions.Lifecycle, OpRevoke);
+            if (revocation.Message is { Length: > 1024 })
+            {
+                throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.RevocationMessageTooLong.GetValue(c)));
+            }
+
+            return ChangeAsync(principal, ns, id, OpRevoke, Revoke, cancellationToken);
+        });
     }
 
     /// <summary>
@@ -150,11 +163,15 @@ public sealed partial class ManagedObjectService
     /// <see cref="GatewayError.PermissionDenied"/> without the Destroy permission or when the namespace does not allow
     /// destruction; <see cref="GatewayError.WrongState"/> for an Active object.
     /// </exception>
-    public async Task<ManagedObject> DestroyAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    public Task<ManagedObject> DestroyAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
-        principal.Demand(GatewayPermissions.Destroy);
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        return RunAsync(OpDestroy, principal, () => DestroyCoreAsync(principal, id, cancellationToken));
+    }
+
+    private async Task<ManagedObject> DestroyCoreAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = Open(principal, GatewayPermissions.Destroy, OpDestroy);
         if (!ns.Options.AllowDestroy)
         {
             throw new GatewayException(GatewayError.PermissionDenied, new LocalizedMessage(c => CoreMessages.DestructionNotAllowed.GetValue(c)));
@@ -169,7 +186,8 @@ public sealed partial class ManagedObjectService
             _ => throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.ObjectAlreadyDestroyed.GetValue(c))),
         };
 
-        ManagedObject destroyed = await ChangeAsync(principal, id, "destroy", Destroy, cancellationToken).ConfigureAwait(false);
+        ManagedObject destroyed = await ChangeAsync(principal, ns, id, OpDestroy, Destroy, cancellationToken).ConfigureAwait(false);
+        logger.LogObjectDestroyPolicy(destroyed.Uid, ns.Id.Value, policy.Mode, policy.Days, Timestamp(destroyed.MaterialDeletionDate));
         if (destroyed.MaterialRecordId is { } cachedRecord)
         {
             plaintextCache?.Remove(ns.Id, cachedRecord); // zero a cached copy now rather than at expiry
@@ -202,13 +220,18 @@ public sealed partial class ManagedObjectService
     /// <param name="change">Returns the changed object. Only names, groups, protocol attributes and (with the Lifecycle permission) the Activation and Deactivation Dates may differ; the state follows the dates.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The updated metadata.</returns>
-    public async Task<ManagedObject> UpdateAttributesAsync(
+    public Task<ManagedObject> UpdateAttributesAsync(
         GatewayPrincipal principal, string id, Func<ManagedObject, ManagedObject> change, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(change);
-        principal.Demand(GatewayPermissions.ModifyAttributes);
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        return RunAsync(OpUpdateAttributes, principal, () => UpdateAttributesCoreAsync(principal, id, change, cancellationToken));
+    }
+
+    private async Task<ManagedObject> UpdateAttributesCoreAsync(
+        GatewayPrincipal principal, string id, Func<ManagedObject, ManagedObject> change, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = Open(principal, GatewayPermissions.ModifyAttributes, OpUpdateAttributes);
         NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
 
         for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
@@ -232,7 +255,8 @@ public sealed partial class ManagedObjectService
                 throw new InvalidOperationException(CoreMessages.AttributeChangeSetsState.CurrentValue);
             }
 
-            if (changed.ActivationDate != obj.ActivationDate || changed.DeactivationDate != obj.DeactivationDate)
+            bool datesChanged = changed.ActivationDate != obj.ActivationDate || changed.DeactivationDate != obj.DeactivationDate;
+            if (datesChanged)
             {
                 CheckDateChange(principal, obj, changed);
                 changed = changed.WithEffectiveState(now);
@@ -248,6 +272,8 @@ public sealed partial class ManagedObjectService
             }
 
             ValidateNames(ns, changed);
+            logger.LogObjectAttributesChanging(
+                obj.Uid, ns.Id.Value, changed.Names.Count, changed.Names.Count(n => IndexOf(obj.Names, n) < 0), changed.Groups.Count, datesChanged);
             List<int> generations = [];
             for (int i = 0; i < changed.Names.Count; i++)
             {
@@ -261,9 +287,16 @@ public sealed partial class ManagedObjectService
             MetaKey key = ObjectKey(ns, obj.Uid);
             if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, updated), tag, cancellationToken).ConfigureAwait(false) is not null)
             {
+                if (updated.State != obj.State)
+                {
+                    logger.LogObjectStateTransition(obj.Uid, ns.Id.Value, OpUpdateAttributes, obj.State, updated.State, updated.Revision);
+                }
+
                 logger.LogObjectChanged(obj.Uid, ns.Id.Value, "update attributes", principal.Id); // fixed text: operation name in the log, like "activate" and "revoke"
                 return updated;
             }
+
+            logger.LogObjectCasRetry(obj.Uid, OpUpdateAttributes, attempt + 1);
         }
 
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.ObjectModifiedConcurrently.GetValue(c)));
@@ -328,6 +361,7 @@ public sealed partial class ManagedObjectService
             }
         }
 
+        logger.LogObjectRetirementPass(ns.Id.Value, pending.Count, advanced);
         return advanced;
     }
 
@@ -342,7 +376,7 @@ public sealed partial class ManagedObjectService
     /// Moves the material of a destroyed object one step further: tag it, then (when due) request deletion.
     /// Returns the new metadata, or <see langword="null"/> if nothing changed.
     /// </summary>
-    private static async Task<ManagedObject?> AdvanceDestroyedAsync(
+    private async Task<ManagedObject?> AdvanceDestroyedAsync(
         GatewayNamespace ns, NamespaceKeys nsKeys, ManagedObject obj, ETag tag, DateTimeOffset now, CancellationToken ct)
     {
         if (obj.State is not (ObjectState.Destroyed or ObjectState.DestroyedCompromised) || obj.MaterialDeletionRequested
@@ -357,6 +391,7 @@ public sealed partial class ManagedObjectService
         {
             await ns.Material.MarkDestroyedAsync(partition, recordId, ct).ConfigureAwait(false);
             next = next with { MaterialDestroyTagged = true };
+            logger.LogObjectMaterialTagged(recordId.Value, obj.Uid);
         }
 
         if (obj.MaterialDeletionDate is { } due && due <= now)
@@ -367,13 +402,19 @@ public sealed partial class ManagedObjectService
             try
             {
                 recoverable = await ns.Material.ScheduleDeletionAsync(partition, recordId, mode, ct).ConfigureAwait(false);
+                logger.LogObjectMaterialDeletionRequested(recordId.Value, obj.Uid, mode.Kind, mode.WindowDays, Timestamp(recoverable));
             }
             catch (StorageConflictException)
             {
                 recoverable = null; // already gone
+                logger.LogObjectMaterialAlreadyGone(recordId.Value, obj.Uid);
             }
 
             next = next with { MaterialDeletionRequested = true, MaterialRecoverableUntil = recoverable };
+        }
+        else
+        {
+            logger.LogObjectMaterialDeletionNotDue(recordId.Value, obj.Uid, Timestamp(obj.MaterialDeletionDate));
         }
 
         if (ReferenceEquals(next, obj))
@@ -387,9 +428,8 @@ public sealed partial class ManagedObjectService
     }
 
     private async Task<ManagedObject> ChangeAsync(
-        GatewayPrincipal principal, string id, string action, Func<ManagedObject, DateTimeOffset, ManagedObject> transition, CancellationToken ct)
+        GatewayPrincipal principal, GatewayNamespace ns, string id, string action, Func<ManagedObject, DateTimeOffset, ManagedObject> transition, CancellationToken ct)
     {
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
         NamespaceKeys nsKeys = await keyring.GetAsync(ns, ct).ConfigureAwait(false);
         for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
         {
@@ -400,13 +440,17 @@ public sealed partial class ManagedObjectService
             }
 
             DateTimeOffset now = time.GetUtcNow();
-            ManagedObject changed = transition(obj.WithEffectiveState(now), now) with { Revision = obj.Revision + 1, LastChange = now };
+            ManagedObject current = obj.WithEffectiveState(now);
+            ManagedObject changed = transition(current, now) with { Revision = obj.Revision + 1, LastChange = now };
             MetaKey key = ObjectKey(ns, obj.Uid);
             if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, changed), tag, ct).ConfigureAwait(false) is not null)
             {
+                logger.LogObjectStateTransition(obj.Uid, ns.Id.Value, action, current.State, changed.State, changed.Revision);
                 logger.LogObjectChanged(obj.Uid, ns.Id.Value, action, principal.Id);
                 return changed;
             }
+
+            logger.LogObjectCasRetry(obj.Uid, action, attempt + 1);
         }
 
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.ObjectModifiedConcurrently.GetValue(c)));
@@ -417,9 +461,9 @@ public sealed partial class ManagedObjectService
     /// the Activation Date while Pre-Active, the Deactivation Date while Pre-Active or Active. Changing them is a
     /// lifecycle action and needs the Lifecycle permission.
     /// </summary>
-    private static void CheckDateChange(GatewayPrincipal principal, ManagedObject current, ManagedObject changed)
+    private void CheckDateChange(GatewayPrincipal principal, ManagedObject current, ManagedObject changed)
     {
-        principal.Demand(GatewayPermissions.Lifecycle);
+        Demand(principal, GatewayPermissions.Lifecycle, OpUpdateAttributes);
         if (changed.ActivationDate != current.ActivationDate && current.State != ObjectState.PreActive)
         {
             throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.ActivationDateRequiresPreActive.GetValue(c)));
@@ -455,6 +499,9 @@ public sealed partial class ManagedObjectService
             }
         }
     }
+
+    private static string Timestamp(DateTimeOffset? value)
+        => value?.ToString("O", System.Globalization.CultureInfo.InvariantCulture) ?? "-";
 
     private static int IndexOf(IReadOnlyList<string> list, string value)
     {

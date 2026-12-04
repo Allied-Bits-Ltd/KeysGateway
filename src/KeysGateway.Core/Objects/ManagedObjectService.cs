@@ -31,6 +31,15 @@ public sealed partial class ManagedObjectService : IDisposable
 {
     private const int MaxGenerations = 10000;
     private const int QueryPageSize = 500;
+    private const string OpRegister = "register";
+    private const string OpCreate = "create";
+    private const string OpLocate = "locate";
+    private const string OpGetMetadata = "get-attributes";
+    private const string OpGet = "get";
+    private const string DecisionRefused = "refused";
+    private const string AbandonDuplicateName = "duplicate-name";
+    private const string AbandonTooLarge = "too-large";
+    private const string AbandonTimeout = "timeout";
 
     private readonly INamespaceRegistry registry;
     private readonly TimeProvider time;
@@ -57,12 +66,16 @@ public sealed partial class ManagedObjectService : IDisposable
     /// <param name="request">The request.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The new object's metadata.</returns>
-    public async Task<ManagedObject> RegisterAsync(GatewayPrincipal principal, RegisterRequest request, CancellationToken cancellationToken)
+    public Task<ManagedObject> RegisterAsync(GatewayPrincipal principal, RegisterRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(request);
-        principal.Demand(GatewayPermissions.Create);
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        return RunAsync(OpRegister, principal, () => RegisterCoreAsync(principal, request, OpRegister, cancellationToken));
+    }
+
+    private async Task<ManagedObject> RegisterCoreAsync(GatewayPrincipal principal, RegisterRequest request, string operation, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = Open(principal, GatewayPermissions.Create, operation);
         Validate(ns, request);
         NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
 
@@ -91,6 +104,7 @@ public sealed partial class ManagedObjectService : IDisposable
             MaterialLength = request.Material.Length,
             ProtocolAttributes = new Dictionary<string, string>(request.ProtocolAttributes, StringComparer.Ordinal),
         };
+        logger.LogObjectRegistering(uid.Value, request.Kind, ns.Id.Value, initialState, request.Names.Count, request.Groups.Count, recordId.Value, request.Material.Length);
 
         ETag? tag = await ns.Metadata.TryInsertAsync(objKey, Document(nsKeys, objKey, provisional), cancellationToken).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.IdentifierCollision.GetValue(c)));
@@ -106,7 +120,7 @@ public sealed partial class ManagedObjectService : IDisposable
         }
         catch (GatewayException ex) when (ex.Error == GatewayError.DuplicateName)
         {
-            await TryAbandonAsync(ns, nsKeys, objKey, provisional, tag.Value, now, cancellationToken).ConfigureAwait(false);
+            await TryAbandonAsync(ns, nsKeys, objKey, provisional, tag.Value, now, AbandonDuplicateName, cancellationToken).ConfigureAwait(false);
             throw;
         }
 
@@ -121,10 +135,10 @@ public sealed partial class ManagedObjectService : IDisposable
             LengthBits = request.LengthBits,
             UsageMask = request.UsageMask,
         };
-        ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, request.Material.Memory, ns.Protector, cancellationToken).ConfigureAwait(false);
+        ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, request.Material.Memory, ns.Protector, logger, cancellationToken).ConfigureAwait(false);
         if (record.Payload.Length > ns.Material.Capabilities.MaxRecordSize)
         {
-            await TryAbandonAsync(ns, nsKeys, objKey, provisional, tag.Value, now, cancellationToken).ConfigureAwait(false);
+            await TryAbandonAsync(ns, nsKeys, objKey, provisional, tag.Value, now, AbandonTooLarge, cancellationToken).ConfigureAwait(false);
             throw new GatewayException(GatewayError.TooLarge, new LocalizedMessage(c => CoreMessages.MaterialTooLarge.GetValue(c)));
         }
 
@@ -143,6 +157,7 @@ public sealed partial class ManagedObjectService : IDisposable
             throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.RegistrationInterrupted.GetValue(c)));
         }
 
+        logger.LogObjectCommitted(uid.Value, ns.Id.Value, committed.Revision);
         logger.LogObjectRegistered(uid.Value, request.Kind, ns.Id.Value, principal.Id);
         return committed;
     }
@@ -152,12 +167,16 @@ public sealed partial class ManagedObjectService : IDisposable
     /// <param name="query">The query.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The matching identifiers.</returns>
-    public async Task<LocateResult> LocateAsync(GatewayPrincipal principal, LocateQuery query, CancellationToken cancellationToken)
+    public Task<LocateResult> LocateAsync(GatewayPrincipal principal, LocateQuery query, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(query);
-        principal.Demand(GatewayPermissions.Locate);
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        return RunAsync(OpLocate, principal, () => LocateCoreAsync(principal, query, cancellationToken));
+    }
+
+    private async Task<LocateResult> LocateCoreAsync(GatewayPrincipal principal, LocateQuery query, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = Open(principal, GatewayPermissions.Locate, OpLocate);
         NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
 
         List<ManagedObject> candidates = [];
@@ -226,6 +245,7 @@ public sealed partial class ManagedObjectService : IDisposable
 
         int limit = Math.Min(query.MaxItems ?? ns.Options.MaxLocateResults, ns.Options.MaxLocateResults);
         List<ObjectId> page = [.. matches.Skip(Math.Max(0, query.Offset)).Take(Math.Max(0, limit))];
+        logger.LogObjectLocated(principal.Id, ns.Id.Value, query.Name is null ? "index" : "name", candidates.Count, matches.Count, page.Count);
         return new LocateResult(page, matches.Count);
     }
 
@@ -234,13 +254,15 @@ public sealed partial class ManagedObjectService : IDisposable
     /// <param name="id">The object identifier.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The metadata.</returns>
-    public async Task<ManagedObject> GetMetadataAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    public Task<ManagedObject> GetMetadataAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
-        principal.Demand(GatewayPermissions.ReadMetadata);
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
-        NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
-        return (await ReadCommittedAsync(ns, nsKeys, id, cancellationToken).ConfigureAwait(false)).WithEffectiveState(time.GetUtcNow());
+        return RunAsync(OpGetMetadata, principal, async () =>
+        {
+            GatewayNamespace ns = Open(principal, GatewayPermissions.ReadMetadata, OpGetMetadata);
+            NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+            return (await ReadCommittedAsync(ns, nsKeys, id, cancellationToken).ConfigureAwait(false)).WithEffectiveState(time.GetUtcNow());
+        });
     }
 
     /// <summary>Returns an object with its plaintext material.</summary>
@@ -248,11 +270,15 @@ public sealed partial class ManagedObjectService : IDisposable
     /// <param name="id">The object identifier.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The object and material; the caller must dispose it.</returns>
-    public async Task<ManagedObjectWithMaterial> GetAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    public Task<ManagedObjectWithMaterial> GetAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(principal);
-        principal.Demand(GatewayPermissions.Read);
-        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        return RunAsync(OpGet, principal, () => GetCoreAsync(principal, id, cancellationToken));
+    }
+
+    private async Task<ManagedObjectWithMaterial> GetCoreAsync(GatewayPrincipal principal, string id, CancellationToken cancellationToken)
+    {
+        GatewayNamespace ns = Open(principal, GatewayPermissions.Read, OpGet);
         NamespaceKeys nsKeys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
         ManagedObject obj = (await ReadCommittedAsync(ns, nsKeys, id, cancellationToken).ConfigureAwait(false)).WithEffectiveState(time.GetUtcNow());
 
@@ -265,14 +291,17 @@ public sealed partial class ManagedObjectService : IDisposable
             case ObjectState.Compromised:
                 if (!ns.Options.AllowGetWhenDeactivated)
                 {
+                    logger.LogObjectRetrievalDecision(obj.Uid, ns.Id.Value, obj.State, DecisionRefused);
                     throw new GatewayException(GatewayError.WrongState, new LocalizedMessage(c => CoreMessages.RetrievalNotPermitted.GetValue(c)));
                 }
 
                 break;
             default:
+                logger.LogObjectRetrievalDecision(obj.Uid, ns.Id.Value, obj.State, DecisionRefused);
                 throw new GatewayException(GatewayError.ObjectDestroyed, new LocalizedMessage(c => CoreMessages.ObjectDestroyed.GetValue(c)));
         }
 
+        logger.LogObjectRetrievalDecision(obj.Uid, ns.Id.Value, obj.State, "allowed");
         if (!MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId) || obj.MaterialMac is null)
         {
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMetadataInconsistent.GetValue(c)));
@@ -283,17 +312,24 @@ public sealed partial class ManagedObjectService : IDisposable
         {
             if (CryptographicOperations.FixedTimeEquals(MaterialMac(nsKeys, obj.Uid, cached.Span), Convert.FromBase64String(obj.MaterialMac)))
             {
+                logger.LogObjectPlaintextCacheHit(obj.Uid);
                 logger.LogObjectMaterialRead(obj.Uid, ns.Id.Value, principal.Id);
                 return new ManagedObjectWithMaterial(obj, cached);
             }
 
             cached.Dispose();
             plaintextCache.Remove(ns.Id, recordId.Value);
+            logger.LogObjectPlaintextCacheStale(obj.Uid);
+        }
+
+        if (plaintextCache is not null)
+        {
+            logger.LogObjectPlaintextCacheMiss(obj.Uid, recordId.Value);
         }
 
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, cancellationToken).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMaterialMissing.GetValue(c)));
-        (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, Header(ns, obj, recordId.Value), ns.Protector, cancellationToken).ConfigureAwait(false);
+        (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, Header(ns, obj, recordId.Value), ns.Protector, logger, cancellationToken).ConfigureAwait(false);
         if (!CryptographicOperations.FixedTimeEquals(MaterialMac(nsKeys, obj.Uid, material.Span), Convert.FromBase64String(obj.MaterialMac)))
         {
             material.Dispose();
@@ -349,7 +385,7 @@ public sealed partial class ManagedObjectService : IDisposable
                 continue;
             }
 
-            if (await TryAbandonAsync(ns, nsKeys, entry.Key, obj, entry.ETag, now, cancellationToken).ConfigureAwait(false))
+            if (await TryAbandonAsync(ns, nsKeys, entry.Key, obj, entry.ETag, now, AbandonTimeout, cancellationToken).ConfigureAwait(false))
             {
                 abandoned++;
                 if (MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId))
@@ -361,16 +397,53 @@ public sealed partial class ManagedObjectService : IDisposable
                     catch (StorageConflictException)
                     {
                         // The material was never stored or is already gone.
+                        logger.LogObjectMaterialAlreadyGone(recordId.Value, obj.Uid);
                     }
                 }
             }
         }
 
+        logger.LogObjectReconciled(ns.Id.Value, stale.Count, abandoned, (int)ns.Options.ProvisionalTimeout.TotalSeconds);
         return abandoned;
     }
 
     /// <inheritdoc/>
     public void Dispose() => keyring.Dispose();
+
+    /// <summary>Runs an operation and logs a refusal (any <see cref="GatewayException"/>) with its reason.</summary>
+    private async Task<T> RunAsync<T>(string operation, GatewayPrincipal principal, Func<Task<T>> body)
+    {
+        try
+        {
+            return await body().ConfigureAwait(false);
+        }
+        catch (GatewayException ex)
+        {
+            logger.LogObjectOperationRefused(operation, principal.Id, principal.Namespace.Value, ex.Error, ex.Message);
+            throw;
+        }
+    }
+
+    /// <summary>Demands permissions, logging the missing ones on refusal.</summary>
+    private void Demand(GatewayPrincipal principal, GatewayPermissions required, string operation)
+    {
+        if ((principal.Permissions & required) != required)
+        {
+            logger.LogObjectPermissionMissing(operation, principal.Id, (required & ~principal.Permissions).ToString(), principal.Permissions.ToString());
+        }
+
+        principal.Demand(required);
+    }
+
+    /// <summary>Checks the permissions and resolves the principal's namespace with its backends.</summary>
+    private GatewayNamespace Open(GatewayPrincipal principal, GatewayPermissions required, string operation)
+    {
+        Demand(principal, required, operation);
+        GatewayNamespace ns = registry.GetNamespace(principal.Namespace);
+        logger.LogObjectOperationStarted(
+            operation, principal.Id, ns.Id.Value, ns.Protector.Capabilities.ProviderName, ns.Metadata.Capabilities.ProviderName, ns.Material.Capabilities.ProviderName);
+        return ns;
+    }
 
     private static MetaKey ObjectKey(GatewayNamespace ns, string uid) => MetadataLayout.ObjectKey(ns.Id, uid);
 
@@ -439,7 +512,7 @@ public sealed partial class ManagedObjectService : IDisposable
         }
     }
 
-    private static async Task<int> ClaimNameAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string name, string uid, DateTimeOffset now, CancellationToken ct)
+    private async Task<int> ClaimNameAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string name, string uid, DateTimeOffset now, CancellationToken ct)
     {
         string hash = MetadataLayout.NameHash(nsKeys, name);
         for (int g = 1; g <= MaxGenerations; g++)
@@ -448,6 +521,7 @@ public sealed partial class ManagedObjectService : IDisposable
             MetaDocument entryDoc = MetadataLayout.NameDocument(nsKeys, indexKey, new NameIndexEntry(uid, g));
             if (await ns.Metadata.TryInsertAsync(indexKey, entryDoc, ct).ConfigureAwait(false) is not null)
             {
+                logger.LogObjectNameClaimed(uid, g);
                 return g;
             }
 
@@ -458,11 +532,13 @@ public sealed partial class ManagedObjectService : IDisposable
             {
                 // This object held the name before (removed and re-added): re-use its entry, unless another object took
                 // the name at a later generation in the meantime.
-                if (await HeldLaterAsync(ns, nsKeys, hash, g, uid, name, now, ct).ConfigureAwait(false))
+                if (await HeldLaterAsync(ns, nsKeys, hash, g, uid, name, now, ct).ConfigureAwait(false) is { } later)
                 {
+                    logger.LogObjectNameHeld(uid, later.Holder.Uid, later.Holder.Status, later.Holder.State, later.Generation);
                     throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
                 }
 
+                logger.LogObjectNameClaimed(uid, g);
                 return g;
             }
 
@@ -470,22 +546,25 @@ public sealed partial class ManagedObjectService : IDisposable
             if (obj is null || obj.Status == ObjectStatus.Abandoned || obj.State is ObjectState.Destroyed or ObjectState.DestroyedCompromised
                 || (obj.Status == ObjectStatus.Committed && !obj.Names.Contains(name, StringComparer.Ordinal)))
             {
+                logger.LogObjectNameGenerationReused(uid, g, holder.Uid);
                 continue; // this generation is free for re-use at the next generation (or the holder dropped the name)
             }
 
             if (obj.Status == ObjectStatus.Provisional && now - obj.LastChange >= ns.Options.ProvisionalTimeout
-                && await TryAbandonAsync(ns, nsKeys, ObjectKey(ns, obj.Uid), obj, tag, now, ct).ConfigureAwait(false))
+                && await TryAbandonAsync(ns, nsKeys, ObjectKey(ns, obj.Uid), obj, tag, now, AbandonTimeout, ct).ConfigureAwait(false))
             {
+                logger.LogObjectNameGenerationReused(uid, g, holder.Uid);
                 continue;
             }
 
+            logger.LogObjectNameHeld(uid, holder.Uid, obj.Status, obj.State, g);
             throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
         }
 
         throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.NameTooManyGenerations.GetValue(c)));
     }
 
-    private static async Task<bool> HeldLaterAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string hash, int generation, string uid, string name, DateTimeOffset now, CancellationToken ct)
+    private static async Task<(ManagedObject Holder, int Generation)?> HeldLaterAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string hash, int generation, string uid, string name, DateTimeOffset now, CancellationToken ct)
     {
         for (int g = generation + 1; g <= MaxGenerations; g++)
         {
@@ -493,7 +572,7 @@ public sealed partial class ManagedObjectService : IDisposable
             MetaEntry? entry = await ns.Metadata.GetAsync(key, ct).ConfigureAwait(false);
             if (entry is null)
             {
-                return false;
+                return null;
             }
 
             NameIndexEntry holder = SignedDocuments.Verify<NameIndexEntry>(nsKeys, key, entry.Document.Body);
@@ -508,23 +587,31 @@ public sealed partial class ManagedObjectService : IDisposable
             bool pending = obj is { Status: ObjectStatus.Provisional } && now - obj.LastChange < ns.Options.ProvisionalTimeout;
             if (live || pending)
             {
-                return true;
+                return (obj!, g);
             }
         }
 
-        return false;
+        return null;
     }
 
-    private static async Task<bool> TryAbandonAsync(
-        GatewayNamespace ns, NamespaceKeys nsKeys, MetaKey key, ManagedObject obj, ETag tag, DateTimeOffset now, CancellationToken ct)
+    private async Task<bool> TryAbandonAsync(
+        GatewayNamespace ns, NamespaceKeys nsKeys, MetaKey key, ManagedObject obj, ETag tag, DateTimeOffset now, string reason, CancellationToken ct)
     {
         ManagedObject abandoned = obj with { Revision = obj.Revision + 1, Status = ObjectStatus.Abandoned, LastChange = now };
         try
         {
-            return await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, abandoned), tag, ct).ConfigureAwait(false) is not null;
+            if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, abandoned), tag, ct).ConfigureAwait(false) is not null)
+            {
+                logger.LogObjectAbandoned(obj.Uid, ns.Id.Value, reason);
+                return true;
+            }
+
+            logger.LogObjectAbandonFailed(obj.Uid, ns.Id.Value, "changed-concurrently");
+            return false;
         }
-        catch (StorageUnavailableException)
+        catch (StorageUnavailableException ex)
         {
+            logger.LogObjectAbandonFailed(obj.Uid, ns.Id.Value, ex.GetType().Name);
             return false; // the reconciler retries later
         }
     }

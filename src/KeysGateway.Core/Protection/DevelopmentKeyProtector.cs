@@ -64,6 +64,7 @@ public sealed class DevelopmentKeyProtector : IKeyProtector, IDisposable
         nonce.CopyTo(output, 0);
         using AesGcm aes = new(key.Span, 16);
         aes.Encrypt(nonce, dek.Span, output.AsSpan(28), output.AsSpan(12, 16), Aad(context));
+        Logger.LogDevelopmentKeyWrapped(dek.Length, keyId, context.Namespace.Value, context.Purpose);
         return Task.FromResult(new WrappedKey(Capabilities.ProviderName, keyId, Algorithm, output));
     }
 
@@ -74,22 +75,35 @@ public sealed class DevelopmentKeyProtector : IKeyProtector, IDisposable
         ArgumentNullException.ThrowIfNull(context);
         if (FailUnwrap)
         {
+            Logger.LogDevelopmentKeyUnwrapRefused(context.Namespace.Value, context.Purpose, "simulated-failure");
             throw new CryptographicException(CoreMessages.SimulatedUnwrapFailure.CurrentValue);
         }
 
         if (!string.Equals(wrapped.KeyId, keyId, StringComparison.Ordinal) || !string.Equals(wrapped.Algorithm, Algorithm, StringComparison.Ordinal)
             || wrapped.Ciphertext.Length < 28)
         {
+            Logger.LogDevelopmentKeyUnwrapRefused(context.Namespace.Value, context.Purpose, "wrong-key");
             throw new CryptographicException(CoreMessages.WrappedKeyWrongProtector.CurrentValue);
         }
 
         ReadOnlySpan<byte> data = wrapped.Ciphertext.Span;
         byte[] aad = Aad(context);
-        KeyMaterial result = KeyMaterial.Create(data.Length - 28, destination =>
+        KeyMaterial result;
+        try
         {
-            using AesGcm aes = new(key.Span, 16);
-            aes.Decrypt(wrapped.Ciphertext.Span[..12], wrapped.Ciphertext.Span[28..], wrapped.Ciphertext.Span.Slice(12, 16), destination, aad);
-        });
+            result = KeyMaterial.Create(data.Length - 28, destination =>
+            {
+                using AesGcm aes = new(key.Span, 16);
+                aes.Decrypt(wrapped.Ciphertext.Span[..12], wrapped.Ciphertext.Span[28..], wrapped.Ciphertext.Span.Slice(12, 16), destination, aad);
+            });
+        }
+        catch (AuthenticationTagMismatchException)
+        {
+            Logger.LogDevelopmentKeyUnwrapRefused(context.Namespace.Value, context.Purpose, "authentication-failed");
+            throw;
+        }
+
+        Logger.LogDevelopmentKeyUnwrapped(keyId, context.Namespace.Value, context.Purpose);
         return Task.FromResult(result);
     }
 
