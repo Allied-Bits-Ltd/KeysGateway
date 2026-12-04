@@ -114,6 +114,29 @@ public sealed class AzureLoggingTests : IDisposable
     }
 
     [Fact]
+    public async Task An_unwrap_refused_by_key_vault_is_logged_with_the_status_and_error_code()
+    {
+        using FakeKeyVault vault = new();
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionlessKeyId, Logger = logs.CreateLogger("keys") },
+            vault.Client(FakeKeyVault.VersionlessKeyId),
+            new FakeKeyClient(vault),
+            vault.Client);
+        byte[] dek = Encoding.ASCII.GetBytes(DekSecret);
+        WrappedKey wrapped = await protector.WrapAsync(dek, Context, Ct);
+        vault.Enabled = false; // the fake answers unwrapKey on a disabled key with 403 Forbidden, as Key Vault does
+
+        await Assert.ThrowsAsync<CryptographicException>(() => protector.UnwrapAsync(wrapped, Context, Ct));
+
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == 8133);
+        Assert.Equal(LogLevel.Debug, refused.Level);
+        Assert.Contains("Key Vault refused unwrap with " + wrapped.KeyId, refused.Message, StringComparison.Ordinal);
+        Assert.Contains("(status 403, Forbidden)", refused.Message, StringComparison.Ordinal);
+        AssertAbsent(logs.Entries, DekSecret);
+        AssertAbsent(logs.Entries, Convert.ToBase64String(wrapped.Ciphertext.Span));
+    }
+
+    [Fact]
     public void The_chosen_credential_is_logged_without_secrets()
     {
         _ = AzureCredentialFactory.Create(AzureCredentialKinds.ManagedIdentity, clientId: "00000000-0000-0000-0000-000000000001", logger: logs.CreateLogger("credential"));
