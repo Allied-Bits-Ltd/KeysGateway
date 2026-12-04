@@ -25,3 +25,6 @@ The first release will be 1.0.0.
 - Health endpoint; command line for peppers, tokens and KMIP credentials; admin commands to check, back up and
   rebuild metadata; a server container image.
 - User guide.
+- Localizable messages: logs, errors, health problems, configuration errors and command output come from
+  translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
+  stay English unless `Localization:LocalizeProtocolMessages` is on.

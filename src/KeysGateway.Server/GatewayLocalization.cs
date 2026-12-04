@@ -33,6 +33,14 @@ internal static class GatewayLocalization
     /// </summary>
     internal static IReadOnlyList<TranslationManager> Managers { get; } =
     [
+        global::KeysGateway.Translations.AbstractionsMessages.TranslationManager,
+        global::KeysGateway.Core.Translations.CoreMessages.TranslationManager,
+        global::KeysGateway.Kmip.Translations.KmipMessages.TranslationManager,
+        global::KeysGateway.Vault.Translations.VaultMessages.TranslationManager,
+        global::KeysGateway.Storage.Sql.Translations.SqlStorageMessages.TranslationManager,
+        global::KeysGateway.Storage.Sqlite.Translations.SqliteStorageMessages.TranslationManager,
+        global::KeysGateway.Backends.Aws.Translations.AwsMessages.TranslationManager,
+        global::KeysGateway.Backends.Azure.Translations.AzureMessages.TranslationManager,
         ServerMessages.TranslationManager,
     ];
 

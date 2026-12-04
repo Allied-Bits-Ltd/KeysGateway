@@ -14,6 +14,7 @@ This file lists every runtime dependency; each one was approved by the project o
 | `Azure.Identity`, `Azure.Security.KeyVault.Keys`, `Azure.Security.KeyVault.Secrets` | Backends.Azure | MIT | in use |
 | `Microsoft.Data.Sqlite` | Storage.Sqlite | MIT | in use |
 | `System.Threading.RateLimiting` | Core | MIT | in use |
+| `AlliedBits.Tlumach` (message translations; its source generator runs at build time only) | all | Apache-2.0 | in use |
 | `Microsoft.Extensions.Hosting.Systemd`, `Microsoft.Extensions.Hosting.WindowsServices` | Server | MIT | in use |
 | `SQLitePCLRaw` (bundle, core, provider; dependency of `Microsoft.Data.Sqlite`) | Storage.Sqlite | Apache-2.0 | in use |
 | SQLite native library (dependency of `SQLitePCLRaw`) | Storage.Sqlite | Public domain | in use |

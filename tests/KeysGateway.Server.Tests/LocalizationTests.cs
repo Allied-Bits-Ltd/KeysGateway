@@ -3,6 +3,8 @@ using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 
+using KeysGateway.Localization;
+
 using Tlumach;
 using Tlumach.Validation;
 
@@ -105,6 +107,31 @@ public sealed partial class LocalizationTests
 
             Assert.Equal(GatewayLocalization.Outcome.InvalidCulture, GatewayLocalization.Apply("not a culture!"));
             Assert.All(GatewayLocalization.Managers, m => Assert.Equal(CultureInfo.InvariantCulture, m.CurrentCulture));
+        }
+        finally
+        {
+            GatewayLocalization.Apply(null);
+        }
+    }
+
+    [Fact]
+    public void Texts_for_clients_stay_English_unless_protocol_messages_are_localized()
+    {
+        LocalizedMessage message = new(c => c.Name);
+        try
+        {
+            GatewayLocalization.Apply("en-GB");
+            Assert.Equal("en-GB", MessageLanguages.Messages.Name);
+            Assert.Equal(CultureInfo.InvariantCulture, MessageLanguages.Protocol);
+            Assert.Equal("en-GB", message.Text);
+            Assert.Equal(string.Empty, message.ProtocolText);
+
+            GatewayLocalization.Apply("en-GB", localizeProtocol: true);
+            Assert.Equal("en-GB", message.ProtocolText);
+
+            var ex = new KeysGateway.Core.GatewayException(KeysGateway.Core.GatewayError.DuplicateName, message);
+            Assert.Equal("en-GB", ex.Message);
+            Assert.Equal("en-GB", ex.ProtocolMessage);
         }
         finally
         {

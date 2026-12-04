@@ -12,6 +12,7 @@ This guide is for people who deploy, configure and operate KeysGateway, and for 
 | [Operations](operations.md) | monitor health and metrics, read audit events, reload, back up, check and rebuild |
 | [Command-line reference](cli.md) | run `pepper create`, `token create`, `kmip-credential create` and the `admin` commands |
 | [Troubleshooting](troubleshooting.md) | find the cause of an error message or a failing client |
+| [Localization](localization.md) | choose the language of the messages, or add a translation |
 | [Limitations](limitations.md) | check what is not supported or not yet verified |
 
 ## A first deployment, step by step
