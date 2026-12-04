@@ -24,3 +24,7 @@ entitlements.* text eol=lf
 *.png binary
 *.jpg binary
 *.ico binary
+# Packaging scripts: POSIX tools and Linux packages need LF; the Windows launcher needs CRLF
+setup/**/*.sh text eol=lf
+setup/Linux/** text eol=lf
+setup/Xcopy/run.cmd text eol=crlf

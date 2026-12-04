@@ -1,0 +1,311 @@
+#Requires -Version 7
+# Shared build helpers for the KeysGateway packages (see setup/README.md).
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
+$script:ServerProject = Join-Path $script:RepoRoot 'src' 'KeysGateway.Server' 'KeysGateway.Server.csproj'
+
+# The runtime identifiers that are built.
+$script:AllRids = @('win-x64', 'win-arm64', 'linux-x64', 'linux-arm64')
+
+# Files a package must not contain: symbols, configuration (only the example is shipped), documentation XML, IIS config.
+$script:ExcludedPatterns = @('*.pdb', '*.xml', 'web.config')
+$script:ExampleConfig = 'appsettings.example.json'
+
+function Get-KgRepoRoot {
+    <# .SYNOPSIS The repository root (the directory that holds Directory.Build.props). #>
+    return $script:RepoRoot
+}
+
+function Get-KgRids {
+    <# .SYNOPSIS All supported runtime identifiers. #>
+    return , $script:AllRids
+}
+
+function Test-KgWindowsRid {
+    param([Parameter(Mandatory)][string] $Rid)
+    return $Rid.StartsWith('win-', [StringComparison]::Ordinal)
+}
+
+function Get-KgVersion {
+    <# .SYNOPSIS The product version: <Version> in Directory.Build.props, the only source of the version. #>
+    $props = Join-Path $script:RepoRoot 'Directory.Build.props'
+    [xml] $xml = Get-Content -LiteralPath $props -Raw
+    $node = $xml.SelectSingleNode('/Project/PropertyGroup/Version')
+    if ($null -eq $node -or [string]::IsNullOrWhiteSpace($node.InnerText)) {
+        throw "No <Version> in $props."
+    }
+    $version = $node.InnerText.Trim()
+    Assert-KgVersionText $version
+    return $version
+}
+
+function Assert-KgVersionText {
+    param([Parameter(Mandatory)][string] $Version)
+    if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+        throw "'$Version' is not a version of the form major.minor.patch[-suffix]."
+    }
+}
+
+function Invoke-KgNative {
+    <# .SYNOPSIS Runs a native command, shows its output (and so records it in the transcript), throws on a non-zero exit code. #>
+    param(
+        [Parameter(Mandatory)][string] $File,
+        [string[]] $Arguments = @(),
+        [string] $WorkingDirectory
+    )
+    $location = $null
+    if ($WorkingDirectory) { $location = Get-Location; Set-Location -LiteralPath $WorkingDirectory }
+    try {
+        Write-Host "> $File $($Arguments -join ' ')"
+        & $File @Arguments 2>&1 | ForEach-Object { Write-Host "$_" }
+        $code = $LASTEXITCODE
+    }
+    finally {
+        if ($location) { Set-Location -LiteralPath $location.Path }
+    }
+    if ($code -ne 0) {
+        throw "'$File $($Arguments -join ' ')' failed with exit code $code."
+    }
+}
+
+function Invoke-KgPublish {
+    <# .SYNOPSIS Publishes the server for one runtime identifier: self-contained, not single-file, not trimmed, Release, no symbols. #>
+    param(
+        [Parameter(Mandatory)][string] $Rid,
+        [Parameter(Mandatory)][string] $Out,
+        [string] $Version
+    )
+    if ($script:AllRids -notcontains $Rid) { throw "Unknown runtime identifier '$Rid'." }
+    if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
+    $arguments = @(
+        'publish', $script:ServerProject, '-c', 'Release', '-r', $Rid, '--self-contained', 'true',
+        '-o', $Out, '-p:PublishSingleFile=false', '-p:PublishTrimmed=false',
+        '-p:DebugType=None', '-p:DebugSymbols=false', '-p:TreatWarningsAsErrors=true', '-nologo'
+    )
+    if ($Version) {
+        $numeric = ($Version -split '-')[0]
+        $arguments += @("-p:Version=$Version", "-p:FileVersion=$numeric", "-p:AssemblyVersion=$numeric")
+    }
+    Invoke-KgNative -File 'dotnet' -Arguments $arguments -WorkingDirectory $script:RepoRoot
+}
+
+function New-KgStage {
+    <# .SYNOPSIS Builds the stage directory from a publish directory: removes the excluded files, adds the license files. #>
+    param(
+        [Parameter(Mandatory)][string] $Publish,
+        [Parameter(Mandatory)][string] $Stage
+    )
+    if (-not (Test-Path -LiteralPath $Publish)) { throw "The publish directory '$Publish' does not exist." }
+    if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
+    New-Item -ItemType Directory -Path $Stage -Force | Out-Null
+    Copy-Item -Path (Join-Path $Publish '*') -Destination $Stage -Recurse -Force
+    Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object {
+        $name = $_.Name
+        ($script:ExcludedPatterns | Where-Object { $name -like $_ }) -or
+        ($name -like 'appsettings*.json' -and $name -ne $script:ExampleConfig)
+    } | Remove-Item -Force
+    foreach ($file in 'LICENSE.md', 'THIRD-PARTY-NOTICES.md') {
+        Copy-Item -LiteralPath (Join-Path $script:RepoRoot $file) -Destination $Stage -Force
+    }
+}
+
+function Get-KgGitState {
+    $commit = 'unknown'
+    $dirty = $false
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $head = & git -C $script:RepoRoot rev-parse HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $head) {
+            $commit = "$head".Trim()
+            $status = & git -C $script:RepoRoot status --porcelain 2>$null
+            $dirty = [bool] $status
+        }
+    }
+    return [pscustomobject]@{ Commit = $commit; Dirty = $dirty }
+}
+
+function Write-KgManifest {
+    <# .SYNOPSIS Writes build-manifest.json and build-manifest.env (version, rid, commit, dirty, file count) into the stage. #>
+    param(
+        [Parameter(Mandatory)][string] $Stage,
+        [Parameter(Mandatory)][string] $Rid,
+        [Parameter(Mandatory)][string] $Version
+    )
+    $json = Join-Path $Stage 'build-manifest.json'
+    $envFile = Join-Path $Stage 'build-manifest.env'
+    Remove-Item -LiteralPath $json, $envFile -Force -ErrorAction SilentlyContinue
+    $git = Get-KgGitState
+    $count = @(Get-ChildItem -LiteralPath $Stage -Recurse -File).Count
+    $manifest = [ordered]@{
+        product   = 'KeysGateway'
+        version   = $Version
+        rid       = $Rid
+        commit    = $git.Commit
+        dirty     = $git.Dirty
+        fileCount = $count
+    }
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($json, ((ConvertTo-Json $manifest) + "`n"), $utf8)
+    $lines = @(
+        "KG_VERSION=$Version", "KG_RID=$Rid", "KG_COMMIT=$($git.Commit)",
+        "KG_DIRTY=$($git.Dirty.ToString().ToLowerInvariant())", "KG_FILE_COUNT=$count"
+    )
+    [System.IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"), $utf8)
+}
+
+function Get-KgBinaryMachine {
+    # PE machine (win) or ELF e_machine (linux) of a file as 'x64' / 'arm64', or $null when not recognised.
+    param([string] $Path)
+    $header = New-Object byte[] 64
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($stream.Read($header, 0, 64) -lt 64) { return $null }
+        if ($header[0] -eq 0x4D -and $header[1] -eq 0x5A) {
+            $peOffset = [BitConverter]::ToInt32($header, 0x3C)
+            $stream.Position = $peOffset + 4
+            $machine = New-Object byte[] 2
+            [void] $stream.Read($machine, 0, 2)
+            switch ([BitConverter]::ToUInt16($machine, 0)) { 0x8664 { return 'x64' } 0xAA64 { return 'arm64' } default { return $null } }
+        }
+        if ($header[0] -eq 0x7F -and $header[1] -eq 0x45 -and $header[2] -eq 0x4C -and $header[3] -eq 0x46) {
+            switch ([BitConverter]::ToUInt16($header, 18)) { 0x3E { return 'x64' } 0xB7 { return 'arm64' } default { return $null } }
+        }
+        return $null
+    }
+    finally { $stream.Dispose() }
+}
+
+function Assert-KgStage {
+    <# .SYNOPSIS Checks a stage (or an unpacked package) for completeness and for the excluded files. #>
+    param(
+        [Parameter(Mandatory)][string] $Stage,
+        [Parameter(Mandatory)][string] $Rid,
+        [Parameter(Mandatory)][string] $Version
+    )
+    if (-not (Test-Path -LiteralPath $Stage)) { throw "The stage '$Stage' does not exist." }
+    $windows = Test-KgWindowsRid $Rid
+    $executable = if ($windows) { 'KeysGateway.Server.exe' } else { 'KeysGateway.Server' }
+    $required = @($executable, 'KeysGateway.Server.dll', 'KeysGateway.Server.runtimeconfig.json', 'KeysGateway.Server.deps.json',
+        'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'build-manifest.json')
+    foreach ($name in $required) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Stage $name))) { throw "Stage '$Stage' lacks $name." }
+    }
+    $files = @(Get-ChildItem -LiteralPath $Stage -Recurse -File)
+    foreach ($file in $files) {
+        foreach ($pattern in $script:ExcludedPatterns) {
+            if ($file.Name -like $pattern) { throw "Stage '$Stage' contains the excluded file $($file.FullName)." }
+        }
+    }
+    $configs = @($files | Where-Object { $_.Name -like 'appsettings*.json' -and $_.Name -ne $script:ExampleConfig })
+    if ($configs.Count -gt 0) { throw "Stage '$Stage' contains a configuration file: $($configs[0].FullName)." }
+    $self = if ($windows) { 'coreclr.dll' } else { 'libcoreclr.so' }
+    if (-not (Test-Path -LiteralPath (Join-Path $Stage $self))) { throw "Stage '$Stage' is not self-contained ($self is missing)." }
+
+    $machine = Get-KgBinaryMachine (Join-Path $Stage $executable)
+    $expected = $Rid.Split('-')[1]
+    if ($machine -ne $expected) { throw "$executable in '$Stage' is for '$machine', expected '$expected'." }
+
+    $manifest = Get-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Raw | ConvertFrom-Json
+    if ($manifest.version -ne $Version) { throw "The manifest version '$($manifest.version)' is not '$Version'." }
+    if ($manifest.rid -ne $Rid) { throw "The manifest rid '$($manifest.rid)' is not '$Rid'." }
+    $declared = $manifest.fileCount
+    $actual = @($files | Where-Object { $_.Name -notlike 'build-manifest.*' }).Count
+    if ($declared -ne $actual) { throw "The manifest counts $declared files, the stage has $actual." }
+
+    $product = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Stage 'KeysGateway.Server.dll')).ProductVersion
+    if (-not $product.StartsWith($Version, [StringComparison]::Ordinal)) {
+        throw "KeysGateway.Server.dll has the product version '$product', expected '$Version'."
+    }
+}
+
+function New-KgTarGz {
+    <# .SYNOPSIS Writes a .tar.gz of a directory under a root folder name: directories and executables 0755, other files 0644, owner root (0/0). #>
+    param(
+        [Parameter(Mandatory)][string] $Source,
+        [Parameter(Mandatory)][string] $Destination,
+        [Parameter(Mandatory)][string] $RootName,
+        [string[]] $ExecutableNames = @()
+    )
+    Add-Type -AssemblyName System.Formats.Tar -ErrorAction SilentlyContinue
+    $sourceFull = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\', '/')
+    $dirMode = [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite -bor [System.IO.UnixFileMode]::UserExecute -bor
+        [System.IO.UnixFileMode]::GroupRead -bor [System.IO.UnixFileMode]::GroupExecute -bor
+        [System.IO.UnixFileMode]::OtherRead -bor [System.IO.UnixFileMode]::OtherExecute
+    $fileMode = [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite -bor
+        [System.IO.UnixFileMode]::GroupRead -bor [System.IO.UnixFileMode]::OtherRead
+    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+    New-Item -ItemType Directory -Path (Split-Path -Parent ([System.IO.Path]::GetFullPath($Destination))) -Force | Out-Null
+
+    $output = [System.IO.File]::Create([System.IO.Path]::GetFullPath($Destination))
+    try {
+        $gzip = [System.IO.Compression.GZipStream]::new($output, [System.IO.Compression.CompressionLevel]::Optimal)
+        try {
+            $writer = [System.Formats.Tar.TarWriter]::new($gzip, [System.Formats.Tar.TarEntryFormat]::Pax, $false)
+            try {
+                $add = {
+                    param([string] $EntryName, [string] $Path, [bool] $IsDirectory, [System.IO.UnixFileMode] $Mode)
+                    $type = if ($IsDirectory) { [System.Formats.Tar.TarEntryType]::Directory } else { [System.Formats.Tar.TarEntryType]::RegularFile }
+                    $entry = [System.Formats.Tar.PaxTarEntry]::new($type, $EntryName)
+                    $entry.Mode = $Mode
+                    $entry.Uid = 0
+                    $entry.Gid = 0
+                    $entry.UserName = 'root'
+                    $entry.GroupName = 'root'
+                    $entry.ModificationTime = if ($Path) { [DateTimeOffset] (Get-Item -LiteralPath $Path).LastWriteTimeUtc } else { [DateTimeOffset]::UtcNow }
+                    $stream = $null
+                    try {
+                        if (-not $IsDirectory) {
+                            $stream = [System.IO.File]::OpenRead($Path)
+                            $entry.DataStream = $stream
+                        }
+                        $writer.WriteEntry($entry)
+                    }
+                    finally { if ($stream) { $stream.Dispose() } }
+                }
+                & $add $RootName $null $true $dirMode
+                $items = Get-ChildItem -LiteralPath $sourceFull -Recurse -Force | Sort-Object { $_.FullName } -CaseSensitive
+                foreach ($item in $items) {
+                    $relative = $item.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
+                    $entryName = "$RootName/$relative"
+                    if ($item.PSIsContainer) {
+                        & $add $entryName $item.FullName $true $dirMode
+                    }
+                    else {
+                        $mode = if ($ExecutableNames -contains $item.Name) { $dirMode } else { $fileMode }
+                        & $add $entryName $item.FullName $false $mode
+                    }
+                }
+            }
+            finally { $writer.Dispose() }
+        }
+        finally { $gzip.Dispose() }
+    }
+    finally { $output.Dispose() }
+}
+
+function New-KgZip {
+    <# .SYNOPSIS Writes a .zip of a directory under a root folder name (forward-slash entry names). #>
+    param(
+        [Parameter(Mandatory)][string] $Source,
+        [Parameter(Mandatory)][string] $Destination,
+        [Parameter(Mandatory)][string] $RootName
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $sourceFull = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\', '/')
+    $destinationFull = [System.IO.Path]::GetFullPath($Destination)
+    if (Test-Path -LiteralPath $destinationFull) { Remove-Item -LiteralPath $destinationFull -Force }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destinationFull) -Force | Out-Null
+    $zip = [System.IO.Compression.ZipFile]::Open($destinationFull, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($file in (Get-ChildItem -LiteralPath $sourceFull -Recurse -File -Force | Sort-Object { $_.FullName } -CaseSensitive)) {
+            $relative = $file.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
+            [void] [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $file.FullName, "$RootName/$relative", [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+Export-ModuleMember -Function Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative,
+    Invoke-KgPublish, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip
