@@ -328,6 +328,17 @@ for all four packages, then runs the package of the host runtime identifier (con
 `-VersionOverride`). With `-DockerContext` it also runs the Linux package in an `ubuntu:24.04` container on that
 context and probes the health endpoint from inside the container.
 
+## Packages from CI
+
+`.github/workflows/ci.yml` runs the translation test, the signing self-test and the XCOPY build and test on every
+push and pull request. `.github/workflows/release.yml` builds the XCOPY packages, the Windows installers (Inno Setup
+from Chocolatey, `windows-installer-test.ps1 -UnitOnly`) and the Linux packages for x64 and arm64 (container build,
+then `run-linux-tests.ps1` in systemd containers on the runner's Docker engine). These packages are unsigned and are
+kept only as workflow artifacts (`packages-windows`, `packages-linux-x64`, `packages-linux-arm64`); they are never
+attached to the GitHub release. The signing command needs a hardware token, so the signed packages are built on the
+release machine with `setup/build.ps1 -RequireSigning` and uploaded to the GitHub release by hand
+(`gh release upload vX.Y.Z <packages>/*`, including `SHA256SUMS`).
+
 ## Installer translations
 
 The installers have their own message set in `setup/Localization/`: `SetupMessages.arb` (English, the reference, with

@@ -1,8 +1,12 @@
 name: Release
 
-# Builds everything a release ships: the NuGet packages (with symbols) and the server image for linux/amd64 and
-# linux/arm64. Without publishing, the run is a dry run: the packages, images and release notes are only attached to
-# the workflow run.
+# Builds everything a release ships: the NuGet packages (with symbols), the server image for linux/amd64 and
+# linux/arm64, and the XCOPY, Windows installer and Linux (.deb, .rpm) packages. Without publishing, the run is a dry
+# run: the packages, images and release notes are only attached to the workflow run.
+#
+# The platform packages built here are UNSIGNED (the signing command needs a hardware token). They are workflow
+# artifacts only and are never attached to the GitHub release; the signed packages are built on the release machine
+# and uploaded to the release by hand (see setup/README.md).
 #
 # Publishing happens only when all of these hold:
 #   - the run is for a tag vX.Y.Z that matches <Version> in Directory.Build.props, and CHANGELOG.md has "## [X.Y.Z]";
@@ -17,7 +21,110 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      publish:
+      platform-packages-windows:
+    name: Platform packages (Windows)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      # setup/build.ps1 needs Inno Setup 6.3 or later; the build finds it in Program Files.
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installing Inno Setup failed.' }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6' 'ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc" }
+          $version = [version] (Get-Item -LiteralPath $iscc).VersionInfo.ProductVersion
+          Write-Host "Inno Setup $version"
+          if ($version -lt [version] '6.3') { throw "Inno Setup $version is older than 6.3." }
+
+      - name: Build the XCOPY packages and the Windows installers (unsigned)
+        shell: pwsh
+        run: pwsh setup/build.ps1 -Targets win-x64,win-arm64 -Packages xcopy,windows -SkipSigning -ArtifactsDir artifacts
+
+      - name: Test the installer scripts
+        shell: pwsh
+        run: pwsh setup/test/windows-installer-test.ps1 -UnitOnly -ArtifactsDir artifacts
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-windows
+          path: artifacts/packages
+          retention-days: 30
+
+  platform-packages-linux:
+    name: Platform packages (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      # The Linux packages are built in a builder container on the runner's Docker engine and checked by validate.sh
+      # inside it.
+      - name: Build the XCOPY and Linux packages (unsigned)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: pwsh setup/build.ps1 -Targets "linux-$ARCH" -Packages xcopy,linux -LinuxBuild container -SkipSigning -ArtifactsDir artifacts
+
+      # The second build has a higher version, for the upgrade tests.
+      - name: Build the next version (for the upgrade tests)
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          base=${VERSION%%-*}
+          next="${base%.*}.$(( ${base##*.} + 1 ))"
+          pwsh setup/build.ps1 -Targets "linux-$ARCH" -Packages linux -LinuxBuild container -SkipSigning -VersionOverride "$next" -ArtifactsDir artifacts-next
+
+      - name: Test the Linux packages (Ubuntu, Debian, Rocky in systemd containers)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: pwsh setup/test/run-linux-tests.ps1 -ArtifactsDir artifacts -NextArtifactsDir artifacts-next -Arch "$ARCH"
+
+      - name: Upload the test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-test-logs-${{ matrix.arch }}
+          path: artifacts/logs
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux-${{ matrix.arch }}
+          path: artifacts/packages
+          retention-days: 30
+
+  publish:
         description: Publish (only for a release tag, and only when publishing is enabled for the repository)
         type: boolean
         default: false
@@ -197,7 +304,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, packages, image]
+    needs: [prepare, packages, image, platform-packages-windows, platform-packages-linux]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -208,7 +315,8 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      # The release is published exactly as the dry-run part of this run built and checked it.
+      # The release is published exactly as the dry-run part of this run built and checked it. The unsigned platform
+      # packages stay workflow artifacts; the signed ones are uploaded to the release from the release machine.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts

@@ -57,6 +57,33 @@ jobs:
           path: TestResults
           retention-days: 7
 
+  setup-scripts:
+    name: Packaging scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      - name: Installer translations
+        run: pwsh setup/test/localization-test.ps1
+
+      - name: Signing script self-test
+        run: pwsh setup/sign.ps1 -SelfTest
+
+      - name: Build the XCOPY packages (unsigned)
+        run: pwsh setup/build.ps1 -Targets all -Packages xcopy -SkipSigning -ArtifactsDir artifacts
+
+      - name: Test the XCOPY packages
+        run: pwsh setup/test/xcopy-test.ps1 -ArtifactsDir artifacts
+
   container-image:
     name: Server container image
     runs-on: ubuntu-latest
