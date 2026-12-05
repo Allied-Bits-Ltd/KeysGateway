@@ -282,8 +282,12 @@ try {
     $script:Messages.Clear()
 
     # Development key names only (never values) from the service's Environment value; no service, no names.
-    $names = @(Get-KgServiceDevelopmentKeyNames @('KEYSGATEWAY_DEVELOPMENT_KEY'))
+    [string[]] $names = Get-KgServiceDevelopmentKeyNames @('KEYSGATEWAY_DEVELOPMENT_KEY')
     Check 'development key names: names only, never an entry with a value' (@($names | Where-Object { $_ -match '=' }).Count -eq 0)
+    # The function returns its array as one object (return , ...): wrapped in @(...) it would nest, and a joined list
+    # would read "System.String[]" (the bug the elevated uninstall test found).
+    $wrapped = @(Get-KgServiceDevelopmentKeyNames @('KEYSGATEWAY_DEVELOPMENT_KEY'))
+    Check 'development key names: one array object, so callers must not wrap it in @()' ($wrapped.Count -eq 1 -and $wrapped[0] -is [array])
 
     # config init arguments.
     $plan = Get-KgInitArguments -Choices @('--backend', 'development', '--acknowledge-single-copy', '--kmip-port', '5697', '--no-health', '') `

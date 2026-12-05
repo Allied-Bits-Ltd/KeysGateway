@@ -996,7 +996,8 @@ function Invoke-KgRemove {
             try { $variables += @((Get-KgConfigFacts ([System.IO.File]::ReadAllText($configPath))).DevelopmentKeyVariables) }
             catch { Write-KgLog "The configuration could not be read as JSON: $($_.Exception.Message)" }
         }
-        $names = @(Get-KgServiceDevelopmentKeyNames $variables)
+        # Plain assignment: the function returns its array as one object (return , ...); @(...) would nest it.
+        [string[]] $names = Get-KgServiceDevelopmentKeyNames $variables
         if ($names.Count -gt 0) {
             Write-KgLog "The service has the development key variable(s) $($names -join ', '); the key is deleted with the service and the evaluation data in '$DataDir' cannot be opened by a new installation."
             Add-KgMessage 'DevelopmentKeyRemoved' @(($names -join ', '), $DataDir)

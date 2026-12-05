@@ -539,7 +539,9 @@ try {
     Check 'uninstall: the log names the kept data directory' ($uninstallText.Contains($dataDir))
     $setupLogText = if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Raw } else { '' }
     Check 'uninstall: setup.log reports the deleted development key (message DevelopmentKeyRemoved)' ($setupLogText -match 'message DevelopmentKeyRemoved: KEYSGATEWAY_DEVELOPMENT_KEY')
-    Check 'uninstall: the uninstaller log shows the development key message' ($uninstallText.Contains('was deleted with the service'))
+    # The uninstaller speaks the language of the last install or repair (German after scenario 6), so the check looks
+    # for the variable name, not for the English text; "System.String[]" would mean a nested array in the helper.
+    Check 'uninstall: the uninstaller log shows the development key message' ($uninstallText.Contains('KEYSGATEWAY_DEVELOPMENT_KEY') -and -not $uninstallText.Contains('System.String[]'))
     $hits = Find-Secret $devKey (@($setupLog, $innoLogs[$innoLogs.Count - 1]))
     Check 'uninstall: the development key value is in neither log' ($hits.Count -eq 0) ($hits -join ', ')
 
