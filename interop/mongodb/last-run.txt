@@ -1,0 +1,81 @@
+# Percona Server for MongoDB (percona/percona-server-mongodb:8.0.38-16), 2026-12-05
+--    Setup: PKI, secrets, gateway configuration (image percona/percona-server-mongodb:8.0.38-16)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (KMIP :25696, Vault :28200)
+--    MongoDB with the kmip key store: start-up
+PASS  key-store files installed
+PASS  mongod starts with encryption at rest
+PASS  encryption at rest enabled
+--    MongoDB (kmip): encrypted collections
+PASS  insert documents
+PASS  second collection
+PASS  data readable
+--    MongoDB (kmip): master key rotation
+PASS  mongod stops
+PASS  mongod --kmipRotateMasterKey (registers a new key, re-encrypts the key database, exits)
+PASS  the new master key was registered at the gateway
+PASS  mongod starts with the rotated master key
+PASS  data readable after rotation
+PASS  new documents after rotation
+--    MongoDB (kmip): restart
+PASS  mongod restarts
+PASS  data readable after restart
+PASS  no plaintext in the data files and journal
+--    MongoDB (kmip): gateway restart
+PASS  gateway stops
+PASS  gateway restarts
+PASS  mongod restarts against the restarted gateway
+PASS  data readable
+--    MongoDB (kmip): gateway outage
+PASS  gateway stops
+PASS  mongod refuses to start while the gateway is down
+PASS  gateway back
+PASS  mongod starts after the gateway returns
+PASS  data intact after the outage
+--    MongoDB (kmip): wrong credentials
+PASS  valid but unmapped client certificate is refused
+PASS  client certificate from an untrusted CA is refused
+PASS  gateway certificate not issued by the configured server CA is refused
+PASS  correct credential: mongod starts
+PASS  data readable
+--    MongoDB with the vault key store: start-up
+PASS  key-store files installed
+PASS  mongod starts with encryption at rest
+PASS  encryption at rest enabled
+--    MongoDB (vault): encrypted collections
+PASS  insert documents
+PASS  second collection
+PASS  data readable
+--    MongoDB (vault): master key rotation
+PASS  mongod stops
+PASS  mongod --vaultRotateMasterKey (writes a new secret version, re-encrypts the key database, exits)
+PASS  the secret now has version 2
+PASS  mongod starts with the rotated master key
+PASS  data readable after rotation
+PASS  new documents after rotation
+--    MongoDB (vault): restart
+PASS  mongod restarts
+PASS  data readable after restart
+PASS  no plaintext in the data files and journal
+--    MongoDB (vault): gateway restart
+PASS  gateway stops
+PASS  gateway restarts
+PASS  mongod restarts against the restarted gateway
+PASS  data readable
+--    MongoDB (vault): gateway outage
+PASS  gateway stops
+PASS  mongod refuses to start while the gateway is down
+PASS  gateway back
+PASS  mongod starts after the gateway returns
+PASS  data intact after the outage
+--    MongoDB (vault): wrong credentials
+PASS  wrong Vault token is refused
+PASS  gateway certificate not issued by the configured server CA is refused
+PASS  correct credential: mongod starts
+PASS  data readable
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+PASS  a material backup was written
+
+Summary: 62 passed, 0 failed
