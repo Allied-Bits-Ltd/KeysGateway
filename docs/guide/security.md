@@ -269,11 +269,19 @@ than one place, before you trust a key.
    sha256sum --ignore-missing -c SHA256SUMS
    ```
 
-   gpg must report `Good signature from "Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>"` and
-   `Primary key fingerprint: 4E78 F7F6 E8E8 E007 EA75  9C50 52DC EAAF B007 635F`. The warning that the key is not
-   certified with a trusted signature only means that you have not certified the key yourself; the fingerprint check
-   above takes its place. Every file you downloaded must then be `OK` in the `sha256sum` output. On Windows, without
-   gpg, compare the hash yourself (and check the signature of `SHA256SUMS` on a machine that has gpg):
+   gpg must report `using RSA key 4E78F7F6E8E8E007EA759C5052DCEAAFB007635F`,
+   `Good signature from "Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>"` and
+   `Primary key fingerprint: 4E78 F7F6 E8E8 E007 EA75  9C50 52DC EAAF B007 635F`. Check the signer, not only "Good
+   signature": any key in your keyring can make a good signature. The warning that the key is not certified with a
+   trusted signature only means that you have not certified the key yourself; the fingerprint check above takes its
+   place. Stricter, `gpgv` accepts only signatures by the keys in the keyring you give it, here the release key alone:
+
+   ```sh
+   gpg --dearmor < keysgateway-release.asc > keysgateway-release.gpg
+   gpgv --keyring ./keysgateway-release.gpg SHA256SUMS.asc SHA256SUMS
+   ```
+
+   Every file you downloaded must then be `OK` in the `sha256sum` output. On Windows, without gpg, compare the hash yourself (and check the signature of `SHA256SUMS` on a machine that has gpg):
 
    ```powershell
    (Get-FileHash .\KeysGateway-<version>-win-x64-setup.exe -Algorithm SHA256).Hash   # compare with the line in SHA256SUMS
@@ -290,14 +298,20 @@ than one place, before you trust a key.
 4. **Linux packages** can also be checked one by one, for example when they were copied without `SHA256SUMS`:
 
    ```sh
-   gpg --verify keysgateway_<version>-1_amd64.deb.asc keysgateway_<version>-1_amd64.deb
+   gpgv --keyring ./keysgateway-release.gpg keysgateway_<version>-1_amd64.deb.asc keysgateway_<version>-1_amd64.deb
    sudo rpm --import keysgateway-release.asc
-   rpm -K keysgateway-<version>-1.x86_64.rpm      # must report "digests signatures OK"
+   rpm -Kv keysgateway-<version>-1.x86_64.rpm
+   rpm -qpi keysgateway-<version>-1.x86_64.rpm | grep Signature
    ```
 
-   `rpm --import` adds the release key to the keys the system's rpm trusts, so `dnf` and `rpm -i` check the package
-   signature too. Any other `rpm -K` result than `digests signatures OK` means that the key is not imported or that
-   the package was not signed with it (or was changed after signing).
+   For the `.deb` the same applies as for `SHA256SUMS`: `gpgv` with the release key alone, or `gpg --verify` with the
+   line `using RSA key 4E78F7F6E8E8E007EA759C5052DCEAAFB007635F`. `rpm --import` adds the release key to the keys the
+   system's rpm trusts, so `dnf` and `rpm -i` check the package signature too. `rpm -K` must report
+   `digests signatures OK`; any other result means that the key is not imported or that the package was not signed
+   with it (or was changed after signing). Because rpm accepts a signature by any key it trusts, check that the
+   signature is by the release key: `rpm -Kv` names it as `key ID b007635f` (for example rpm 4.18) or
+   `key fingerprint: 4e78f7f6e8e8e007ea759c5052dceaafb007635f` (newer rpm, for example rpm 6), with `OK`, and on rpm
+   4.x `rpm -qpi` shows `Key ID 52dceaafb007635f`.
 
 The installer bundle of the Linux packages holds its own `SHA256SUMS`, which only catches a damaged download, not
 tampered scripts. Verify the bundle itself against the release `SHA256SUMS` (and that file against its signature) first,

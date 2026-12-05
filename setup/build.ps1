@@ -116,6 +116,9 @@ try {
     if ($RequireSigning -and $kinds.Contains('linux') -and -not $env:KEYSGATEWAY_SIGN_LINUX_CMD) {
         throw '-RequireSigning with -Packages linux needs KEYSGATEWAY_SIGN_LINUX_CMD (the Linux signing command).'
     }
+    if ($RequireSigning -and $env:KEYSGATEWAY_SIGN_LINUX_KEY) {
+        throw 'KEYSGATEWAY_SIGN_LINUX_KEY is for tests with a throwaway key only and is refused with -RequireSigning; unset it.'
+    }
 
     if ($LinuxBuild -notin 'container', 'remote') { throw "Unknown -LinuxBuild '$LinuxBuild'. Use container or remote." }
     if ($DockerContext -and $DockerContext -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {

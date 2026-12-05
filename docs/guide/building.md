@@ -65,7 +65,7 @@ The signing commands are not part of this repository, and the scripts never hand
 file only when its signature is valid, the signer is the expected organization and there is a timestamp. The Linux
 command is named by `KEYSGATEWAY_SIGN_LINUX_CMD`; the build verifies every signature on the builder against the public
 release key `setup/keys/keysgateway-release.asc` before the files go to `artifacts/packages/`
-(`KEYSGATEWAY_SIGN_LINUX_KEY` names another public key, for a test with a throwaway key). The installer bundles are not
+(`KEYSGATEWAY_SIGN_LINUX_KEY` names another public key, only for a test with a throwaway key; it is refused with `-RequireSigning`). The installer bundles are not
 signed one by one: `SHA256SUMS.asc` covers them.
 
 | OpenPGP key | Fingerprint |

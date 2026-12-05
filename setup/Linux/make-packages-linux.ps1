@@ -20,7 +20,8 @@
     Signing: when KEYSGATEWAY_SIGN_LINUX_CMD is set, it is called with one directory holding the packages; it must
     sign every .rpm in place and write an ASCII-armored detached signature <file>.asc for every other file. The result
     is verified on the builder against setup/keys/keysgateway-release.asc (rpm -K must say "digests signatures OK";
-    gpg --verify for every .asc; KEYSGATEWAY_SIGN_LINUX_KEY names another public key, for tests with a throwaway key)
+    gpg --verify for every .asc; KEYSGATEWAY_SIGN_LINUX_KEY names another public key, for tests with a throwaway key
+    only, and is refused with -RequireSigning)
     before the files go to -PackagesDir. Without the variable signing is skipped with a
     message (an error with -RequireSigning). -SignChecksums signs and verifies <PackagesDir>/SHA256SUMS the same way
     (SHA256SUMS.asc); build.ps1 calls it after writing the checksums.
@@ -224,6 +225,9 @@ function Get-ReleaseKeyPath {
     # The public key the signatures are verified against: KEYSGATEWAY_SIGN_LINUX_KEY (a test key, or the key of a
     # fork), else setup/keys/keysgateway-release.asc.
     if ($env:KEYSGATEWAY_SIGN_LINUX_KEY) {
+        if ($RequireSigning) {
+            throw 'KEYSGATEWAY_SIGN_LINUX_KEY is for tests with a throwaway key only; -RequireSigning verifies against setup/keys/keysgateway-release.asc. Unset the variable.'
+        }
         Write-Host "Verifying the signatures against $($env:KEYSGATEWAY_SIGN_LINUX_KEY) (KEYSGATEWAY_SIGN_LINUX_KEY), not the release key."
         return [System.IO.Path]::GetFullPath($env:KEYSGATEWAY_SIGN_LINUX_KEY)
     }
