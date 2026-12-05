@@ -14,13 +14,17 @@ internal static class FileLogging
     public static IReadOnlyList<string> AddFileLog(this ILoggingBuilder logging, IConfiguration configuration, string contentRoot, TextWriter errorOutput)
     {
         FileLogOptions options = new();
-        configuration.GetSection(FileLogOptions.SectionName).Bind(options);
+        List<string> errors = [];
+        if (!LoggingBinding.TryBind(configuration, FileLogOptions.SectionName, options, errors))
+        {
+            return errors;
+        }
+
         if (string.IsNullOrWhiteSpace(options.Path))
         {
             return [];
         }
 
-        List<string> errors = [];
 #pragma warning disable CA2000 // the service container disposes the provider
         FileLoggerProvider? provider = Create(options, contentRoot, errorOutput.WriteLine, TimeProvider.System, errors);
 #pragma warning restore CA2000
@@ -72,9 +76,8 @@ internal static class FileLogging
     internal static IReadOnlyList<string> Check(IConfiguration configuration, string contentRoot)
     {
         FileLogOptions options = new();
-        configuration.GetSection(FileLogOptions.SectionName).Bind(options);
         List<string> errors = [];
-        if (!string.IsNullOrWhiteSpace(options.Path))
+        if (LoggingBinding.TryBind(configuration, FileLogOptions.SectionName, options, errors) && !string.IsNullOrWhiteSpace(options.Path))
         {
             Validate(options, contentRoot, errors);
         }

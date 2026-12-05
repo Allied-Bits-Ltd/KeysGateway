@@ -162,6 +162,29 @@ public sealed class ConfigCommandsTests : IDisposable
     }
 
     [Fact]
+    public void Non_numeric_logging_values_are_reported_as_problems_not_crashes()
+    {
+        IConfiguration bad = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:File:Path"] = "x.log",
+            ["Logging:File:RollSizeBytes"] = "abc",
+            ["Logging:Syslog:Enabled"] = "true",
+            ["Logging:Syslog:Port"] = "x",
+        }).Build();
+        (int exit, _, string initError) = Init("--backend", "aws", "--aws-region", "eu-west-1", "--aws-kms-key", "alias/kek", Common());
+        Assert.True(exit == 0, initError);
+        using StringWriter output = new();
+        using StringWriter error = new();
+        Assert.Equal(1, ConfigCommands.Validate(Load(OutFile), env.GetValueOrDefault, output, error, bad, dir));
+        Assert.Contains("Logging:File", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Logging:Syslog", error.ToString(), StringComparison.Ordinal);
+
+        // The start-up path reports the same problems.
+        using StringWriter startup = new();
+        Assert.NotEmpty(Logging.FileLogging.AddFileLog(Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder().Logging, bad, dir, startup));
+    }
+
+    [Fact]
     public void Development_backend_reports_a_missing_development_key_like_the_server()
     {
         (int exit, _, _) = Init("--backend", "development", "--acknowledge-single-copy", Common());

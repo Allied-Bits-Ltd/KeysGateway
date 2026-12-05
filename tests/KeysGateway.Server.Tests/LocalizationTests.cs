@@ -212,6 +212,58 @@ public sealed partial class LocalizationTests
     }
 
     [Fact]
+    public void The_environment_option_and_precedence_follow_the_host()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "kg-culture-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "appsettings.Staging.json"), """{ "KeysGateway": { "Localization": { "Culture": "fr" } } }""");
+            File.WriteAllText(Path.Combine(root, "appsettings.Test.json"), """{ "KeysGateway": { "Localization": { "Culture": "es" } } }""");
+            string? Env(string name) => name switch { "ASPNETCORE_CONTENTROOT" => root, "DOTNET_ENVIRONMENT" => "Staging", _ => null };
+
+            Assert.Equal("es", GatewayLocalization.ReadSettings(["--environment", "Test"], Env).Culture);
+            Assert.Equal("es", GatewayLocalization.ReadSettings(["--environment=Test"], Env).Culture);
+            Assert.Equal("fr", GatewayLocalization.ReadSettings([], Env).Culture);
+
+            // ASPNETCORE_CONTENTROOT wins over DOTNET_CONTENTROOT.
+            string other = Path.Combine(root, "other");
+            Directory.CreateDirectory(other);
+            File.WriteAllText(Path.Combine(other, "appsettings.json"), """{ "KeysGateway": { "Localization": { "Culture": "it" } } }""");
+            File.WriteAllText(Path.Combine(root, "appsettings.json"), """{ "KeysGateway": { "Localization": { "Culture": "de" } } }""");
+            string? Both(string name) => name switch { "ASPNETCORE_CONTENTROOT" => root, "DOTNET_CONTENTROOT" => other, _ => null };
+            Assert.Equal("de", GatewayLocalization.ReadSettings([], Both).Culture);
+
+            // A malformed file falls back to the defaults: the host reports it.
+            File.WriteAllText(Path.Combine(root, "appsettings.json"), "{ not json");
+            Assert.Null(GatewayLocalization.ReadSettings(["--contentRoot", root], _ => null).Culture);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_relative_content_root_resolves_as_in_the_host()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "kg-culture-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "appsettings.json"), """{ "KeysGateway": { "Localization": { "Culture": "de" } } }""");
+            string relative = Path.GetRelativePath(Directory.GetCurrentDirectory(), root);
+            string hostRoot = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder(["--contentRoot", relative]).Environment.ContentRootPath;
+            Assert.Equal(root, Path.TrimEndingDirectorySeparator(hostRoot));
+            Assert.Equal("de", GatewayLocalization.ReadSettings(["--contentRoot", relative], _ => null).Culture);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Texts_for_clients_stay_English_unless_protocol_messages_are_localized()
     {
         LocalizedMessage message = new(c => c.Name);

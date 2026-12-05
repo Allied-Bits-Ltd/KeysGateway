@@ -19,13 +19,17 @@ internal static class SyslogLogging
     public static IReadOnlyList<string> AddSyslog(this ILoggingBuilder logging, IConfiguration configuration, TextWriter errorOutput)
     {
         SyslogOptions options = new();
-        configuration.GetSection(SyslogOptions.SectionName).Bind(options);
+        List<string> errors = [];
+        if (!LoggingBinding.TryBind(configuration, SyslogOptions.SectionName, options, errors))
+        {
+            return errors;
+        }
+
         if (!options.Enabled)
         {
             return [];
         }
 
-        List<string> errors = [];
 #pragma warning disable CA2000 // the service container disposes the provider
         SyslogLoggerProvider? provider = Create(options, errorOutput.WriteLine, TimeProvider.System, errors);
 #pragma warning restore CA2000
@@ -95,9 +99,8 @@ internal static class SyslogLogging
     internal static IReadOnlyList<string> Check(IConfiguration configuration)
     {
         SyslogOptions options = new();
-        configuration.GetSection(SyslogOptions.SectionName).Bind(options);
         List<string> errors = [];
-        if (options.Enabled && Validate(options, errors) == SyslogTransportKind.Tls)
+        if (LoggingBinding.TryBind(configuration, SyslogOptions.SectionName, options, errors) && options.Enabled && Validate(options, errors) == SyslogTransportKind.Tls)
         {
             _ = LoadTrustAnchors(options, errors);
             LoadClientCertificate(options, errors)?.Dispose();

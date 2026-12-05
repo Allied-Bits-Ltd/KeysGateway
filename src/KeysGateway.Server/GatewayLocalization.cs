@@ -59,7 +59,8 @@ internal static class GatewayLocalization
     /// <returns>The settings; defaults if they cannot be read.</returns>
     internal static LocalizationConfiguration ReadSettings(string[] args, Func<string, string?> getEnvironmentVariable)
     {
-        string environment = getEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
+        string environment = OptionValue(args, "--environment")
+            ?? getEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
             ?? getEnvironmentVariable("DOTNET_ENVIRONMENT")
             ?? Environments.Production;
         try
@@ -89,29 +90,35 @@ internal static class GatewayLocalization
     /// </summary>
     private static string ContentRoot(string[] args, Func<string, string?> getEnvironmentVariable)
     {
-        string? root = null;
+        string? root = OptionValue(args, "--contentRoot");
+        root ??= getEnvironmentVariable("ASPNETCORE_CONTENTROOT");
+        root = string.IsNullOrWhiteSpace(root) ? getEnvironmentVariable("DOTNET_CONTENTROOT") : root;
+        return string.IsNullOrWhiteSpace(root) ? Directory.GetCurrentDirectory() : Path.GetFullPath(root);
+    }
+
+    /// <summary>Gets the last value of a host option given as <c>--name value</c> or <c>--name=value</c>.</summary>
+    private static string? OptionValue(string[] args, string name)
+    {
+        string? value = null;
         bool valueNext = false;
         foreach (string arg in args)
         {
             if (valueNext)
             {
-                root = arg;
+                value = arg;
                 valueNext = false;
             }
-            else if (string.Equals(arg, "--contentRoot", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(arg, name, StringComparison.OrdinalIgnoreCase))
             {
                 valueNext = true;
             }
-            else if (arg.StartsWith("--contentRoot=", StringComparison.OrdinalIgnoreCase))
+            else if (arg.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
             {
-                root = arg["--contentRoot=".Length..];
+                value = arg[(name.Length + 1)..];
             }
         }
 
-        root = string.IsNullOrWhiteSpace(root) ? null : root;
-        root ??= getEnvironmentVariable("ASPNETCORE_CONTENTROOT");
-        root = string.IsNullOrWhiteSpace(root) ? getEnvironmentVariable("DOTNET_CONTENTROOT") : root;
-        return string.IsNullOrWhiteSpace(root) ? Directory.GetCurrentDirectory() : Path.GetFullPath(root);
+        return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
     /// <summary>Sets the language of every translation set and of the texts sent to clients.</summary>
