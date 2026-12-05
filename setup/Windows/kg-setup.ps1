@@ -6,15 +6,17 @@
     copy from its own temporary folder. Actions:
       Prepare    before any file is copied: on a fresh installation (-Fresh) refuses folders that existed before and
                  hold links (reparse points) or items not owned by SYSTEM, Administrators, TrustedInstaller or the
-                 service, and a non-empty data folder that holds no database; then creates or protects the
-                 installation, configuration, log and data folders and stops the service; exit 0, or 2 (refused/failed)
+                 service, a non-empty installation folder that holds no KeysGateway.Server.exe, and a non-empty data
+                 folder that holds no database; then creates or protects the installation, configuration, log and
+                 data folders and stops the service; exit 0, or 2 (refused/failed)
       Stop       stops the KeysGateway service (if it exists and runs); exit 0, or 2 when it cannot be stopped
       Configure  creates or updates the service, sets the folder permissions, registers the Event Log source, places
                  the token pepper and the configuration (never overwriting either), sets the development key of an
                  evaluation configuration, sets the firewall rule and validates the configuration;
                  exit 0 = valid, 1 = installed but the configuration is missing or invalid, 2 = failed
       Start      starts the service and checks that it keeps running; exit 0, or 1 when it did not start
-      Remove     stops and deletes the service, removes the firewall rule and the Event Log source
+      Remove     stops and deletes the service, removes the firewall rule and the Event Log source; reports when the
+                 deleted service held the development key of an evaluation configuration (message DevelopmentKeyRemoved)
       Purge      deletes the configuration and log folders (never the data folder)
     Every step is written to <LogDir>\setup.log. The installer shows the results from -MessageFile: one line per
     message, "Id|argument|...", which it maps to its translated WinHelper<Id> texts.
@@ -52,6 +54,8 @@ $script:EventSource = 'KeysGateway'
 $script:FirewallRule = 'KeysGateway'
 $script:ServerExe = 'KeysGateway.Server.exe'
 $script:PepperName = 'token-pepper'
+# The default development key variable of 'config init' (StarterConfiguration.DevelopmentKeyVariable).
+$script:DevelopmentKeyVariable = 'KEYSGATEWAY_DEVELOPMENT_KEY'
 $script:SidSystem = 'S-1-5-18'
 $script:SidAdministrators = 'S-1-5-32-544'
 $script:SidUsers = 'S-1-5-32-545'
@@ -290,6 +294,16 @@ function Test-KgDataDirectoryUsable([string] $Path) {
     $children = @(Get-ChildItem -LiteralPath $Path -Force)
     if ($children.Count -eq 0) { return $true }
     return (@($children | Where-Object { -not $_.PSIsContainer -and $_.Name -like '*.db' }).Count -gt 0)
+}
+
+function Test-KgInstallDirUsable([string] $Path) {
+    <# A fresh installation may use an installation folder that does not exist, is empty, or holds KeysGateway.Server.exe
+       (left by an earlier installation). Any other folder (for example /DIR=C:\Tools) is refused: setup would replace
+       its permissions and an upgrade would delete its .dll, .json and .md files. #>
+    if ($null -eq (Get-KgItemAttributes $Path)) { return $true }
+    $children = @(Get-ChildItem -LiteralPath $Path -Force)
+    if ($children.Count -eq 0) { return $true }
+    return (@($children | Where-Object { -not $_.PSIsContainer -and $_.Name -eq $script:ServerExe }).Count -gt 0)
 }
 
 # Options the installer may pass to 'config init'; the script adds --out, --data-dir, --pepper-file and --log-file.
@@ -649,6 +663,12 @@ function Invoke-KgPrepare {
     foreach ($name in 'InstallDir', 'ConfigDir', 'DataDir', 'LogDir') {
         if (-not (Get-Variable -Name $name -ValueOnly)) { throw "-$name is required." }
     }
+    # Read-only, before anything else: a fresh installation never takes over a folder that holds other files.
+    if ($Fresh -and -not (Test-KgInstallDirUsable $InstallDir)) {
+        Write-KgLog "Refused: the installation folder '$InstallDir' is not empty and holds no $($script:ServerExe)."
+        Add-KgMessage 'InstallDirNotEmpty' @($InstallDir)
+        return 2
+    }
     if (-not (Test-KgFolders)) { return 2 }
     $missing = @(Get-KgFolderTargets | Where-Object { $null -eq (Get-KgItemAttributes $_.Path) } | ForEach-Object { $_.Path })
     if ($Fresh -and -not (Test-KgPlantedFolders)) { return 2 }
@@ -881,6 +901,26 @@ function Set-KgChildEnvironment([string[]] $Variables) {
     finally { $key.Dispose() }
 }
 
+function Get-KgServiceDevelopmentKeyNames([string[]] $Variables) {
+    # The names (never the values) of the development key variables in the service's Environment value (.NET only).
+    $names = New-Object System.Collections.Generic.List[string]
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$($script:ServiceName)", $false)
+    if ($null -eq $key) { return , $names.ToArray() }
+    try {
+        $current = $key.GetValue('Environment', $null)
+        if ($null -ne $current) {
+            foreach ($entry in [string[]] $current) {
+                $index = $entry.IndexOf('=')
+                if ($index -le 0) { continue }
+                $name = $entry.Substring(0, $index)
+                if ($Variables -contains $name -and -not $names.Contains($name)) { $names.Add($name) }
+            }
+        }
+    }
+    finally { $key.Dispose() }
+    return , $names.ToArray()
+}
+
 function Set-KgFirewall([int[]] $Ports) {
     $exe = Join-Path $InstallDir $script:ServerExe
     Get-NetFirewallRule -Name $script:FirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -938,6 +978,19 @@ function Invoke-KgStart {
 function Invoke-KgRemove {
     [void] (Invoke-KgStop)
     if ($null -ne (Get-KgService)) {
+        # The development key of an evaluation configuration lives only in the service's Environment value, which is
+        # deleted with the service; the data it protects is kept and cannot be opened without it.
+        $variables = @($script:DevelopmentKeyVariable)
+        $configPath = if ($ConfigDir) { Join-Path $ConfigDir 'appsettings.json' } else { $null }
+        if ($configPath -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+            try { $variables += @((Get-KgConfigFacts ([System.IO.File]::ReadAllText($configPath))).DevelopmentKeyVariables) }
+            catch { Write-KgLog "The configuration could not be read as JSON: $($_.Exception.Message)" }
+        }
+        $names = @(Get-KgServiceDevelopmentKeyNames $variables)
+        if ($names.Count -gt 0) {
+            Write-KgLog "The service has the development key variable(s) $($names -join ', '); the key is deleted with the service and the evaluation data in '$DataDir' cannot be opened by a new installation."
+            Add-KgMessage 'DevelopmentKeyRemoved' @(($names -join ', '), $DataDir)
+        }
         [void] (Invoke-KgSc @('delete', $script:ServiceName) -AllowFailure)
         Add-KgMessage 'ServiceRemoved'
     }

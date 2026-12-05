@@ -52,12 +52,14 @@ SignedUninstaller=yes
 #include LanguagesFile
 
 [InstallDelete]
-; The binaries of an earlier version; the folder holds nothing else of ours (configuration, data and logs are elsewhere).
-Type: files; Name: "{app}\*.dll"
-Type: files; Name: "{app}\*.json"
-Type: files; Name: "{app}\*.md"
-Type: files; Name: "{app}\KeysGateway.Server.exe"
-Type: files; Name: "{app}\createdump.exe"
+; The binaries of an earlier version, on an upgrade or repair only (the folder holds nothing else of ours: configuration,
+; data and logs are elsewhere). A fresh installation deletes nothing; kg-setup.ps1 -Fresh refuses a folder that is not
+; empty and holds no KeysGateway.Server.exe.
+Type: files; Name: "{app}\*.dll"; Check: IsUpgradeOrRepair
+Type: files; Name: "{app}\*.json"; Check: IsUpgradeOrRepair
+Type: files; Name: "{app}\*.md"; Check: IsUpgradeOrRepair
+Type: files; Name: "{app}\KeysGateway.Server.exe"; Check: IsUpgradeOrRepair
+Type: files; Name: "{app}\createdump.exe"; Check: IsUpgradeOrRepair
 
 [UninstallDelete]
 ; The helper protects {app} before Inno Setup copies files, so Inno Setup does not record the folder as its own.
@@ -257,6 +259,26 @@ begin
     if (Line = Id) or (Copy(Line, 1, Length(Id) + 1) = Id + '|') then
     begin
       Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+{ The translated text of the first helper message with this Id, or '' }
+function HelperMessageText(const Id: String): String;
+var
+  I: Integer;
+  Line: String;
+begin
+  Result := '';
+  for I := 0 to GetArrayLength(HelperMessages) - 1 do
+  begin
+    Line := HelperMessages[I];
+    if (Length(Line) > 0) and (Ord(Line[1]) = $FEFF) then
+      Delete(Line, 1, 1);
+    if (Line = Id) or (Copy(Line, 1, Length(Id) + 1) = Id + '|') then
+    begin
+      Result := HelperText(Line);
       Exit;
     end;
   end;
@@ -487,6 +509,13 @@ begin
     Log('KeysGateway ' + PreviousVersion + ' is installed; this is an upgrade or repair to {#AppVersion}; the configuration pages are skipped.')
   else
     Log('Fresh installation of KeysGateway {#AppVersion}.');
+end;
+
+{ Check of [InstallDelete]: an earlier installation is registered (upgrade or repair) and the installation folder holds
+  its KeysGateway.Server.exe (an upgrade given another /DIR deletes nothing there) }
+function IsUpgradeOrRepair: Boolean;
+begin
+  Result := IsUpdate and FileExists(ExpandConstant('{app}\KeysGateway.Server.exe'));
 end;
 
 procedure InitializeWizard;
@@ -960,7 +989,13 @@ begin
     if not (FileExists(Installed) and CopyFile(Installed, Helper, False)) then
       Helper := '';
     if Helper <> '' then
-      RunHelper(Helper, 'Remove', ' -DataDir ' + Q(UninstallDataDir))
+    begin
+      RunHelper(Helper, 'Remove', ' -DataDir ' + Q(UninstallDataDir));
+      // The development key of an evaluation configuration was deleted with the service; the data is kept.
+      Text := HelperMessageText('DevelopmentKeyRemoved');
+      if (Text <> '') and not UninstallSilent then
+        MsgBox(Text, mbInformation, MB_OK);
+    end
     else
       Log('kg-setup.ps1 is missing; the service is not removed.');
     Purge := HasSwitch('/PURGECONFIG');

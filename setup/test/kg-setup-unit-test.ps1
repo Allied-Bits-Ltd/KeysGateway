@@ -216,6 +216,44 @@ try {
     Set-Content -LiteralPath (Join-Path $dataTest 'meta.db') -Value 'x'
     Check 'data folder: a kept database is usable' (Test-KgDataDirectoryUsable $dataTest)
 
+    # Installation folder of a fresh installation (/DIR=C:\Tools must not lose its files or its permissions).
+    $appTest = Join-Path $work 'apptest'
+    Check 'installation folder: missing is usable' (Test-KgInstallDirUsable $appTest)
+    New-Item -ItemType Directory -Path $appTest | Out-Null
+    Check 'installation folder: empty is usable' (Test-KgInstallDirUsable $appTest)
+    Set-Content -LiteralPath (Join-Path $appTest 'tool.dll') -Value 'x'
+    Set-Content -LiteralPath (Join-Path $appTest 'tool.json') -Value 'x'
+    Check 'installation folder: other files are not usable' (-not (Test-KgInstallDirUsable $appTest))
+    New-Item -ItemType Directory -Path (Join-Path $appTest 'KeysGateway.Server.exe') | Out-Null
+    Check 'installation folder: a folder named KeysGateway.Server.exe does not make it usable' (-not (Test-KgInstallDirUsable $appTest))
+    Remove-Item -LiteralPath (Join-Path $appTest 'KeysGateway.Server.exe')
+    Set-Content -LiteralPath (Join-Path $appTest 'KeysGateway.Server.exe') -Value 'x'
+    Check 'installation folder: an earlier installation (KeysGateway.Server.exe) is usable' (Test-KgInstallDirUsable $appTest)
+
+    # Prepare -Fresh refuses a non-empty installation folder before it changes any permission.
+    $savedDirs = $InstallDir, $ConfigDir, $DataDir, $LogDir
+    $InstallDir = Join-Path $work 'apptools'
+    New-Item -ItemType Directory -Path $InstallDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $InstallDir 'tool.dll') -Value 'x'
+    $ConfigDir = Join-Path $work 'kgroot\config'
+    $DataDir = Join-Path $work 'kgroot\data'
+    $LogDir = Join-Path $work 'kgroot\logs'
+    $aclBefore = (Get-Acl -LiteralPath $InstallDir).Sddl
+    $script:Messages.Clear()
+    $Fresh = $true
+    $code = Invoke-KgPrepare
+    $Fresh = $false
+    Check 'Prepare -Fresh: a non-empty installation folder is refused (exit 2)' ($code -eq 2) "exit $code"
+    Check 'Prepare -Fresh: the message InstallDirNotEmpty names the folder' ($script:Messages -contains "InstallDirNotEmpty|$InstallDir") ($script:Messages -join '; ')
+    Check 'Prepare -Fresh: the permissions of the refused folder are unchanged' ((Get-Acl -LiteralPath $InstallDir).Sddl -eq $aclBefore)
+    Check 'Prepare -Fresh: the files of the refused folder are kept' (Test-Path -LiteralPath (Join-Path $InstallDir 'tool.dll'))
+    $InstallDir, $ConfigDir, $DataDir, $LogDir = $savedDirs
+    $script:Messages.Clear()
+
+    # Development key names only (never values) from the service's Environment value; no service, no names.
+    $names = @(Get-KgServiceDevelopmentKeyNames @('KEYSGATEWAY_DEVELOPMENT_KEY'))
+    Check 'development key names: names only, never an entry with a value' (@($names | Where-Object { $_ -match '=' }).Count -eq 0)
+
     # config init arguments.
     $plan = Get-KgInitArguments -Choices @('--backend', 'development', '--acknowledge-single-copy', '--kmip-port', '5697', '--no-health', '') `
         -ConfigDir 'C:\ProgramData\KeysGateway\config\' -DataDir 'D:\KG Data' -LogDir 'C:\ProgramData\KeysGateway\logs'

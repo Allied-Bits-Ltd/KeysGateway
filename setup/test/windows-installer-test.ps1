@@ -11,7 +11,8 @@
     (service, uninstall entry, program or ProgramData folder). Scenarios, in order:
       0. planted folders: a configuration file owned by Users, a junction in place of the log folder, a data folder
          that is not empty: setup refuses before copying any file (exit code 7, or non-zero for the data folder,
-         which the data page already refuses), nothing is installed, the junction target's ACL is unchanged
+         which the data page already refuses), nothing is installed, the junction target's ACL is unchanged; an
+         installation folder (/DIR) that holds other files: exit code 7, its files and ACL unchanged
       1. invalid configuration (/CONFIG without certificates) with /PEPPERFILE and /NOFIREWALL: exit code 10, service
          installed but stopped, the validation run and its result in setup.log, the given pepper installed, no
          firewall rule; then uninstall with /PURGECONFIG: configuration and logs deleted, data kept
@@ -25,7 +26,8 @@
       4. service stopped and disabled by the administrator, upgrade to build N+2: still stopped and disabled
       5. service enabled and started again, repair (same version): still running, configuration unchanged
       6. repair with /LANG=de: the setup log shows the German texts
-      7. silent uninstall: service, firewall rule, Event Log source and binaries gone; configuration, data and logs kept
+      7. silent uninstall: service, firewall rule, Event Log source and binaries gone; configuration, data and logs kept;
+         the deleted development key is reported (message DevelopmentKeyRemoved), its value is in no log
       8. reinstall over the kept configuration (kept unchanged), then uninstall with /PURGECONFIG: configuration and
          logs deleted, data kept
     Everything the test created is removed at the end. Builds N+1 and N+2 are made with build.ps1 -VersionOverride.
@@ -359,6 +361,18 @@ try {
     Check 'weak parent: the data folder was not created' (-not (Test-Path -LiteralPath (Join-Path $weakParent 'data')))
     Remove-TestFolder $weakParent
     Remove-TestFolder $root
+    Write-Host 'Scenario 0e: an installation folder that holds other programs (/DIR=C:\Tools)'
+    $toolsDir = Join-Path $env:ProgramFiles ('kg-tools-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $toolsDir | Out-Null
+    foreach ($f in 'tool.dll', 'tool.json', 'README.md', 'createdump.exe') { Set-Content -LiteralPath (Join-Path $toolsDir $f) -Value 'not KeysGateway' }
+    $aclBefore = (Get-Acl -LiteralPath $toolsDir).Sddl
+    $code = Invoke-Installer $setupN @("/DIR=`"$toolsDir`"", "/DATADIR=`"$dataDir`"", "/CONFIG=`"$validConfig`"")
+    Check 'foreign installation folder: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'foreign installation folder: its files are kept' (@(Get-ChildItem -LiteralPath $toolsDir -File).Count -eq 4)
+    Check 'foreign installation folder: its ACL is unchanged' ((Get-Acl -LiteralPath $toolsDir).Sddl -eq $aclBefore)
+    Check 'foreign installation folder: no service, no uninstall entry' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $uninstallKey))
+    Remove-TestFolder $toolsDir
+    Remove-TestFolder $root
     # Exit code 11 (configuring failed after the files were copied) has no reliable trigger in this test: the folder
     # checks that could fail already run (and refuse) before any file is copied.
 
@@ -513,6 +527,11 @@ try {
     Check 'uninstall: logs kept' (Test-Path -LiteralPath $setupLog)
     $uninstallText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($innoLogs[$innoLogs.Count - 1]))
     Check 'uninstall: the log names the kept data directory' ($uninstallText.Contains($dataDir))
+    $setupLogText = if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Raw } else { '' }
+    Check 'uninstall: setup.log reports the deleted development key (message DevelopmentKeyRemoved)' ($setupLogText -match 'message DevelopmentKeyRemoved: KEYSGATEWAY_DEVELOPMENT_KEY')
+    Check 'uninstall: the uninstaller log shows the development key message' ($uninstallText.Contains('was deleted with the service'))
+    $hits = Find-Secret $devKey (@($setupLog, $innoLogs[$innoLogs.Count - 1]))
+    Check 'uninstall: the development key value is in neither log' ($hits.Count -eq 0) ($hits -join ', ')
 
     # ------------------------------------------------------------------ 8. reinstall, purge
     Write-Host 'Scenario 8: reinstall over the kept configuration, uninstall with /PURGECONFIG'
