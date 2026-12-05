@@ -25,6 +25,31 @@ function Check([string] $Name, [bool] $Condition, [string] $Detail = '') {
     else { Write-Host "  FAIL $Name $Detail"; $script:failures.Add($Name) }
 }
 
+# Fixtures that must be owned by a non-administrator. Elevated, new items are owned by BUILTIN\Administrators, so the
+# owner is set explicitly to the current user, which any user (elevated or not) may make the owner of its own items.
+function Set-TestOwner([string] $Path, [string] $Sid) {
+    $owner = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+    $items = @(Get-Item -LiteralPath $Path -Force) + @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue)
+    foreach ($item in $items) {
+        # Unelevated the owner is already the current user, and rewriting it would need WRITE_OWNER, which the owner of
+        # an item does not have by default.
+        if ((Get-TestOwner $item.FullName) -eq $Sid) { continue }
+        # A new security object with only the owner set: only the owner is written (Set-Acl would write the SACL too,
+        # which needs SeSecurityPrivilege).
+        $security = if ($item -is [System.IO.DirectoryInfo]) { New-Object System.Security.AccessControl.DirectorySecurity } else { New-Object System.Security.AccessControl.FileSecurity }
+        $security.SetOwner($owner)
+        if ($item.PSObject.Methods['SetAccessControl']) { $item.SetAccessControl($security) }
+        else { [System.IO.FileSystemAclExtensions]::SetAccessControl($item, $security) }
+    }
+}
+function Get-TestOwner([string] $Path) {
+    return (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+function Test-TestOwnedBy([string] $Path, [string] $Sid) {
+    $items = @(Get-Item -LiteralPath $Path -Force) + @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue)
+    return @($items | Where-Object { (Get-TestOwner $_.FullName) -ne $Sid }).Count -eq 0
+}
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -118,6 +143,8 @@ try {
     $target = Join-Path $work 'link-target'
     New-Item -ItemType Directory -Path $target | Out-Null
     Set-Content -LiteralPath (Join-Path $target 'inside.txt') -Value 'x'
+    Set-TestOwner $planted $me
+    Check 'fixture: the planted items are owned by the current user' (Test-TestOwnedBy $planted $me) (Get-TestOwner $planted)
     $items = @(Get-KgUntrustedItems $planted @('S-1-5-18', 'S-1-5-32-544'))
     Check 'items owned by a non-administrator are reported' ($items.Count -ge 3 -and @($items | Where-Object { $_.Reason -like 'owner *' }).Count -eq $items.Count) (($items | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
     $items = @(Get-KgUntrustedItems $planted @('S-1-5-18', 'S-1-5-32-544', $me))
@@ -169,6 +196,8 @@ try {
     $mid = Join-Path $anc 'mid'
     New-Item -ItemType Directory -Path $mid -Force | Out-Null
     Set-KgDirectoryAcl -Path $anc -Rules $rules
+    Set-TestOwner $anc $me
+    Check 'fixture: the parents are owned by the current user' (Test-TestOwnedBy $anc $me) (Get-TestOwner $anc)
     $ancTarget = Join-Path $mid 'target'
     $trustedMe = @('S-1-5-18', 'S-1-5-32-544', $me)
     $problems = @(Get-KgAncestorProblems -Path $ancTarget -TrustedSids $trustedMe -Below $work)
@@ -202,6 +231,8 @@ try {
     # setup.log: only into a log folder owned by an administrator.
     $LogDir = Join-Path $work 'userlogs'
     New-Item -ItemType Directory -Path $LogDir | Out-Null
+    Set-TestOwner $LogDir $me
+    Check 'fixture: the user log folder is owned by the current user' ((Get-TestOwner $LogDir) -eq $me) (Get-TestOwner $LogDir)
     Open-KgLogFile
     Check 'setup.log is not opened in a folder owned by a non-administrator' ($null -eq $script:LogFile -and -not (Test-Path -LiteralPath (Join-Path $LogDir 'setup.log')))
     $InstallDir, $ConfigDir, $DataDir, $LogDir = $savedDirs
@@ -305,6 +336,26 @@ try {
     Check 'message line format' ((Format-KgMessageLine 'ConfigInvalid' @('C:\a|b', "x`r`ny")) -eq 'ConfigInvalid|C:\a/b|x  y')
     Check 'message line without arguments' ((Format-KgMessageLine 'ConfigValid' @()) -eq 'ConfigValid')
 
+    # Child processes get an explicit working folder, whatever the current folder of this process is. (Inno Setup's
+    # Exec with an empty folder left the helper with a current folder that CreateProcess rejected with ERROR_DIRECTORY;
+    # that state cannot be made here, because Windows does not let a process's current folder be deleted.)
+    $cwdTest = Join-Path $work 'cwd'
+    New-Item -ItemType Directory -Path $cwdTest | Out-Null
+    $savedCwd = [Environment]::CurrentDirectory
+    try {
+        [Environment]::CurrentDirectory = $cwdTest
+        $r = Invoke-KgProcess -File (Join-Path $env:SystemRoot 'System32\cmd.exe') -Arguments @('/d', '/c', 'cd') -Quiet
+        Check 'a child process runs in the system folder, not in the current folder' ($r.ExitCode -eq 0 -and $r.Output -eq [Environment]::SystemDirectory) $r.Output
+    }
+    finally { [Environment]::CurrentDirectory = $savedCwd }
+    $missing = Join-Path $work 'no-such-program.exe'
+    $logged = $script:LogBuffer.Count
+    $message = ''
+    try { Invoke-KgProcess -File $missing -Arguments @('--secret-looking-argument') -Quiet | Out-Null } catch { $message = $_.Exception.Message }
+    $newLog = ($script:LogBuffer.ToArray() | Select-Object -Skip $logged) -join "`n"
+    Check 'a program that cannot be started is reported with its file name and working folder' ($message -like "*$missing*" -and $message -like "*$([Environment]::SystemDirectory)*" -and $newLog -like "*$missing*") $message
+    Check 'the start failure does not show the arguments' ($message -notmatch 'secret-looking' -and $newLog -notmatch 'secret-looking')
+
     # Actions that need no elevation when no KeysGateway service is installed.
     $engine = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Command pwsh).Source } else { Join-Path $PSHOME 'powershell.exe' }
     if (-not (Get-Service -Name 'KeysGateway' -ErrorAction SilentlyContinue)) {
@@ -312,6 +363,8 @@ try {
         & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Stop -LogDir $logDir -MessageFile (Join-Path $work 'm0.txt') | Out-Null
         Check 'a missing log folder is not created (no folder with an inherited ACL)' (-not (Test-Path -LiteralPath $logDir))
         New-Item -ItemType Directory -Path $logDir | Out-Null
+        Set-TestOwner $logDir $me
+        Check 'fixture: the log folder is owned by the current user' ((Get-TestOwner $logDir) -eq $me) (Get-TestOwner $logDir)
         $messages = Join-Path $work 'messages.txt'
         $argsFile = Join-Path $work 'init-args.txt'
         Set-Content -LiteralPath $argsFile -Value '--backend'
@@ -320,7 +373,7 @@ try {
         $bytes = [System.IO.File]::ReadAllBytes($messages)
         Check 'Stop without a service: exit 0, ServiceNotInstalled' ($code -eq 0 -and ([System.IO.File]::ReadAllText($messages)).Trim() -eq 'ServiceNotInstalled')
         Check 'the message file is UTF-8 with a BOM' ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-        # Unelevated, the folder is owned by the current user, not an administrator: setup.log must not be written there.
+        # The folder is owned by the current user, not an administrator: setup.log must not be written there.
         Check 'setup.log is not written into a log folder owned by a non-administrator' (-not (Test-Path -LiteralPath (Join-Path $logDir 'setup.log')))
         Check 'the init arguments file is deleted' (-not (Test-Path -LiteralPath $argsFile))
     }

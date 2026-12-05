@@ -236,7 +236,7 @@ jobs:
       - name: Test the installer scripts
         shell: pwsh
         run: |
-          ./setup/test/windows-installer-test.ps1 -UnitOnly -ArtifactsDir artifacts
+          ./setup/test/windows-installer-test.ps1 -UnitOnly -RequireAllArchitectures -ArtifactsDir artifacts
           if ($LASTEXITCODE -ne 0) { throw "Installer test failed with exit code $LASTEXITCODE." }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

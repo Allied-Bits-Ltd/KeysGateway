@@ -5,7 +5,9 @@
     -Packages windows first.
 .DESCRIPTION
     Part 1 (no elevation needed): the unit tests of kg-setup.ps1 with Windows PowerShell 5.1 and PowerShell 7, the
-    Windows PowerShell 5.1 parse check of kg-setup.ps1, and the installer files of both architectures.
+    Windows PowerShell 5.1 parse check of kg-setup.ps1, and the installer files of both architectures. The installer of
+    this computer's architecture must exist; a missing installer of the other architecture is reported as a note, unless
+    -RequireAllArchitectures is given.
     Part 2 (elevated only; the script refuses to run it otherwise) installs, upgrades and removes the real service on this
     computer, for the runtime identifier of this computer. It refuses to start when KeysGateway is already installed
     (service, uninstall entry, program or ProgramData folder). Scenarios, in order:
@@ -35,6 +37,9 @@
     The artifacts directory of the build under test. Default: <repository>/artifacts.
 .PARAMETER UnitOnly
     Only part 1 (no elevation needed).
+.PARAMETER RequireAllArchitectures
+    Fail part 1 when the installer of any architecture (win-x64, win-arm64) is missing, not only that of this computer.
+    Use it for a release build; without it, a build of one architecture (build.ps1 -Targets win-x64) passes part 1.
 .PARAMETER KeepWork
     Keep the work folder (logs of every installer run) for inspection.
 #>
@@ -42,6 +47,7 @@
 param(
     [string] $ArtifactsDir,
     [switch] $UnitOnly,
+    [switch] $RequireAllArchitectures,
     [switch] $KeepWork
 )
 Set-StrictMode -Version Latest
@@ -87,8 +93,12 @@ Check 'kg-setup.ps1 unit tests (Windows PowerShell 5.1)' ($LASTEXITCODE -eq 0)
 Check 'kg-setup.ps1 unit tests (PowerShell 7)' ($LASTEXITCODE -eq 0)
 foreach ($rid in 'win-x64', 'win-arm64') {
     $setup = Join-Path $ArtifactsDir 'packages' "KeysGateway-$version-$rid-setup.exe"
-    Check "$rid installer exists" (Test-Path -LiteralPath $setup)
-    if (-not (Test-Path -LiteralPath $setup)) { continue }
+    if (-not (Test-Path -LiteralPath $setup)) {
+        if ($RequireAllArchitectures -or $rid -eq $hostRid) { Check "$rid installer exists" $false $setup }
+        else { Write-Host "  note $rid installer not built ($setup); pass -RequireAllArchitectures to require it" }
+        continue
+    }
+    Check "$rid installer exists" $true
     $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
     Check "$rid installer version info is $version" ("$($info.ProductVersion)".Trim().TrimEnd([char] 0) -eq $version) "[$($info.ProductVersion)]"
     $manifest = Get-Content -LiteralPath (Join-Path $ArtifactsDir 'stage' $rid 'build-manifest.json') -Raw | ConvertFrom-Json

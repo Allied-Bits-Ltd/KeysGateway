@@ -512,9 +512,19 @@ function Invoke-KgProcess {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    # An explicit working folder. Otherwise the child inherits this process's current folder, which CreateProcess can
+    # reject (ERROR_DIRECTORY, "The directory name is invalid"): under Inno Setup that made every child fail. The system
+    # folder always exists and only administrators can write to it; every path the helper passes is absolute.
+    $info.WorkingDirectory = [Environment]::SystemDirectory
     if ($ChildEnvironment) { foreach ($key in $script:ChildEnvironment.Keys) { $info.EnvironmentVariables[$key] = $script:ChildEnvironment[$key] } }
     if (-not $Quiet) { Write-KgLog ("run: {0} {1}" -f $File, $info.Arguments) }
-    $process = [System.Diagnostics.Process]::Start($info)
+    try { $process = [System.Diagnostics.Process]::Start($info) }
+    catch {
+        # The file name and the working folder only: never the arguments.
+        $reason = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        Write-KgLog ("could not start {0} (working folder {1}): {2}" -f $File, $info.WorkingDirectory, $reason)
+        throw "Could not start '$File' (working folder '$($info.WorkingDirectory)'): $reason"
+    }
     $errorTask = $process.StandardError.ReadToEndAsync()
     $output = $process.StandardOutput.ReadToEnd()
     $process.WaitForExit()

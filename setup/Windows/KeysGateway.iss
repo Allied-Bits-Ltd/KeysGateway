@@ -309,7 +309,9 @@ begin
     ' -InstallDir ' + Q(ExpandConstant('{app}')) + ' -ConfigDir ' + Q(ConfigDir) + ' -LogDir ' + Q(LogDir) +
     ' -MessageFile ' + Q(MessageFile) + Params;
   Log('Running ' + PowerShell + ' ' + Command);
-  if not Exec(PowerShell, Command, '', SW_HIDE, ewWaitUntilTerminated, Result) then
+  { An explicit working folder: with '' the child inherits setup's current folder, which CreateProcess may reject
+    (ERROR_DIRECTORY), and then every program the helper starts fails. }
+  if not Exec(PowerShell, Command, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Result) then
   begin
     Log('kg-setup.ps1 could not be started: ' + SysErrorMessage(Result));
     Result := 2;
@@ -963,7 +965,7 @@ begin
   if StoppedBySetup and not FilesTouched then
   begin
     Log('No file was changed; starting the service that setup stopped.');
-    Exec(ExpandConstant('{sys}\sc.exe'), 'start KeysGateway', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start KeysGateway', ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code);
   end;
 end;
 

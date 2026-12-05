@@ -304,12 +304,13 @@ stages are signed. Without a signing command signing is skipped with a message (
 ## Tests
 
 ```powershell
-pwsh setup/test/windows-installer-test.ps1 [-UnitOnly] [-KeepWork]
+pwsh setup/test/windows-installer-test.ps1 [-UnitOnly] [-RequireAllArchitectures] [-KeepWork]
 ```
 
 Run the build with `-Packages windows` first. Without elevation (or with `-UnitOnly`) it runs the unit tests of
 `kg-setup.ps1` (`setup/test/kg-setup-unit-test.ps1`) in Windows PowerShell 5.1 and PowerShell 7 and checks the
-installer files. Run elevated, it also installs, upgrades (two more builds made with `-VersionOverride`), repairs and
+installer files: the installer of the host architecture must exist, and a missing one of the other architecture
+is a note unless `-RequireAllArchitectures` is given (the release workflow gives it). Run elevated, it also installs, upgrades (two more builds made with `-VersionOverride`), repairs and
 uninstalls the real service for the host architecture; it refuses to run when KeysGateway is already installed and
 removes everything it created at the end.
 
