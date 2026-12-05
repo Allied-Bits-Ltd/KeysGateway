@@ -34,6 +34,13 @@ public sealed class KmipConfiguration
     public int MaxConnections { get; set; } = 256;
 
     /// <summary>
+    /// Gets or sets how long, in seconds, a connection may wait for its next request before the gateway closes it
+    /// (default 120). 0 turns the idle timeout off. Clients that hold one connection open and do not reconnect before
+    /// a request, such as the MySQL KMIP keyring, need a value above their longest pause, or 0.
+    /// </summary>
+    public int IdleTimeoutSeconds { get; set; } = 120;
+
+    /// <summary>
     /// Gets or sets the revocation check of client certificates: <c>NoCheck</c> (default), <c>Online</c> (fetches CRLs or
     /// OCSP responses named in the certificates) or <c>Offline</c> (the operating system's cached CRLs only). With
     /// Online or Offline, a certificate whose status cannot be determined is refused. Removing or pinning the client

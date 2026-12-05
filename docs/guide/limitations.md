@@ -186,7 +186,6 @@ These values are not configurable in 1.0:
 | KMIP request size | 1 MiB |
 | KMIP handshakes in progress | 64 in total, 8 per source address |
 | KMIP handshake timeout | 10 seconds |
-| KMIP idle timeout | 120 seconds |
 | KMIP message read timeout | 30 seconds |
 | Vault request body | 1 MiB |
 | Locate results per request | 1,000 |

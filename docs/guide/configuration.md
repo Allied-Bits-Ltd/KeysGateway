@@ -394,6 +394,7 @@ The KMIP endpoint: TTLV over TLS 1.2 or 1.3 with mandatory client certificates.
 | `ClientRules` | list | empty | Map client certificates to namespaces and permissions. See [`Kmip:ClientRules`](#kmipclientrules). | yes |
 | `CredentialPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 pepper (at least 32 bytes) for client-rule credential hashes. Read only if a rule has a credential. | yes |
 | `MaxConnections` | integer | `256` | Maximum number of open KMIP connections, 1 to 100000. | no |
+| `IdleTimeoutSeconds` | integer | `120` | How long a connection may wait for its next request before the gateway closes it, 0 to 604800 (7 days). 0 turns the idle timeout off; `MaxConnections` still bounds the open connections. Clients that keep one connection open and do not reconnect before a request need a value above their longest pause, or 0. The MySQL KMIP keyring is such a client (see [clients.md](clients.md#percona-server-for-mysql)). | no |
 | `RevocationMode` | string | `NoCheck` | Revocation check of client certificates: `NoCheck`, `Online` (fetches the CRLs or OCSP responses named in the certificates) or `Offline` (the operating system's cached CRLs only). With `Online` or `Offline`, a certificate whose status cannot be determined is refused. | yes (new connections) |
 
 Client certificates are validated against `TrustedClientCaPaths` only; the operating system's trust store is not used.
@@ -405,11 +406,12 @@ Only the first certificate in `CertificatePath` is used, and there is no setting
 the server certificate directly from a CA that the clients trust, or check that the clients can build the chain.
 
 These limits are fixed and cannot be configured: at most 64 batch items per request, a 4 MiB response limit, 64 TLS
-handshakes in progress (8 per source address), a 10-second handshake timeout, a 120-second idle timeout and a
-30-second limit for reading one message.
+handshakes in progress (8 per source address), a 10-second handshake timeout and a 30-second limit for reading one
+message.
 
 Validation messages: "RevocationMode must be NoCheck, Online or Offline (got '...').", "Kmip:Port must be from 1 to
-65535 (got ...).", "Kmip:MaxConnections must be from 1 to 100000 (got ...).", "Kmip:Address: invalid address
+65535 (got ...).", "Kmip:MaxConnections must be from 1 to 100000 (got ...).", "Kmip:IdleTimeoutSeconds must be from 0 to 604800
+(got ...).", "Kmip:Address: invalid address
 '...'.", "Kmip: CertificatePath and CertificateKeyPath are required.", "Kmip: cannot load the certificate: ...",
 "Kmip:TrustedClientCaPaths: cannot load '...'", "Kmip:TrustedClientCaPaths: at least one client CA is required (client
 certificates are mandatory).", "Kmip: client-rule credentials need a base64 pepper of at least 32 bytes in '...'."
