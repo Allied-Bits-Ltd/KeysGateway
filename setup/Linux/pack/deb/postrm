@@ -1,0 +1,33 @@
+#!/bin/sh
+# keysgateway postrm: reloads systemd. Nothing under /etc/keysgateway or /var/lib/keysgateway is deleted, not even on
+# purge (the configuration, the token pepper and the data are not the package's files); purge says where they are.
+set -eu
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        dropin=/etc/systemd/system/keysgateway.service.d/data-dir.conf
+        echo "KeysGateway was removed. These were kept; delete them yourself when they are no longer needed:"
+        echo "  configuration, certificates and token pepper: /etc/keysgateway"
+        echo "  data: /var/lib/keysgateway"
+        if [ -f "$dropin" ]; then
+            sed -n 's/^ReadWritePaths=\(.*\)$/  data (custom directory): \1/p' "$dropin"
+            echo "  data-directory drop-in: $dropin"
+        fi
+        echo "  the system user and group keysgateway"
+        ;;
+    upgrade | failed-upgrade | abort-install | abort-upgrade | disappear)
+        ;;
+    *)
+        echo "keysgateway postrm: unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+exit 0

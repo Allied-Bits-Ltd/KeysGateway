@@ -1,0 +1,61 @@
+#!/bin/sh
+# keysgateway: runs the KeysGateway command line (/opt/keysgateway/KeysGateway.Server) with the configuration of the
+# installed service (/etc/keysgateway). The service itself is started by systemd (systemctl start keysgateway).
+#   keysgateway config validate | admin ... | token create | kmip-credential create ... | pepper create --out <file> | config init ...
+# Run as root and with the token pepper in place, the commands that need the pepper get its file
+# (/etc/keysgateway/secrets/token-pepper) as the service does; other users must name it themselves.
+set -eu
+
+server=/opt/keysgateway/KeysGateway.Server
+config=/etc/keysgateway
+pepper=/etc/keysgateway/secrets/token-pepper
+
+use_pepper=no
+if [ "$(id -u)" -eq 0 ] && [ -f "$pepper" ]; then
+    use_pepper=yes
+fi
+
+# The commands are recognized by their first words, so the host options go after them.
+case "${1-}" in
+    config)
+        if [ "${2-}" = validate ]; then
+            shift 2
+            if [ "$use_pepper" = yes ]; then
+                exec "$server" config validate --contentRoot "$config" \
+                    --KeysGateway:Vault:TokenPepperFile "$pepper" --KeysGateway:Kmip:CredentialPepperFile "$pepper" "$@"
+            fi
+            exec "$server" config validate --contentRoot "$config" "$@"
+        fi
+        # config init and help take no host options.
+        exec "$server" "$@"
+        ;;
+    admin)
+        shift
+        if [ "$use_pepper" = yes ]; then
+            exec "$server" admin --contentRoot "$config" \
+                --KeysGateway:Vault:TokenPepperFile "$pepper" --KeysGateway:Kmip:CredentialPepperFile "$pepper" "$@"
+        fi
+        exec "$server" admin --contentRoot "$config" "$@"
+        ;;
+    token | kmip-credential)
+        # Only when the user named neither a pepper file nor a pepper variable:
+        # "token create" and "kmip-credential create <user>".
+        words=2
+        [ "$1" = kmip-credential ] && words=3
+        if [ "${2-}" = create ] && [ $# -eq "$words" ] && [ "$use_pepper" = yes ]; then
+            exec "$server" "$@" --pepper-file "$pepper"
+        fi
+        exec "$server" "$@"
+        ;;
+    pepper)
+        exec "$server" "$@"
+        ;;
+    *)
+        # The server itself (normally started by systemd), with any host options given.
+        if [ "$use_pepper" = yes ]; then
+            exec "$server" --contentRoot "$config" \
+                --KeysGateway:Vault:TokenPepperFile "$pepper" --KeysGateway:Kmip:CredentialPepperFile "$pepper" "$@"
+        fi
+        exec "$server" --contentRoot "$config" "$@"
+        ;;
+esac

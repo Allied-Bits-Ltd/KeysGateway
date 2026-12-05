@@ -1,0 +1,19 @@
+Package: keysgateway
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6, libssl3t64 | libssl3 | libssl1.1, zlib1g
+Section: net
+Priority: optional
+Homepage: https://github.com/Allied-Bits-Ltd/KeysGateway
+Description: key-management gateway with a KMIP server and a Vault API
+ KeysGateway gives databases and applications a KMIP server and a
+ HashiCorp-Vault-compatible KV v2 API, and keeps the keys in cloud
+ key-management services (AWS KMS and Secrets Manager, Azure Key Vault)
+ or in local SQLite stores.
+ .
+ The package installs the self-contained server to /opt/keysgateway, the
+ systemd unit keysgateway.service (enabled, not started) and the command
+ keysgateway. Create the configuration in /etc/keysgateway (keysgateway
+ config init) before starting the service.

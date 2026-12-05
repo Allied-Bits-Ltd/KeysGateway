@@ -1,0 +1,21 @@
+#!/bin/sh
+# keysgateway prerm: stops and disables the service when the package is removed (not on an upgrade).
+set -eu
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop keysgateway.service || true
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable keysgateway.service || true
+        fi
+        ;;
+    upgrade | deconfigure | failed-upgrade)
+        ;;
+    *)
+        echo "keysgateway prerm: unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+exit 0

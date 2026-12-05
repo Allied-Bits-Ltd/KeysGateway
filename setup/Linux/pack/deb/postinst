@@ -1,0 +1,51 @@
+#!/bin/sh
+# keysgateway postinst: creates the directories, reloads systemd, enables the service on the first installation
+# (without starting it: there is no configuration yet) and restarts it on an upgrade only if it is running.
+set -eu
+
+# setup_dir <path> <owner> <group> <mode> <enforce>: creates a missing directory; with enforce=yes (first installation)
+# also sets owner and mode of an existing one. A symbolic link is refused.
+setup_dir() {
+    if [ -L "$1" ]; then
+        echo "keysgateway: $1 is a symbolic link; refusing to use it" >&2
+        exit 1
+    fi
+    if [ ! -d "$1" ]; then
+        install -d -o "$2" -g "$3" -m "$4" "$1"
+    elif [ "$5" = yes ]; then
+        chown "$2:$3" "$1"
+        chmod "$4" "$1"
+    fi
+}
+
+case "$1" in
+    configure)
+        first=no
+        [ -z "${2-}" ] && first=yes
+        setup_dir /etc/keysgateway root keysgateway 0750 "$first"
+        setup_dir /etc/keysgateway/secrets root root 0700 "$first"
+        setup_dir /etc/keysgateway/certs root keysgateway 0750 "$first"
+        setup_dir /var/lib/keysgateway keysgateway keysgateway 0700 "$first"
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        if [ "$first" = yes ]; then
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl enable keysgateway.service || echo "keysgateway: warning: could not enable keysgateway.service" >&2
+            fi
+            echo "KeysGateway is installed; keysgateway.service is enabled but not started."
+            echo "Create the configuration in /etc/keysgateway (keysgateway config init), then: systemctl start keysgateway"
+        elif [ -d /run/systemd/system ]; then
+            # Restarts the service only if it is running; a stopped or disabled service stays as it is.
+            systemctl try-restart keysgateway.service \
+                || echo "keysgateway: warning: the service did not restart; see: systemctl status keysgateway" >&2
+        fi
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure)
+        ;;
+    *)
+        echo "keysgateway postinst: unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+exit 0

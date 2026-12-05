@@ -1,0 +1,267 @@
+#Requires -Version 7.3
+<#
+.SYNOPSIS
+    Makes the Linux packages: keysgateway_<version>-1_<amd64|arm64>.deb and keysgateway-<version>-1.<x86_64|aarch64>.rpm.
+.DESCRIPTION
+    Called by setup/build.ps1 for -Packages linux. For each Linux runtime identifier the stage (<StageRoot>/<rid>),
+    setup/Linux/pack/ and the installer messages (setup/Localization) are bundled into a .tar.gz, which is unpacked and
+    packed by pack/pack.sh and checked by pack/validate.sh on a builder:
+      container  a container of the image built from setup/Linux/Dockerfile.builder, on the local Docker engine or the
+                 one of -DockerContext (the files are copied in and out with docker cp, so a remote engine works). The
+                 image packs every architecture. The Docker CLI is KEYSGATEWAY_DOCKER or docker from PATH.
+      remote     a build host per architecture over ssh -o BatchMode=yes (key authentication; scp). The host needs
+                 bash, tar, dpkg-deb and rpmbuild, optionally lintian, systemd-analyze and shellcheck; no root. The
+                 work directory (mktemp -d) is removed afterwards.
+    The packages are copied to -PackagesDir. Work files are in <ArtifactsDir>/work/linux.
+
+    Signing: when KEYSGATEWAY_SIGN_LINUX_CMD is set, it is called with one directory holding the packages; it must
+    sign every .rpm in place and write an ASCII-armored detached signature <file>.asc for every other file. The result
+    is verified on the builder against setup/keys/keysgateway-release.asc (rpm -K must say "digests signatures OK";
+    gpg --verify for every .asc) before the files go to -PackagesDir. Without the variable signing is skipped with a
+    message (an error with -RequireSigning). -SignChecksums signs and verifies <PackagesDir>/SHA256SUMS the same way
+    (SHA256SUMS.asc); build.ps1 calls it after writing the checksums.
+#>
+[CmdletBinding()]
+param(
+    [string] $StageRoot,
+    [Parameter(Mandatory)][string[]] $Rids,
+    [string] $Version,
+    [Parameter(Mandatory)][string] $PackagesDir,
+    [Parameter(Mandatory)][string] $ArtifactsDir,
+    [ValidateSet('container', 'remote')][string] $LinuxBuild = 'container',
+    [hashtable] $LinuxBuildHosts = @{},
+    [string] $DockerContext,
+    [switch] $RequireSigning,
+    [switch] $SkipSigning,
+    [switch] $SignChecksums
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:SshOptions = @('-o', 'BatchMode=yes')
+
+function Get-DockerCommand {
+    $docker = $env:KEYSGATEWAY_DOCKER
+    if ($docker) {
+        if (-not (Test-Path -LiteralPath $docker -PathType Leaf)) { throw "KEYSGATEWAY_DOCKER names '$docker', which does not exist." }
+        return $docker
+    }
+    $command = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $command) { throw 'The Docker CLI was not found (install it, put docker on PATH or set KEYSGATEWAY_DOCKER), or use -LinuxBuild remote.' }
+    return $command.Source
+}
+
+function Get-DockerArguments([string[]] $Arguments) {
+    if ($DockerContext) { return @('--context', $DockerContext) + $Arguments }
+    return $Arguments
+}
+
+function Get-BuilderImage {
+    # The image tag carries the Dockerfile's hash, so a changed Dockerfile gives a new image.
+    if ($script:BuilderImage) { return $script:BuilderImage }
+    $dockerfile = Join-Path $PSScriptRoot 'Dockerfile.builder'
+    $hash = (Get-FileHash -LiteralPath $dockerfile -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()
+    $image = "keysgateway-linux-builder:$hash"
+    $docker = Get-DockerCommand
+    & $docker @(Get-DockerArguments @('image', 'inspect', '--format', '{{.Id}}', $image)) *> $null
+    if ($LASTEXITCODE -ne 0) {
+        # The build context holds only the Dockerfile (the image needs no files from the repository).
+        $context = Join-Path $script:Work 'docker-context'
+        if (Test-Path -LiteralPath $context) { Remove-Item -LiteralPath $context -Recurse -Force }
+        New-Item -ItemType Directory -Path $context | Out-Null
+        Copy-Item -LiteralPath $dockerfile -Destination (Join-Path $context 'Dockerfile')
+        Invoke-KgNative -File $docker -Arguments (Get-DockerArguments @('build', '--pull', '-t', $image, $context))
+    }
+    $script:BuilderImage = $image
+    return $image
+}
+
+function Invoke-Builder {
+    <#
+        Runs kgpack/run.sh from the bundle on the builder of an architecture, in a directory where the bundle is
+        unpacked. When FetchTo is given, the files the script wrote to out/ are copied there. Throws on failure.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Arch,
+        [Parameter(Mandatory)][string] $Bundle,
+        [string] $FetchTo
+    )
+    if ($LinuxBuild -eq 'container') {
+        $docker = Get-DockerCommand
+        $image = Get-BuilderImage
+        $name = 'kgpack-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+        Invoke-KgNative -File $docker -Arguments (Get-DockerArguments @('create', '--name', $name, '--network', 'none', $image,
+                'bash', '-c', 'set -eu; tar -xzf /tmp/kgpack.tar.gz; bash kgpack/run.sh'))
+        try {
+            Invoke-KgNative -File $docker -Arguments (Get-DockerArguments @('cp', $Bundle, "${name}:/tmp/kgpack.tar.gz"))
+            Invoke-KgNative -File $docker -Arguments (Get-DockerArguments @('start', '--attach', $name))
+            if ($FetchTo) {
+                New-Item -ItemType Directory -Path $FetchTo -Force | Out-Null
+                Invoke-KgNative -File $docker -Arguments (Get-DockerArguments @('cp', "${name}:/home/builder/out/.", $FetchTo))
+            }
+        }
+        finally {
+            & $docker @(Get-DockerArguments @('rm', '-f', $name)) *> $null
+        }
+        return
+    }
+
+    $target = $LinuxBuildHosts[$Arch]
+    if (-not $target) { throw "-LinuxBuild remote needs a host for $Arch in -LinuxBuildHosts." }
+    if ($target -notmatch '^([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+$') { throw "'$target' is not a valid [user@]host." }
+    Write-Host "> ssh $target mktemp -d"
+    $remote = "$(& ssh @script:SshOptions $target 'mktemp -d')".Trim()
+    if ($LASTEXITCODE -ne 0 -or $remote -notmatch '^/[A-Za-z0-9._/-]+$') { throw "Could not create a work directory on $target ('$remote')." }
+    try {
+        Invoke-KgNative -File 'scp' -Arguments ($script:SshOptions + @('-q', $Bundle, "${target}:$remote/kgpack.tar.gz"))
+        Invoke-KgNative -File 'ssh' -Arguments ($script:SshOptions + @($target, "cd '$remote' && tar -xzf kgpack.tar.gz && bash kgpack/run.sh"))
+        if ($FetchTo) {
+            New-Item -ItemType Directory -Path $FetchTo -Force | Out-Null
+            $names = @(& ssh @script:SshOptions $target "cd '$remote/out' && ls -1")
+            if ($LASTEXITCODE -ne 0) { throw "Could not list the results on $target." }
+            foreach ($file in $names) {
+                if ($file -notmatch '^[A-Za-z0-9._~+-]+$') { throw "Unexpected result file name '$file' on $target." }
+                Invoke-KgNative -File 'scp' -Arguments ($script:SshOptions + @('-q', "${target}:$remote/out/$file", (Join-Path $FetchTo $file)))
+            }
+        }
+    }
+    finally {
+        Write-Host "> ssh $target rm -rf $remote"
+        & ssh @script:SshOptions $target "rm -rf -- '$remote'" 2>&1 | ForEach-Object { Write-Host "$_" }
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove $remote on $target." }
+    }
+}
+
+function New-Bundle {
+    # Writes <Directory>/kgpack/run.sh and the pack scripts, and tars <Directory>/kgpack. Returns the .tar.gz path.
+    param([string] $Directory, [string] $RunScript)
+    $root = Join-Path $Directory 'kgpack'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pack') -Destination (Join-Path $root 'pack') -Recurse -Force
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'pack') -Recurse -File) {
+        if ([System.IO.File]::ReadAllText($file.FullName).Contains("`r")) { throw "$($file.FullName) has CR line endings (setup/Linux needs LF)." }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $root 'run.sh'), "set -eu`n$RunScript`n", [System.Text.UTF8Encoding]::new($false))
+    $bundle = Join-Path $Directory 'kgpack.tar.gz'
+    New-KgTarGz -Source $root -Destination $bundle -RootName 'kgpack' -ExecutableNames @('KeysGateway.Server', 'createdump')
+    return $bundle
+}
+
+function Get-SigningCommand {
+    # The signing command, or $null when signing is skipped (with a message). Throws when -RequireSigning cannot be met.
+    if ($SkipSigning) {
+        Write-Host 'Linux packages are not signed (-SkipSigning).'
+        return $null
+    }
+    $command = $env:KEYSGATEWAY_SIGN_LINUX_CMD
+    if (-not $command) {
+        if ($RequireSigning) { throw 'KEYSGATEWAY_SIGN_LINUX_CMD is not set, and -RequireSigning needs signed Linux packages.' }
+        Write-Host 'Linux packages are not signed: KEYSGATEWAY_SIGN_LINUX_CMD is not set.'
+        return $null
+    }
+    $key = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..' 'keys' 'keysgateway-release.asc'))
+    if (-not (Test-Path -LiteralPath $key -PathType Leaf)) { throw "The release public key $key is missing; signatures cannot be verified." }
+    return $command
+}
+
+function Invoke-Signing {
+    # Signs the files in Directory with the signing command, then verifies every signature on the builder.
+    param([string] $Command, [string] $Directory, [string] $Arch)
+    $before = @(Get-ChildItem -LiteralPath $Directory -File | ForEach-Object { $_.Name })
+    Write-Host "> KEYSGATEWAY_SIGN_LINUX_CMD $Directory"
+    $global:LASTEXITCODE = 0
+    & $Command $Directory 2>&1 | ForEach-Object { Write-Host "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "The Linux signing command failed (exit code $LASTEXITCODE)." }
+    foreach ($name in $before) {
+        if ($name -notlike '*.rpm' -and -not (Test-Path -LiteralPath (Join-Path $Directory "$name.asc"))) {
+            throw "The signing command wrote no $name.asc."
+        }
+    }
+    $bundleDir = Join-Path $script:Work ('verify-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $signed = Join-Path $bundleDir 'kgpack' 'signed'
+    New-Item -ItemType Directory -Path $signed -Force | Out-Null
+    Copy-Item -Path (Join-Path $Directory '*') -Destination $signed
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..' 'keys' 'keysgateway-release.asc') -Destination (Join-Path $bundleDir 'kgpack' 'release-key.asc')
+    $bundle = New-Bundle -Directory $bundleDir -RunScript 'bash kgpack/pack/verify-signatures.sh kgpack/signed kgpack/release-key.asc'
+    Invoke-Builder -Arch $Arch -Bundle $bundle
+    Remove-Item -LiteralPath $bundleDir -Recurse -Force
+}
+
+try {
+    Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot '..' 'Localization' 'SetupMessages.psm1') -Force
+    $script:BuilderImage = $null
+    $script:Work = Join-Path ([System.IO.Path]::GetFullPath($ArtifactsDir)) 'work' 'linux'
+    $packagesFull = [System.IO.Path]::GetFullPath($PackagesDir)
+    New-Item -ItemType Directory -Path $script:Work, $packagesFull -Force | Out-Null
+    foreach ($rid in $Rids) {
+        if ($rid -notin 'linux-x64', 'linux-arm64') { throw "'$rid' is not a Linux runtime identifier." }
+    }
+    if ($DockerContext -and $DockerContext -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') { throw "'$DockerContext' is not a valid Docker context name." }
+    $firstArch = $Rids[0].Split('-')[1]
+
+    if ($SignChecksums) {
+        $command = Get-SigningCommand
+        if ($command) {
+            $sums = Join-Path $packagesFull 'SHA256SUMS'
+            if (-not (Test-Path -LiteralPath $sums)) { throw "$sums does not exist." }
+            $signDir = Join-Path $script:Work 'sign-checksums'
+            if (Test-Path -LiteralPath $signDir) { Remove-Item -LiteralPath $signDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $signDir | Out-Null
+            Copy-Item -LiteralPath $sums -Destination $signDir
+            Invoke-Signing -Command $command -Directory $signDir -Arch $firstArch
+            Copy-Item -LiteralPath (Join-Path $signDir 'SHA256SUMS.asc') -Destination $packagesFull -Force
+            Write-Host "Signed: $(Join-Path $packagesFull 'SHA256SUMS.asc')"
+        }
+        exit 0
+    }
+
+    if (-not $StageRoot -or -not $Version) { throw '-StageRoot and -Version are required.' }
+    Assert-KgVersionText $Version
+    if ($Version -match '-.*-') { throw "The version '$Version' has more than one '-'; Linux package versions allow one suffix (1.2.0-rc.1)." }
+    $packageVersion = $Version.Replace('-', '~')
+    $made = [System.Collections.Generic.List[string]]::new()
+    foreach ($rid in $Rids) {
+        $arch = $rid.Split('-')[1]
+        Write-Host "=== Linux packages for $rid ($LinuxBuild)"
+        $stage = Join-Path $StageRoot $rid
+        Assert-KgStage -Stage $stage -Rid $rid -Version $Version
+
+        $ridWork = Join-Path $script:Work $rid
+        if (Test-Path -LiteralPath $ridWork) { Remove-Item -LiteralPath $ridWork -Recurse -Force }
+        $root = Join-Path $ridWork 'kgpack'
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        Copy-Item -LiteralPath $stage -Destination (Join-Path $root 'stage') -Recurse
+        [void] (Export-ShellMessages -OutDir $root)
+        $bundle = New-Bundle -Directory $ridWork -RunScript (
+            "bash kgpack/pack/pack.sh kgpack/stage '$Version' '$arch' out kgpack/messages`nbash kgpack/pack/validate.sh out")
+        $results = Join-Path $ridWork 'out'
+        Invoke-Builder -Arch $arch -Bundle $bundle -FetchTo $results
+        Remove-Item -LiteralPath $bundle, $root -Recurse -Force
+
+        $debArch = if ($arch -eq 'x64') { 'amd64' } else { 'arm64' }
+        $rpmArch = if ($arch -eq 'x64') { 'x86_64' } else { 'aarch64' }
+        foreach ($name in "keysgateway_$packageVersion-1_$debArch.deb", "keysgateway-$packageVersion-1.$rpmArch.rpm") {
+            if (-not (Test-Path -LiteralPath (Join-Path $results $name))) { throw "The builder did not return $name." }
+            $made.Add((Join-Path $results $name))
+        }
+    }
+
+    $command = Get-SigningCommand
+    if ($command) {
+        $signDir = Join-Path $script:Work 'sign'
+        if (Test-Path -LiteralPath $signDir) { Remove-Item -LiteralPath $signDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $signDir | Out-Null
+        foreach ($file in $made) { Copy-Item -LiteralPath $file -Destination $signDir }
+        Invoke-Signing -Command $command -Directory $signDir -Arch $firstArch
+        $made = @(Get-ChildItem -LiteralPath $signDir -File | ForEach-Object { $_.FullName })
+    }
+    foreach ($file in $made) {
+        Copy-Item -LiteralPath $file -Destination $packagesFull -Force
+        Write-Host "Package: $(Join-Path $packagesFull (Split-Path -Leaf $file))"
+    }
+}
+catch {
+    Write-Host "LINUX PACKAGING FAILED: $($_.Exception.Message)"
+    exit 1
+}
+exit 0

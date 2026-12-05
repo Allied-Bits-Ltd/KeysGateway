@@ -1,0 +1,42 @@
+[Unit]
+Description=KeysGateway key-management gateway (KMIP and Vault API)
+Documentation=file:///usr/share/doc/keysgateway/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=keysgateway
+Group=keysgateway
+# The token pepper reaches the service as a credential (systemd 248 or later): %d is the credentials directory,
+# readable only by the service. Both pepper settings are set; they are independent.
+ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=%d/token-pepper --KeysGateway:Kmip:CredentialPepperFile=%d/token-pepper
+LoadCredential=token-pepper:/etc/keysgateway/secrets/token-pepper
+WorkingDirectory=/var/lib/keysgateway
+StateDirectory=keysgateway
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=10
+# Exit code 1 is an invalid configuration: restarting does not help.
+RestartPreventExitStatus=1
+
+# Hardening. Each option is verified with the running service by the package tests
+# (NoNewPrivileges, ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, CapabilityBoundingSet,
+# RestrictAddressFamilies, LockPersonality, ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs).
+# A data directory other than /var/lib/keysgateway is added by the drop-in
+# /etc/systemd/system/keysgateway.service.d/data-dir.conf (ReadWritePaths=<directory>).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/keysgateway
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+
+[Install]
+WantedBy=multi-user.target

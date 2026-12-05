@@ -11,7 +11,8 @@ build them.
 - Optional, Windows only: a code-signing command (see Signing).
 - For `-Packages windows`: Inno Setup 6.3 or later (`ISCC.exe`; see The Windows installer).
 - Optional: Docker, for the Linux container run test (`xcopy-test.ps1 -DockerContext <name>`) and for the Linux
-  packages that later steps add.
+  packages built in a container (see The Linux packages).
+- For `-Packages linux -LinuxBuild remote`: OpenSSH (`ssh`, `scp`) with key authentication to the build hosts.
 
 ## Running the build
 
@@ -22,9 +23,9 @@ pwsh setup/build.ps1 -Targets all -Packages xcopy
 | Parameter | Meaning |
 | --- | --- |
 | `-Targets` | `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64` (comma separated), or `all`, `windows`, `linux`. Default `all`. |
-| `-Packages` | `xcopy`, `windows`, `linux` (comma separated) or `all`. Default `xcopy`. `windows` makes the Inno Setup installers (`setup/Windows/make-setup-windows.ps1`); `linux` calls `setup/Linux/make-packages-linux.ps1` and stops with a "not implemented yet" error until it exists. |
+| `-Packages` | `xcopy`, `windows`, `linux` (comma separated) or `all`. Default `xcopy`. `windows` makes the Inno Setup installers (`setup/Windows/make-setup-windows.ps1`); `linux` makes the `.deb` and `.rpm` packages (`setup/Linux/make-packages-linux.ps1`). |
 | `-SkipPublish` | Reuse `artifacts/publish/<rid>` from an earlier run. |
-| `-RequireSigning` | Fail when no signing command is configured. Without it that only skips signing (the build reports UNSIGNED). A configured command that fails always fails the build. |
+| `-RequireSigning` | Fail when no signing command is configured (the Windows one, and with `-Packages linux` also the Linux one). Without it that only skips signing (the build reports UNSIGNED). A configured command that fails always fails the build. |
 | `-SkipSigning` | Do not sign (local builds). |
 | `-LinuxBuild`, `-LinuxBuildHosts`, `-DockerContext` | Validated here and passed to the Linux packager: `container` or `remote`, the build host per architecture (`@{ x64 = 'user@host'; arm64 = 'user@host' }` or `'x64=user@host,arm64=user@host'`), and the Docker context for container builds. |
 | `-VersionOverride` | Test only: builds with another version, to make a "newer" build for upgrade tests. Release builds always use `<Version>` in `Directory.Build.props`. |
@@ -39,8 +40,8 @@ The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. A 
 ```
 artifacts/publish/<rid>/    raw publish output (self-contained, not single-file, not trimmed, no .pdb)
 artifacts/stage/<rid>/      cleaned and signed stage; every package is made from it
-artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), and SHA256SUMS;
-                            emptied at the start of every build, so it holds exactly the packages of the last run
+artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), the installers
+                            (setup.exe, .deb, .rpm) requested, and SHA256SUMS; emptied at the start of every build, so it holds exactly the packages of the last run
 artifacts/logs/             build logs
 ```
 
@@ -118,6 +119,58 @@ changes an administrator made to those are lost. A repair after the service was 
 (stopped, because it was not running before) and, for an evaluation configuration, generates a new development key,
 so existing evaluation data does not open any more.
 
+### The Linux packages
+
+`keysgateway_<version>-1_<amd64|arm64>.deb` and `keysgateway-<version>-1.<x86_64|aarch64>.rpm` (a version suffix
+becomes a tilde: `1.2.0-rc.1` gives `1.2.0~rc.1`, so that a pre-release sorts before the release). They need glibc,
+OpenSSL 3 or 1.1 and zlib (deb `Depends: libc6, libssl3t64 | libssl3 | libssl1.1, zlib1g`; rpm `Requires: glibc,
+openssl-libs, zlib`, no automatic dependencies) and systemd 248 or later (`LoadCredential=` with `%d`): for example
+Debian 12, Ubuntu 22.04, RHEL 9 or later.
+
+| Path | Contents |
+| --- | --- |
+| `/opt/keysgateway/` | the stage (binaries and `build-manifest.json`), root 0755/0644 |
+| `/usr/bin/keysgateway` | wrapper: runs the command line with `--contentRoot /etc/keysgateway` after the command words (`config validate`, `admin`); run as root with `/etc/keysgateway/secrets/token-pepper` present it also passes that pepper file (to `config validate`, `admin`, `token create`, `kmip-credential create <user>`) |
+| `/usr/lib/systemd/system/keysgateway.service` | the unit (`Type=notify`, user `keysgateway`, pepper through `LoadCredential=`, hardening) |
+| `/usr/share/doc/keysgateway/` | `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, `copyright` (deb: `changelog.Debian.gz`) |
+| `/usr/share/keysgateway/messages/` | the installer messages (`<lang>.msg`) for `install.sh` |
+
+The maintainer scripts create the system user and group `keysgateway` and the directories `/etc/keysgateway`
+(root:keysgateway 0750), `/etc/keysgateway/secrets` (root 0700), `/etc/keysgateway/certs` (root:keysgateway 0750)
+and `/var/lib/keysgateway` (keysgateway 0700); on a first installation they also correct the owner and mode of
+existing ones. A first installation enables the service but does not start it (there is no configuration yet); an
+upgrade restarts it only if it is running (`try-restart`), so a stopped or disabled service stays so; removal stops and
+disables it. Nothing under `/etc/keysgateway` or `/var/lib/keysgateway` belongs to the package: upgrades never touch
+them and removal or purge keeps them (and prints where they are), as well as the user and the data-directory drop-in
+`/etc/systemd/system/keysgateway.service.d/data-dir.conf`.
+
+How the packages are made: for each architecture the stage, `setup/Linux/pack/` and the installer messages are bundled
+into a `.tar.gz` and unpacked on a builder, where `pack/pack.sh` makes both packages (`dpkg-deb --root-owner-group -Zxz`,
+`rpmbuild -bb --target`; no root needed) and `pack/validate.sh` checks them: contents and denied files, owners
+(root) and modes (directories 0755, nothing world-writable), control data and dependencies, `sh -n` and (if installed)
+`shellcheck` of the maintainer scripts and the wrapper, `lintian` (accepted tags with reasons in
+`pack/lintian-accepted-tags`), and `systemd-analyze verify` of the unit. The builder is chosen with `-LinuxBuild`:
+
+- `container` (default): the image built from `setup/Linux/Dockerfile.builder` (`ubuntu:24.04` with dpkg-dev, rpm,
+  lintian, systemd, shellcheck; tagged with the Dockerfile's hash and built on first use). One container per
+  architecture, without network, as an unprivileged user; the bundle and the results are copied with `docker cp`, so
+  `-DockerContext <name>` may name a remote engine. The image packs both architectures (no emulation needed). The
+  Docker CLI is `KEYSGATEWAY_DOCKER` or `docker` from `PATH`.
+- `remote`: `-LinuxBuildHosts @{ x64 = 'user@host'; arm64 = 'user@host' }`, reached with `ssh`/`scp -o BatchMode=yes`
+  (key authentication). Each host needs bash, tar, dpkg-deb and rpmbuild; lintian, systemd-analyze and shellcheck are
+  used when installed (validate.sh prints `SKIPPED` otherwise). The work directory (`mktemp -d`) is removed afterwards.
+
+The work files are in `artifacts/work/linux/`. Example: `pwsh setup/build.ps1 -Targets linux -Packages linux
+-DockerContext <name>`.
+
+Signing: `KEYSGATEWAY_SIGN_LINUX_CMD` names a command (not part of this repository) that is called with one directory
+and must sign every `.rpm` in it in place and write an ASCII-armored detached signature `<file>.asc` for every other
+file. It is called for the packages (giving signed `.rpm` and `.deb.asc`) and, after `SHA256SUMS` is written, for
+the checksums (`SHA256SUMS.asc`). Each time the result is verified on the builder against
+`setup/keys/keysgateway-release.asc` (`pack/verify-signatures.sh`: `rpm -K` must report `digests signatures OK`,
+`gpg --verify` for every `.asc`) before it goes to `artifacts/packages/`. Without the variable signing is skipped with
+a message and the build reports the Linux packages as UNSIGNED; with `-RequireSigning` it is an error.
+
 ## Signing
 
 `setup/sign.ps1 -Files <paths> [-Require]` signs with a command that is not part of this repository. The command is
@@ -172,7 +225,8 @@ review by a native speaker.
 The Windows and Linux packagers are separate scripts that `build.ps1` calls when requested and when they exist:
 
 - `setup/Windows/make-setup-windows.ps1 -StageRoot <dir> -Rids <win rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> [-InnoSetupPath <path>]`
-- `setup/Linux/make-packages-linux.ps1 -StageRoot <dir> -Rids <linux rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> -LinuxBuild <container|remote> [-LinuxBuildHosts <hashtable>] [-DockerContext <name>]`
+- `setup/Linux/make-packages-linux.ps1 -StageRoot <dir> -Rids <linux rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> -LinuxBuild <container|remote> [-LinuxBuildHosts <hashtable>] [-DockerContext <name>] [-RequireSigning] [-SkipSigning]`
+  (and, after the checksums are written, `-SignChecksums` with the same builder parameters)
 
 `<StageRoot>/<rid>` is the stage of each runtime identifier. `SHA256SUMS` is rewritten afterwards over everything in
 the packages directory.

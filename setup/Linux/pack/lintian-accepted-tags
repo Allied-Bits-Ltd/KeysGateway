@@ -1,0 +1,17 @@
+# lintian tags accepted for the keysgateway .deb (validate.sh passes this file to --suppress-tags-from-file).
+# The package is a self-contained third-party package, not a Debian archive package.
+#
+# The binaries are installed to /opt/keysgateway by design (one fixed location for .deb and .rpm).
+dir-or-file-in-opt
+# The self-contained .NET runtime brings its own native libraries (zlib-ng in libSystem.IO.Compression.Native.so).
+embedded-library
+# The prebuilt native libraries are shipped as published; the packages do not strip binaries.
+unstripped-binary-or-object
+# The changelog is generated per release; there is no Debian bug to close.
+initial-upload-closes-no-bugs
+# The maintainer scripts call systemctl directly (no debhelper), the same way as the rpm scriptlets.
+maintainer-script-calls-systemctl
+# keysgateway has no manual page; "keysgateway config help" and the guide document it.
+no-manual-page
+# The upstream copyright notice (LICENSE.md) carries no year.
+copyright-without-copyright-notice

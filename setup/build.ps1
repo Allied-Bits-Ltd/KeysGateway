@@ -16,12 +16,14 @@
     Runtime identifiers (win-x64, win-arm64, linux-x64, linux-arm64) separated by commas, or all, windows, linux. Default: all.
 .PARAMETER Packages
     xcopy, windows, linux (comma separated) or all. Default: xcopy. 'windows' calls setup/Windows/make-setup-windows.ps1
-    (Inno Setup installers); 'linux' calls setup/Linux/make-packages-linux.ps1 and fails until that script exists.
+    (Inno Setup installers); 'linux' calls setup/Linux/make-packages-linux.ps1 (.deb and .rpm).
 .PARAMETER SkipPublish
     Reuse artifacts/publish/<rid> from an earlier run.
 .PARAMETER RequireSigning
     Fail the build when no signing command is configured (without this switch that only skips signing, and the build
     reports UNSIGNED). A configured command that fails always fails the build; use -SkipSigning to build unsigned.
+    Applies to the Windows binaries (KEYSGATEWAY_SIGN_PE_CMD) and, with -Packages linux, to the Linux packages and
+    SHA256SUMS (KEYSGATEWAY_SIGN_LINUX_CMD).
 .PARAMETER SkipSigning
     Do not sign (for local builds when the signing command is configured but unusable, for example without the token).
 .PARAMETER LinuxBuild
@@ -111,6 +113,9 @@ try {
         Test-InnoLanguageFiles -InnoDirectory (Split-Path -Parent $iscc)
     }
     if ($SkipSigning -and $RequireSigning) { throw '-SkipSigning and -RequireSigning exclude each other.' }
+    if ($RequireSigning -and $kinds.Contains('linux') -and -not $env:KEYSGATEWAY_SIGN_LINUX_CMD) {
+        throw '-RequireSigning with -Packages linux needs KEYSGATEWAY_SIGN_LINUX_CMD (the Linux signing command).'
+    }
 
     if ($LinuxBuild -notin 'container', 'remote') { throw "Unknown -LinuxBuild '$LinuxBuild'. Use container or remote." }
     if ($DockerContext -and $DockerContext -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
@@ -221,9 +226,13 @@ try {
         $linuxArguments = @{ StageRoot = $stageRoot; Rids = $linuxRids; Version = $version; PackagesDir = $packagesDir; ArtifactsDir = $ArtifactsDir; LinuxBuild = $LinuxBuild }
         if ($hosts.Count -gt 0) { $linuxArguments['LinuxBuildHosts'] = $hosts }
         if ($DockerContext) { $linuxArguments['DockerContext'] = $DockerContext }
+        if ($RequireSigning) { $linuxArguments['RequireSigning'] = $true }
+        if ($SkipSigning) { $linuxArguments['SkipSigning'] = $true }
         $global:LASTEXITCODE = 0
         & $linuxPackager @linuxArguments
         if ($LASTEXITCODE -ne 0) { throw "The Linux packager failed (exit code $LASTEXITCODE)." }
+        # The packager signs only when KEYSGATEWAY_SIGN_LINUX_CMD is set (and fails if signing fails).
+        if ($SkipSigning -or -not $env:KEYSGATEWAY_SIGN_LINUX_CMD) { $unsigned.Add('Linux packages') }
     }
 
     # --- Checksums of everything in the packages directory.
@@ -231,6 +240,15 @@ try {
         '{0}  {1}' -f (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $file.Name
     }
     [System.IO.File]::WriteAllText((Join-Path $packagesDir 'SHA256SUMS'), (($sums -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+    # With Linux packages, the Linux signing command also signs the checksums (SHA256SUMS.asc).
+    if ($kinds.Contains('linux') -and -not $SkipSigning -and $env:KEYSGATEWAY_SIGN_LINUX_CMD) {
+        $checksumArguments = @{ Rids = $linuxRids; PackagesDir = $packagesDir; ArtifactsDir = $ArtifactsDir; LinuxBuild = $LinuxBuild; SignChecksums = $true }
+        if ($hosts.Count -gt 0) { $checksumArguments['LinuxBuildHosts'] = $hosts }
+        if ($DockerContext) { $checksumArguments['DockerContext'] = $DockerContext }
+        $global:LASTEXITCODE = 0
+        & $linuxPackager @checksumArguments
+        if ($LASTEXITCODE -ne 0) { throw "Signing SHA256SUMS failed (exit code $LASTEXITCODE)." }
+    }
 
     if ($unsigned.Count -gt 0) {
         Write-Host "BUILD SUCCEEDED (UNSIGNED): $version; not signed: $($unsigned -join ', ')"
