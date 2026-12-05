@@ -4,7 +4,8 @@
     Signs Windows binaries with a private signing command and verifies the result.
 .DESCRIPTION
     The signing command is not part of this repository (it needs a hardware token and holds the credentials). It is
-    named by the environment variable KEYSGATEWAY_SIGN_PE_CMD (default C:\Tools\sign_pe.cmd) and is called once per
+    named by the environment variable KEYSGATEWAY_SIGN_PE_CMD (default C:\Tools\sign_pe.cmd; a variable that names a
+    missing file is an error, a missing default means no signing command) and is called once per
     file with the file path as its only argument. Its output is discarded, because it may contain secrets; only the
     exit code counts. Each file gets up to 5 attempts. A file counts as signed only when Get-AuthenticodeSignature
     reports Valid, the signer's subject has O=Allied Bits Ltd., and the signature carries a timestamp.
@@ -78,9 +79,15 @@ function Invoke-SignFile {
 }
 
 function Get-SigningCommand {
+    # The signing command, or $null when none is configured. A KEYSGATEWAY_SIGN_PE_CMD that names a missing file is an
+    # error (a typing mistake must not silently give unsigned files); only the default may be absent.
     $command = $env:KEYSGATEWAY_SIGN_PE_CMD
-    if ([string]::IsNullOrWhiteSpace($command) -and $IsWindows) { $command = 'C:\Tools\sign_pe.cmd' }
-    if ([string]::IsNullOrWhiteSpace($command) -or -not (Test-Path -LiteralPath $command -PathType Leaf)) { return $null }
+    if (-not [string]::IsNullOrWhiteSpace($command)) {
+        if (-not (Test-Path -LiteralPath $command -PathType Leaf)) { throw "KEYSGATEWAY_SIGN_PE_CMD names '$command', which does not exist." }
+        return $command
+    }
+    $command = 'C:\Tools\sign_pe.cmd'
+    if (-not $IsWindows -or -not (Test-Path -LiteralPath $command -PathType Leaf)) { return $null }
     return $command
 }
 
@@ -158,7 +165,11 @@ function Invoke-SelfTest {
         # Configuration handling.
         $saved = $env:KEYSGATEWAY_SIGN_PE_CMD
         $env:KEYSGATEWAY_SIGN_PE_CMD = Join-Path $work 'missing-command'
-        Check 'missing command means not configured' ($null -eq (Get-SigningCommand))
+        $message = try { [void] (Get-SigningCommand); '' } catch { $_.Exception.Message }
+        Check 'a set KEYSGATEWAY_SIGN_PE_CMD that names a missing file is an error' ($message -match 'missing-command.*does not exist')
+        $env:KEYSGATEWAY_SIGN_PE_CMD = ''
+        $expected = if ($IsWindows -and (Test-Path -LiteralPath 'C:\Tools\sign_pe.cmd' -PathType Leaf)) { 'C:\Tools\sign_pe.cmd' } else { $null }
+        Check 'an unset KEYSGATEWAY_SIGN_PE_CMD uses the default only when it exists' ((Get-SigningCommand) -eq $expected)
         $env:KEYSGATEWAY_SIGN_PE_CMD = $standIn
         Check 'configured command is found' ((Get-SigningCommand) -eq $standIn)
         $env:KEYSGATEWAY_SIGN_PE_CMD = $saved
