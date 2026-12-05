@@ -31,4 +31,10 @@ public sealed record AwsSecretsManagerStoreOptions
 
     /// <summary>Gets the maximum number of SDK-level retries per request. Defaults to 2.</summary>
     public int MaxErrorRetry { get; init; } = 2;
+
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material, secret values or credentials.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
 }

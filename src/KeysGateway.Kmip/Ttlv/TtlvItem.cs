@@ -387,8 +387,8 @@ public sealed class TtlvItem
         return total;
     }
 
-    private InvalidOperationException WrongType(TtlvType expected)
-        => new(KmipMessages.TtlvItemWrongType.Filled(Tag.ToString(), Type.ToString(), expected.ToString()));
+    private TtlvWrongTypeException WrongType(TtlvType expected)
+        => new(KmipMessages.TtlvItemWrongType.Filled(Tag.ToString(), Type.ToString(), expected.ToString()), Tag, Type, expected);
 
     private void Append(StringBuilder sb, int indent)
     {

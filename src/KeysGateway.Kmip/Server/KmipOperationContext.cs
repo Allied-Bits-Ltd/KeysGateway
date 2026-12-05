@@ -6,6 +6,9 @@ using KeysGateway.Kmip.Protocol;
 using KeysGateway.Kmip.Translations;
 using KeysGateway.Localization;
 
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -30,6 +33,9 @@ public sealed class KmipOperationContext
 
     /// <summary>Gets the operations the engine supports (for Query).</summary>
     public IReadOnlyCollection<KmipOperation> SupportedOperations { get; init; } = [];
+
+    /// <summary>Gets the logger for the decisions of the operation handlers (the engine's logger).</summary>
+    public ILogger Logger { get; init; } = NullLogger.Instance;
 
     /// <summary>Gets or sets the ID Placeholder: the Unique Identifier produced by the previous batch item.</summary>
     public string? IdPlaceholder { get; set; }

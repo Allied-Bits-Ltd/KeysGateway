@@ -18,6 +18,12 @@ public sealed class InMemoryMetadataStore : IMetadataStore
     private readonly Lock sync = new();
     private readonly Dictionary<string, SortedDictionary<string, StoredDocument>> partitions = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material or secret values.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
     /// <inheritdoc/>
     public MetadataStoreCapabilities Capabilities => StoreCapabilities;
 
@@ -32,10 +38,12 @@ public sealed class InMemoryMetadataStore : IMetadataStore
             SortedDictionary<string, StoredDocument> partition = GetPartition(key.Partition, create: true)!;
             if (!partition.TryAdd(key.Key, stored))
             {
+                Logger.LogInMemoryMetadataOperation(nameof(TryInsertAsync), key.Key, key.Partition.Namespace.Value, "exists");
                 return Task.FromResult<ETag?>(null);
             }
         }
 
+        Logger.LogInMemoryMetadataOperation(nameof(TryInsertAsync), key.Key, key.Partition.Namespace.Value, "inserted");
         return Task.FromResult<ETag?>(new ETag(1));
     }
 
@@ -49,10 +57,12 @@ public sealed class InMemoryMetadataStore : IMetadataStore
             SortedDictionary<string, StoredDocument>? partition = GetPartition(key.Partition, create: false);
             if (partition is null || !partition.TryGetValue(key.Key, out stored))
             {
+                Logger.LogInMemoryMetadataOperation(nameof(GetAsync), key.Key, key.Partition.Namespace.Value, "absent");
                 return Task.FromResult<MetaEntry?>(null);
             }
         }
 
+        Logger.LogInMemoryMetadataOperation(nameof(GetAsync), key.Key, key.Partition.Namespace.Value, "found");
         return Task.FromResult<MetaEntry?>(stored.ToEntry(key));
     }
 
@@ -68,12 +78,14 @@ public sealed class InMemoryMetadataStore : IMetadataStore
             SortedDictionary<string, StoredDocument>? partition = GetPartition(key.Partition, create: false);
             if (partition is null || !partition.TryGetValue(key.Key, out StoredDocument? current) || current.Version != expected.Version)
             {
+                Logger.LogInMemoryMetadataOperation(nameof(TryReplaceAsync), key.Key, key.Partition.Namespace.Value, "precondition-failed");
                 return Task.FromResult<ETag?>(null);
             }
 
             partition[key.Key] = replacement;
         }
 
+        Logger.LogInMemoryMetadataOperation(nameof(TryReplaceAsync), key.Key, key.Partition.Namespace.Value, "replaced");
         return Task.FromResult<ETag?>(new ETag(newVersion));
     }
 
@@ -124,6 +136,7 @@ public sealed class InMemoryMetadataStore : IMetadataStore
             }
         }
 
+        Logger.LogInMemoryMetadataQuery(partition.Namespace.Value, filter.KeyPrefix, filter.IndexEquals.Count, page.AfterKey ?? "-", matches.Count);
         foreach (KeyValuePair<string, StoredDocument> match in matches)
         {
             cancellationToken.ThrowIfCancellationRequested();

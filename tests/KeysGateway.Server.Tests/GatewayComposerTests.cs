@@ -4,6 +4,8 @@ using System.Security.Cryptography.X509Certificates;
 using KeysGateway.Server.Configuration;
 using KeysGateway.TestUtilities;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Server.Tests;
 
 public sealed class GatewayComposerTests : IDisposable
@@ -318,6 +320,55 @@ public sealed class GatewayComposerTests : IDisposable
             () => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false));
         Assert.Contains(ex.Errors, e => e.Contains("Store: Region is required", StringComparison.Ordinal));
         Assert.Contains(ex.Errors, e => e.Contains("Region and KeyId are required", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task The_effective_configuration_and_the_build_steps_are_logged_without_secrets()
+    {
+        string pepper = Convert.ToBase64String([.. Enumerable.Range(0, 32).Select(i => (byte)(i + 100))]);
+        string developmentKey = Convert.ToBase64String([.. Enumerable.Range(0, 32).Select(i => (byte)(i + 7))]);
+        string tokenHash = new('b', 64);
+        string passwordHash = new('c', 64);
+        Dictionary<string, string> environment = new(StringComparer.Ordinal) { ["KEYSGATEWAY_TOKEN_PEPPER"] = pepper, ["KG_DEV_KEY"] = developmentKey };
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Backends["dev"].Protector.DevelopmentKeyEnvironmentVariable = "KG_DEV_KEY";
+        config.Vault.Tokens[0].TokenHash = tokenHash;
+        config.Kmip.ClientRules.Add(new ClientRuleConfiguration { Name = "cred", Namespace = "pg-a", SubjectCommonName = "app-1", CredentialUsername = "app", CredentialPasswordHash = passwordHash });
+        using CollectingLoggerFactory logs = new();
+
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, environment.GetValueOrDefault, Ct, loggers: logs);
+        Dispose(runtime);
+
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
+        foreach (int id in (int[])[5310, 5311, 5312, 5313, 5315, 5316, 5317, 5318, 5319, 5320, 5321, 5322, 5323, 5324, 5327, 5329])
+        {
+            Assert.Contains(entries, e => e.EventId == id);
+        }
+
+        Assert.Contains(entries, e => e.EventId == 5313 && e.Message.Contains("KG_DEV_KEY", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 5317 && e.Message.Contains("CredentialUsername", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 5320 && e.Message.Contains("Vault token pg", StringComparison.Ordinal));
+        string all = string.Join("\n", entries.Select(e => e.Message));
+        Assert.DoesNotContain(pepper, all, StringComparison.Ordinal);
+        Assert.DoesNotContain(developmentKey, all, StringComparison.Ordinal);
+        Assert.DoesNotContain(tokenHash, all, StringComparison.Ordinal);
+        Assert.DoesNotContain(passwordHash, all, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Readiness_checks_are_logged_with_their_duration()
+    {
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(Config("Development", "http://127.0.0.1:0"), env.GetValueOrDefault, Ct, checkHealth: false);
+        using CollectingLoggerFactory logs = new();
+        using (KeysGateway.Server.Health.ReadinessMonitor monitor = new(runtime.Registry, TimeSpan.FromSeconds(30), TimeProvider.System, logs.CreateLogger<KeysGateway.Server.Health.ReadinessMonitor>()))
+        {
+            await monitor.CheckNowAsync(Ct);
+        }
+
+        Dispose(runtime);
+        Assert.Contains(logs.Entries, e => e.EventId == 5213);
+        Assert.Contains(logs.Entries, e => e.EventId == 5210 && e.Message.Contains("namespace:pg-a", StringComparison.Ordinal));
+        Assert.Contains(logs.Entries, e => e.EventId == 5211);
     }
 
     public void Dispose()

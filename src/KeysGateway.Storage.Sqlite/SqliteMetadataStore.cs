@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using KeysGateway.Storage.Sql;
 using KeysGateway.Storage.Sqlite.Translations;
@@ -16,14 +17,17 @@ namespace KeysGateway.Storage.Sqlite;
 /// </remarks>
 public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
 {
+    private const string StoreKind = "metadata";
+
     private readonly string connectionString;
     private readonly string databasePath;
+    private readonly int busyTimeoutMilliseconds;
 
     /// <summary>Initializes a new instance of the <see cref="SqliteMetadataStore"/> class.</summary>
     /// <param name="options">The options.</param>
     /// <exception cref="ArgumentException">The path is empty or on a network file system.</exception>
     public SqliteMetadataStore(SqliteMetadataStoreOptions options)
-        : this(ResolvePath(options), options.BusyTimeoutMilliseconds)
+        : this(ResolvePath(options), options.BusyTimeoutMilliseconds, new SqliteDialect(options.BusyTimeoutMilliseconds), options.Logger)
     {
     }
 
@@ -31,24 +35,20 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
     /// <param name="options">The options.</param>
     /// <param name="dialect">The dialect.</param>
     internal SqliteMetadataStore(SqliteMetadataStoreOptions options, ISqlDialect dialect)
-        : this(ResolvePath(options), options.BusyTimeoutMilliseconds, dialect)
+        : this(ResolvePath(options), options.BusyTimeoutMilliseconds, dialect, options.Logger)
     {
     }
 
-    private SqliteMetadataStore(string fullPath, int busyTimeoutMilliseconds)
-        : this(fullPath, busyTimeoutMilliseconds, new SqliteDialect(busyTimeoutMilliseconds))
+    private SqliteMetadataStore(string fullPath, int busyTimeoutMilliseconds, ISqlDialect dialect, Microsoft.Extensions.Logging.ILogger logger)
+        : this(fullPath, BuildConnectionString(fullPath, busyTimeoutMilliseconds), busyTimeoutMilliseconds, dialect, logger)
     {
     }
 
-    private SqliteMetadataStore(string fullPath, int busyTimeoutMilliseconds, ISqlDialect dialect)
-        : this(fullPath, BuildConnectionString(fullPath, busyTimeoutMilliseconds), dialect)
-    {
-    }
-
-    private SqliteMetadataStore(string fullPath, string connectionString, ISqlDialect dialect)
-        : base(() => new SqliteConnection(connectionString), dialect)
+    private SqliteMetadataStore(string fullPath, string connectionString, int busyTimeoutMilliseconds, ISqlDialect dialect, Microsoft.Extensions.Logging.ILogger logger)
+        : base(() => new SqliteConnection(connectionString), dialect, logger)
     {
         this.connectionString = connectionString;
+        this.busyTimeoutMilliseconds = busyTimeoutMilliseconds;
         databasePath = fullPath;
     }
 
@@ -64,8 +64,11 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
         SqliteMetadataStore store = new(options);
         try
         {
+            long start = Stopwatch.GetTimestamp();
+            store.Logger.LogSqliteOpening(StoreKind, store.DatabasePath, store.busyTimeoutMilliseconds);
             await store.EnsureSchemaAsync(cancellationToken).ConfigureAwait(false);
             OwnerOnlyFiles.Restrict(store.DatabasePath);
+            store.Logger.LogSqliteOpened(StoreKind, store.DatabasePath, ElapsedMs(start));
             return store;
         }
         catch
@@ -94,6 +97,8 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
 
         OwnerOnlyFiles.CreateEmpty(destination); // owner-only, and fails if anything (even a dangling link) is there
 
+        long start = Stopwatch.GetTimestamp();
+        Logger.LogSqliteBackupStarted(StoreKind, databasePath, destination);
         try
         {
             SqliteConnection source = (SqliteConnection)await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -113,9 +118,12 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
                     await Task.Run(() => source.BackupDatabase(target), cancellationToken).ConfigureAwait(false);
                 }
             }
+
+            Logger.LogSqliteBackupFinished(StoreKind, databasePath, destination, ElapsedMs(start), new FileInfo(destination).Length);
         }
         catch (SqliteException ex) when (Dialect.IsTransient(ex))
         {
+            Logger.LogSqliteBusy(StoreKind, databasePath, "backup", ex.SqliteErrorCode, ElapsedMs(start), busyTimeoutMilliseconds);
             throw new StorageUnavailableException(SqliteStorageMessages.MetadataDatabaseUnavailable.CurrentValue, ex);
         }
     }
@@ -139,9 +147,12 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
     protected override async Task BeforeMigrationAsync(int fromVersion, int toVersion, CancellationToken cancellationToken)
     {
         string backup = string.Create(CultureInfo.InvariantCulture, $"{databasePath}.pre-schema-v{toVersion}-{DateTimeOffset.UtcNow:yyyyMMdd'T'HHmmss'Z'}.bak");
+        Logger.LogSqlitePreMigrationBackup(databasePath, fromVersion, toVersion);
         await BackupToAsync(backup, cancellationToken).ConfigureAwait(false);
         PreMigrationBackupPath = backup;
     }
+
+    private static double ElapsedMs(long start) => Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
 
     private static string ResolvePath(SqliteMetadataStoreOptions options)
     {

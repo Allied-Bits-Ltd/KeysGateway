@@ -70,6 +70,20 @@ public static class TtlvReader
         }
 
         uint tagValue = ((uint)input[position] << 16) | ((uint)input[position + 1] << 8) | input[position + 2];
+        try
+        {
+            return ReadItemAfterTag(input, ref position, baseOffset, depth, tagValue, absolute, ref state);
+        }
+        catch (TtlvFormatException ex) when (ex.Tag is null)
+        {
+            // The innermost item being decoded, for diagnostics (no values).
+            ex.Tag = (KmipTag)tagValue;
+            throw;
+        }
+    }
+
+    private static TtlvItem ReadItemAfterTag(ReadOnlySpan<byte> input, ref int position, int baseOffset, int depth, uint tagValue, long absolute, ref State state)
+    {
         if (state.Options.RequireValidTagPrefix && input[position] != 0x42 && input[position] != 0x54)
         {
             throw new TtlvFormatException(TtlvErrorCode.InvalidTag, absolute);

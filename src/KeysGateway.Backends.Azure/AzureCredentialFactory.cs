@@ -3,6 +3,8 @@ using Azure.Identity;
 
 using KeysGateway.Backends.Azure.Translations;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Backends.Azure;
 
 /// <summary>
@@ -31,9 +33,28 @@ public static class AzureCredentialFactory
     /// The path of a PEM or password-less PFX certificate file with its private key, for
     /// <see cref="AzureCredentialKinds.ClientCertificate"/>.
     /// </param>
+    /// <param name="logger">The logger for the Debug record of the chosen credential (identifiers only), or <see langword="null"/>.</param>
     /// <returns>The credential.</returns>
     /// <exception cref="ArgumentException">The kind is unknown or a required argument is missing.</exception>
-    public static TokenCredential Create(string kind, string? clientId = null, string? tenantId = null, string? certificatePath = null)
+    public static TokenCredential Create(string kind, string? clientId = null, string? tenantId = null, string? certificatePath = null, ILogger? logger = null)
+    {
+        TokenCredential credential = CreateCredential(kind, clientId, tenantId, certificatePath);
+        if (logger is not null && logger.IsEnabled(LogLevel.Debug))
+        {
+            logger.LogAzureCredentialChosen(kind.Trim(), credential.GetType().Name, clientId ?? string.Empty, tenantId ?? string.Empty, certificatePath ?? string.Empty);
+        }
+
+        return credential;
+    }
+
+    /// <summary>Gets a value indicating whether a credential kind may be used in Production mode.</summary>
+    /// <param name="kind">The kind.</param>
+    /// <returns><see langword="true"/> for ManagedIdentity, WorkloadIdentity and ClientCertificate; <see langword="false"/> otherwise, including unknown kinds.</returns>
+    public static bool IsProductionAllowed(string kind)
+        => kind is not null
+            && (Is(kind, AzureCredentialKinds.ManagedIdentity) || Is(kind, AzureCredentialKinds.WorkloadIdentity) || Is(kind, AzureCredentialKinds.ClientCertificate));
+
+    private static TokenCredential CreateCredential(string kind, string? clientId, string? tenantId, string? certificatePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(kind);
         if (Is(kind, AzureCredentialKinds.ManagedIdentity))
@@ -85,13 +106,6 @@ public static class AzureCredentialFactory
             AzureCredentialKinds.Default);
         throw new ArgumentException(AzureMessages.CredentialKindUnknown.Filled(supported), nameof(kind));
     }
-
-    /// <summary>Gets a value indicating whether a credential kind may be used in Production mode.</summary>
-    /// <param name="kind">The kind.</param>
-    /// <returns><see langword="true"/> for ManagedIdentity, WorkloadIdentity and ClientCertificate; <see langword="false"/> otherwise, including unknown kinds.</returns>
-    public static bool IsProductionAllowed(string kind)
-        => kind is not null
-            && (Is(kind, AzureCredentialKinds.ManagedIdentity) || Is(kind, AzureCredentialKinds.WorkloadIdentity) || Is(kind, AzureCredentialKinds.ClientCertificate));
 
     private static bool Is(string kind, string expected) => string.Equals(kind.Trim(), expected, StringComparison.OrdinalIgnoreCase);
 }

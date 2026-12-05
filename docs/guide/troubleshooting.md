@@ -10,6 +10,19 @@ Two general steps first:
   with the client's address and, when known, its client rule or token name.
 - Check `/health/ready`. If it answers 503, start with [Readiness answers 503](#readiness-answers-503).
 
+If the cause still isn't clear, reproduce the problem with the `Debug` level on. It shows which client rule or token
+matched, which namespace, backend and key were used, why a request was refused, and how each backend call ended and
+how long it took. For a report to the developers, use `Trace`: it adds KMIP message structure, request routing and
+SQL operations. Neither level writes keys, secret values, tokens, passwords or credentials, so you can share the
+log. Turn the level on for the gateway only, so the ASP.NET Core output stays quiet:
+
+```json
+{ "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning", "KeysGateway": "Debug" } } }
+```
+
+The level filters apply when the configuration file changes, without a restart. Set them back afterwards, because
+both levels are verbose. See [Log levels](operations.md#log-levels).
+
 ## pg_tde and KMIP
 
 ### pg_tde cannot connect to the KMIP server

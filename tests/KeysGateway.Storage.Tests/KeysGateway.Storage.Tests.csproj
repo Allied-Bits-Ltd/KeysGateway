@@ -3,6 +3,7 @@
     <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
     <ProjectReference Include="..\..\src\KeysGateway.Storage.Sql\KeysGateway.Storage.Sql.csproj" />
     <ProjectReference Include="..\..\src\KeysGateway.Storage.Sqlite\KeysGateway.Storage.Sqlite.csproj" />
+    <ProjectReference Include="..\KeysGateway.TestUtilities\KeysGateway.TestUtilities.csproj" />
   </ItemGroup>
   <!-- Behaviour shared by every implementation (linked source, see tests/Shared). -->
   <ItemGroup>

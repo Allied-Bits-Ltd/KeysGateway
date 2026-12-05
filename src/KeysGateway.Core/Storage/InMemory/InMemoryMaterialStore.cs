@@ -45,6 +45,12 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         this.timeProvider = timeProvider;
     }
 
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material or secret values.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
     /// <inheritdoc/>
     public MaterialStoreCapabilities Capabilities => StoreCapabilities;
 
@@ -68,15 +74,18 @@ public sealed class InMemoryMaterialStore : IMaterialStore
                 if (existing.DeletionDate is null && !existing.IsDestroyed && existing.FormatVersion == record.FormatVersion
                     && existing.Payload.AsSpan().SequenceEqual(stored.Payload))
                 {
+                    Logger.LogInMemoryMaterialOperation(nameof(PutAsync), id.Value, key.Item1, "identical-retry");
                     return Task.CompletedTask;
                 }
 
+                Logger.LogInMemoryMaterialOperation(nameof(PutAsync), id.Value, key.Item1, "conflict");
                 throw new StorageConflictException(CoreMessages.RecordExists.CurrentValue);
             }
 
             records.Add(key, stored);
         }
 
+        Logger.LogInMemoryMaterialOperation(nameof(PutAsync), id.Value, key.Item1, "stored");
         return Task.CompletedTask;
     }
 
@@ -88,9 +97,11 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         {
             if (!TryGetLive(Key(partition, id), out StoredRecord? stored) || stored.DeletionDate is not null || stored.IsDestroyed)
             {
+                Logger.LogInMemoryMaterialOperation(nameof(GetAsync), id.Value, partition.Namespace.Value, stored is null ? "absent" : "hidden");
                 return Task.FromResult<ProtectedRecord?>(null);
             }
 
+            Logger.LogInMemoryMaterialOperation(nameof(GetAsync), id.Value, partition.Namespace.Value, "found");
             return Task.FromResult<ProtectedRecord?>(new ProtectedRecord(stored.FormatVersion, (byte[])stored.Payload.Clone()));
         }
     }
@@ -117,17 +128,20 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         {
             if (!TryGetLive(key, out StoredRecord? stored))
             {
+                Logger.LogInMemoryMaterialOperation(nameof(ScheduleDeletionAsync), id.Value, key.Item1, "absent");
                 return Task.FromResult<DateTimeOffset?>(null);
             }
 
             if (mode.Kind == DeletionKind.Purge)
             {
                 records.Remove(key);
+                Logger.LogInMemoryMaterialOperation(nameof(ScheduleDeletionAsync), id.Value, key.Item1, "purged");
                 return Task.FromResult<DateTimeOffset?>(now);
             }
 
             DateTimeOffset deletionDate = stored.DeletionDate ?? now.AddDays(mode.WindowDays);
             records[key] = stored with { DeletionDate = deletionDate };
+            Logger.LogInMemoryMaterialOperation(nameof(ScheduleDeletionAsync), id.Value, key.Item1, "window");
             return Task.FromResult<DateTimeOffset?>(deletionDate);
         }
     }
@@ -141,10 +155,12 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         {
             if (!TryGetLive(key, out StoredRecord? stored) || stored.DeletionDate is null)
             {
+                Logger.LogInMemoryMaterialOperation(nameof(CancelDeletionAsync), id.Value, key.Item1, "nothing-pending");
                 return Task.FromResult(false);
             }
 
             records[key] = stored with { DeletionDate = null };
+            Logger.LogInMemoryMaterialOperation(nameof(CancelDeletionAsync), id.Value, key.Item1, "cancelled");
             return Task.FromResult(true);
         }
     }
@@ -159,6 +175,11 @@ public sealed class InMemoryMaterialStore : IMaterialStore
             if (TryGetLive(key, out StoredRecord? stored))
             {
                 records[key] = stored with { IsDestroyed = true };
+                Logger.LogInMemoryMaterialOperation(nameof(MarkDestroyedAsync), id.Value, key.Item1, "tagged");
+            }
+            else
+            {
+                Logger.LogInMemoryMaterialOperation(nameof(MarkDestroyedAsync), id.Value, key.Item1, "absent");
             }
         }
 
@@ -184,6 +205,7 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         }
 
         listed.Sort((a, b) => string.CompareOrdinal(a.Id.Value, b.Id.Value));
+        Logger.LogInMemoryMaterialListed(listed.Count, ns);
         foreach (MaterialRecordInfo info in listed)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -217,6 +239,7 @@ public sealed class InMemoryMaterialStore : IMaterialStore
         if (stored.DeletionDate is { } deletionDate && deletionDate <= timeProvider.GetUtcNow())
         {
             records.Remove(key);
+            Logger.LogInMemoryMaterialExpired(key.Id, key.Namespace);
             stored = null;
             return false;
         }

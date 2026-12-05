@@ -615,8 +615,12 @@ Reload: no.
 ### `Logging`
 
 The standard .NET logging section. With no `Logging` section, the default level is `Information` and logs go to the
-console. Under systemd the console output is formatted for the journal; as a Windows service, the .NET Windows service
-integration also writes to the Windows event log.
+console. Under systemd the console output is formatted for the journal. On Windows, warnings and errors also go to the
+Windows Event Log (see [`Logging:EventLog`](#loggingeventlog)). Two more outputs are optional:
+a rolling log file ([`Logging:File`](#loggingfile)) and syslog ([`Logging:Syslog`](#loggingsyslog)).
+
+A Windows service has no console. Its Information events, the audit trail included, therefore reach only the log
+file, and syslog if that is configured. Turn on the log file for a service.
 
 | Category | Contents |
 |---|---|
@@ -641,6 +645,135 @@ Example: keep the gateway at `Information`, quiet down ASP.NET Core, and write J
 
 Do not set `KeysGateway.Audit` above `Information` if you need the audit trail. The event IDs are listed in
 [Operations](operations.md).
+
+`Debug` adds what the gateway decided and why: which client rule or token matched, which namespace, backend and key
+were used, cache hits and misses, why a request was refused, each backend call with its outcome and duration, and the
+effective configuration at start-up. `Trace` adds internal detail for developers: KMIP message structure, request
+routing, SQL operations by name, retries and state changes. Neither level ever logs key material, secret values,
+tokens, passwords, peppers or credentials. Both are verbose, so turn them on for the categories you are looking at,
+for example `"KeysGateway.Kmip": "Debug"`. See [Operations](operations.md#log-levels) for what each level contains.
+
+#### `Logging:File`
+
+Writes the log to a file that is rolled over at a size limit. It is off until `Path` is set. The gateway's own code
+writes the file; no logging library is involved.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Path` | — | The log file, for example `logs/keysgateway.log`. A relative path is resolved against the content root, the directory the `appsettings` files are read from. Empty means no log file. |
+| `RollSizeBytes` | `10485760` (10 MiB) | When the next message would make the file larger than this, the file is rolled over (65536 to 2147483647). |
+| `RetainedFiles` | `10` | How many rolled-over files are kept (0–1000). `keysgateway.1.log` is the newest, and the oldest is deleted. With `0`, the file is deleted when it is full. |
+| `FormatterName` | `text` | `text`: one line per message, `<UTC time> <level> <category>[<event ID>] <message>`. Further lines of a message or exception are indented by four spaces, so no logged text can pass for a new event. `json`: one JSON object per line, with `time`, `level`, `category`, `eventId`, `eventName`, `message` and `exception`. |
+| `QueueCapacity` | `10000` | How many messages may wait to be written (1–1,000,000). When the queue is full, the oldest are dropped and counted. |
+| `LogLevel` | `Logging:LogLevel` | The standard per-provider filters: the minimum level per category for the file only. |
+
+The file gets the same messages as the other outputs. No level writes key material, secret values, tokens, passwords
+or credentials, so the audit trail (`KeysGateway.Audit`, event 9001) is safe to keep in it.
+
+The gateway creates a missing directory. On Linux and macOS, the directory it creates is readable by the service
+account only (0700), and so is the file (0600). An existing file is restricted to 0600 when it is opened. On Windows
+the directory and files inherit the ACL of the parent directory. Other programs can read the file while it is
+written.
+
+Logging never waits for the disk. If the file cannot be written (a full disk, missing permission), the gateway keeps
+running. It reports the failure once: on standard error, and as event 5305 through the other outputs (Event Log,
+journal, syslog). Messages are lost until the file can be written again, which is retried every 5 seconds. Then the
+number lost is written into the file, and event 5306 is logged. On Windows, a program that holds the file open without
+delete sharing can prevent the roll-over (event 5307). Writing then goes on in the current file, and the roll-over is
+retried every 5 seconds. When the server stops, queued messages are written for up to 3 seconds. An invalid
+`Logging:File` setting stops the start-up with a configuration error.
+
+Example: a service on Windows that keeps everything from `Information` in the file, and warnings in the Event Log:
+
+```json
+{
+  "Logging": {
+    "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" },
+    "File": {
+      "Path": "C:\\ProgramData\\KeysGateway\\logs\\keysgateway.log",
+      "RetainedFiles": 20
+    }
+  }
+}
+```
+
+#### `Logging:EventLog`
+
+On Windows, .NET writes the log to the Application log of the Windows Event Log.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SourceName` | `KeysGateway` | The event source. |
+| `LogLevel` | `Warning` | The standard per-provider filters. Only warnings and errors are written unless you set, for example, `"LogLevel": { "Default": "Information" }`. |
+
+A source must be registered before anything can be written under it, and registering it needs an administrator. The
+service account cannot do it. The Windows installer registers `KeysGateway`. For an XCOPY installation, or a different
+`SourceName`, register it once from an elevated PowerShell:
+
+```powershell
+[System.Diagnostics.EventLog]::CreateEventSource('KeysGateway', 'Application')
+```
+
+Until the source is registered, nothing reaches the Event Log; the gateway runs on.
+
+#### `Logging:Syslog`
+
+Sends the log to a syslog server, or to the local syslog daemon, in addition to the console. It is off by default.
+The gateway's own code sends the messages; no syslog library or agent is involved.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | `false` | Turns the syslog output on. |
+| `Transport` | `Udp` | `Udp` (RFC 5426), `Tcp` (RFC 6587, octet-counting framing), `Tls` (RFC 5425), or `Local` (the local socket, Linux and other Unix systems only). |
+| `Host` | — | The syslog server: a host name or IP address. Required for `Udp`, `Tcp` and `Tls`. |
+| `Port` | `514`; `6514` for `Tls` | The server port. |
+| `LocalSocketPath` | `/dev/log` | The local syslog socket (`Local`). |
+| `Facility` | `daemon` | `kern`, `user`, `mail`, `daemon`, `auth`, `syslog`, `lpr`, `news`, `uucp`, `cron`, `authpriv`, `ftp`, `ntp`, `audit`, `alert`, `clock`, `local0` … `local7`. |
+| `AppName` | `keysgateway` | The APP-NAME field. |
+| `Hostname` | the machine name | The HOSTNAME field. |
+| `EnterpriseNumber` | — | Your IANA private enterprise number. When it is set, each message carries the structured data `[keysgateway@<number> category="…" event="…"]`. Without it, the category starts the message text. |
+| `MaxMessageSize` | `2048` | The largest message in bytes, header included (480–65000). Longer messages are cut at a character boundary. Check what your server accepts before you raise it for `Udp`. |
+| `QueueCapacity` | `10000` | How many messages wait while the server is slow or unreachable (1–1,000,000). When the queue is full, the oldest message is dropped. The number dropped is sent as a warning once the server is reachable again. |
+| `CaFile` | — | `Tls`: a PEM file of the CA certificates that the server certificate must chain to. Without it, the system trust store is used. |
+| `ServerName` | `Host` | `Tls`: the name the server certificate must carry. |
+| `ClientCertificatePath`, `ClientCertificateKeyPath` | — | `Tls`: a PEM client certificate and its private key, for servers that require mutual TLS. Set both or neither. |
+| `CheckCertificateRevocation` | `false` | `Tls`: also check online that the server certificate is not revoked. Its certificate must then name a reachable CRL or OCSP responder. |
+| `LogLevel` | `Logging:LogLevel` | The standard per-provider filters: the minimum level per category for syslog only. |
+
+Messages use the RFC 5424 format. The event ID is the MSGID, and severities map from the log levels as follows:
+Critical → 2 (crit), Error → 3 (err), Warning → 4 (warning), Information → 6 (info), Debug and Trace → 7 (debug).
+`Local` uses the traditional local format, `<PRI>Mmm dd hh:mm:ss APP[PID]: MSG`, because every local daemon reads it,
+journald included. On a systemd host the console output already goes to the journal, so `Local` matters mainly where
+journald forwards to a separate syslog daemon or isn't used.
+
+The TLS server certificate is always validated: it must chain to a trusted CA and carry the expected name. There is no
+setting to turn that off. TLS 1.2 and 1.3 are used.
+
+Logging never waits for the network. If sending fails, the gateway writes one line to standard error, keeps the
+messages queued, and retries every 1 to 30 seconds. When sending works again, it writes another line. When the server
+stops, queued messages are sent for up to 3 seconds. UDP delivery is not confirmed: use `Tcp` or `Tls` when lost
+messages matter. An invalid `Logging:Syslog` setting stops the start-up with a configuration error.
+
+Example: debug-level syslog over TLS to a central server, with the console unchanged:
+
+```json
+{
+  "Logging": {
+    "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" },
+    "Syslog": {
+      "Enabled": true,
+      "Transport": "Tls",
+      "Host": "<syslog-server>",
+      "CaFile": "<config-dir>/syslog-ca.pem",
+      "Facility": "local4",
+      "LogLevel": { "Default": "Warning", "KeysGateway": "Debug", "KeysGateway.Audit": "Information" }
+    }
+  }
+}
+```
+
+Reload: the `LogLevel` filters of every output follow the standard .NET behaviour and apply when the configuration
+file changes. The other `Logging:Syslog`, `Logging:File` and `Logging:EventLog` settings take effect at the next start.
 
 ## Complete examples
 

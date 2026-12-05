@@ -6,6 +6,8 @@ using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.Localization;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -38,6 +40,14 @@ public sealed class GetHandler(ManagedObjectService service) : IKmipOperationHan
         }
 
         uint? format = payload?.Find(KmipTag.KeyFormatType)?.EnumerationValue;
+        if (context.Logger.IsEnabled(LogLevel.Debug))
+        {
+            string requested = format is { } f
+                ? (Enum.GetName((KmipKeyFormatType)f) ?? f.ToString(CultureInfo.InvariantCulture))
+                : KmipMessages.DetailDefault.CurrentValue;
+            context.Logger.LogGetRequested(uid, context.Principal.Id, requested);
+        }
+
         using ManagedObjectWithMaterial value = await service.GetAsync(context.Principal, uid, cancellationToken).ConfigureAwait(false);
         context.IdPlaceholder = uid;
         return TtlvItem.Structure(

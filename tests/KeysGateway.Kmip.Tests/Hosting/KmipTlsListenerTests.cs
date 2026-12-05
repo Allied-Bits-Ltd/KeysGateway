@@ -12,7 +12,7 @@ using KeysGateway.Kmip.Tests.Server;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.TestUtilities;
 
-using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 
 using static KeysGateway.Kmip.Tests.Server.KmipTestHost;
 
@@ -27,10 +27,16 @@ public sealed class KmipTlsListenerTests : IAsyncLifetime
 
     private readonly TestPki pki = TestPki.Create();
     private readonly TestPki otherPki = TestPki.Create("Other");
-    private readonly KmipTestHost host = new();
+    private readonly CollectingLoggerFactory logs = new();
+    private readonly KmipTestHost host;
     private X509Certificate2 serverCert = null!;
     private KmipTlsListener listener = null!;
     private int port;
+
+    public KmipTlsListenerTests()
+    {
+        host = new KmipTestHost(logs: logs);
+    }
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -48,7 +54,7 @@ public sealed class KmipTlsListenerTests : IAsyncLifetime
         };
         options.TrustedClientRoots.Add(pki.TrustAnchor);
         options.ClientRules.Add(new KmipClientRule { Name = "pg-tde-1", Namespace = NamespaceId.Parse("pg-a"), SubjectCommonName = "pg-tde-1" });
-        listener = new KmipTlsListener(options, host.Engine, NullLogger<KmipTlsListener>.Instance);
+        listener = new KmipTlsListener(options, host.Engine, new Logger<KmipTlsListener>(logs));
         await listener.StartAsync(Ct);
         port = (await listener.Started.WaitAsync(TimeSpan.FromSeconds(10), Ct)).Port;
     }
@@ -61,6 +67,44 @@ public sealed class KmipTlsListenerTests : IAsyncLifetime
         host.Dispose();
         pki.Dispose();
         otherPki.Dispose();
+        logs.Dispose();
+    }
+
+    [Fact]
+    public async Task Connections_are_described_at_debug_and_trace_without_key_material()
+    {
+        using X509Certificate2 client = pki.IssueClient("pg-tde-1");
+        await using (KmipClient kmip = await KmipClient.ConnectAsync(port, client, pki))
+        {
+            Assert.Equal(KmipResultStatus.Success, Status(Assert.Single(BatchItems(await kmip.SendAsync(Request(KmipVersion.V14, [PgTdeRegister("logged", Key)]))))));
+            string uid = Assert.Single(BatchItems(await kmip.SendAsync(Request(KmipVersion.V14, [PgTdeLocate("logged")]))))
+                .Find(KmipTag.ResponsePayload)!.Find(KmipTag.UniqueIdentifier)!.TextValue;
+            Assert.Equal(KmipResultStatus.Success, Status(Assert.Single(BatchItems(await kmip.SendAsync(Request(KmipVersion.V14, [Item(KmipOperation.Get, TtlvItem.TextString(KmipTag.UniqueIdentifier, uid))]))))));
+        }
+
+        using X509Certificate2 stranger = pki.IssueClient("someone-else");
+        await using (KmipClient denied = await KmipClient.ConnectAsync(port, stranger, pki))
+        {
+            await denied.SendAsync(Request(KmipVersion.V14, [PgTdeLocate("x")]));
+        }
+
+        // The server logs the close after the client has gone; wait for both connections.
+        for (int i = 0; i < 100 && logs.Entries.Count(e => e.EventId == 3111) < 2; i++)
+        {
+            await Task.Delay(50, Ct);
+        }
+
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
+        HashSet<int> ids = [.. entries.Select(e => e.EventId)];
+        Assert.All([3101, 3102, 3103, 3105, 3106, 3107, 3108, 3111, 3120, 3121, 3123], id => Assert.Contains(id, ids));
+        Assert.Contains(entries, e => e.EventId == 3105 && e.Message.Contains("pg-tde-1", StringComparison.Ordinal) && e.Message.Contains("SubjectCommonName", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 3106 && e.Message.Contains("someone-else", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 3111 && e.Message.Contains("after 3 requests", StringComparison.Ordinal) && e.Message.Contains("client-closed", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 3111 && e.Message.Contains("unknown-client", StringComparison.Ordinal));
+
+        string all = string.Join("\n", entries.Select(e => e.Message));
+        Assert.DoesNotContain(Convert.ToHexString(Key), all, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(Convert.ToBase64String(Key), all, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -229,6 +273,22 @@ public sealed class KmipTlsListenerTests : IAsyncLifetime
     {
         using X509Certificate2 client = pki.IssueClient("pg-tde-1");
         Assert.False(new ClientCertificateAuthenticator(new KmipServerOptions()).Validate(client, null));
+    }
+
+    [Fact]
+    public void Refused_certificates_are_explained_at_debug()
+    {
+        using CollectingLoggerFactory collected = new();
+        ILogger logger = collected.CreateLogger("test");
+        using X509Certificate2 untrusted = otherPki.IssueClient("pg-tde-1");
+        KmipServerOptions options = new();
+        options.TrustedClientRoots.Add(pki.TrustAnchor);
+
+        Assert.False(new ClientCertificateAuthenticator(new KmipServerOptions()) { Logger = logger }.Validate(untrusted, null));
+        Assert.False(new ClientCertificateAuthenticator(options) { Logger = logger }.Validate(untrusted, null));
+
+        Assert.Contains(collected.Entries, e => e.EventId == 3110 && e.Level == LogLevel.Debug && e.Message.Contains(untrusted.Thumbprint, StringComparison.Ordinal));
+        Assert.Contains(collected.Entries, e => e.EventId == 3109 && e.Level == LogLevel.Debug && e.Message.Contains(untrusted.Thumbprint, StringComparison.Ordinal));
     }
 
     private sealed class KmipClient : IAsyncDisposable

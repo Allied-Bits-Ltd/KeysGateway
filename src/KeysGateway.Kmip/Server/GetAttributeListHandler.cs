@@ -18,6 +18,7 @@ public sealed class GetAttributeListHandler(ManagedObjectService service) : IKmi
     {
         ArgumentNullException.ThrowIfNull(context);
         string uid = context.ResolveUniqueIdentifier(payload);
+        KmipHandlerLog.ObjectOperation(context, Operation, uid);
         ManagedObject obj = await service.GetMetadataAsync(context.Principal, uid, cancellationToken).ConfigureAwait(false);
         List<TtlvItem> children = [TtlvItem.TextString(KmipTag.UniqueIdentifier, uid)];
         foreach (string name in KmipAttributes.FromObject(obj).Select(a => a.Name).Distinct(StringComparer.Ordinal))

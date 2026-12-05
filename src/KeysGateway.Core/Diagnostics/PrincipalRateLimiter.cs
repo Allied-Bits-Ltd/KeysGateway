@@ -1,5 +1,7 @@
 using System.Threading.RateLimiting;
 
+using KeysGateway.Core.Translations;
+
 namespace KeysGateway.Core.Diagnostics;
 
 /// <summary>
@@ -32,6 +34,12 @@ public sealed class PrincipalRateLimiter : IDisposable
         limiter = PartitionedRateLimiter.Create<string, string>(key => RateLimitPartition.GetTokenBucketLimiter(key, _ => bucket), StringComparer.Ordinal);
     }
 
+    /// <summary>
+    /// Gets the logger for diagnostics (Debug and Trace). Defaults to a logger that writes nothing. It never receives key
+    /// material or secret values.
+    /// </summary>
+    public Microsoft.Extensions.Logging.ILogger Logger { get; init; } = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
     /// <summary>Gets the sustained rate per principal.</summary>
     public int PermitsPerSecond { get; }
 
@@ -55,12 +63,24 @@ public sealed class PrincipalRateLimiter : IDisposable
     {
         if (permits > Burst)
         {
+            Logger.LogRateLimitOverBurst(permits, principal ?? HostOf(remote), protocol, Burst);
             return false;
         }
 
         string key = principal is null ? $"{protocol}|anon|{HostOf(remote)}" : $"{protocol}|p|{principal}";
         using RateLimitLease lease = limiter.AttemptAcquire(key, Math.Max(1, permits));
-        return lease.IsAcquired;
+        if (!lease.IsAcquired)
+        {
+            Logger.LogRateLimitRefused(permits, principal ?? HostOf(remote), protocol, key, PermitsPerSecond, Burst);
+            return false;
+        }
+
+        if (Logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Trace))
+        {
+            Logger.LogRateLimitPermitted(permits, principal ?? HostOf(remote), protocol);
+        }
+
+        return true;
     }
 
     /// <inheritdoc/>

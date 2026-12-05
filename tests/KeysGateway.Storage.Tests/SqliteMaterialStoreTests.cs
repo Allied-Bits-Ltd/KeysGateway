@@ -28,6 +28,37 @@ public sealed class SqliteMaterialStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_locked_database_is_reported_after_the_configured_busy_timeout()
+    {
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "m.db");
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 100 }, Ct);
+        await using Microsoft.Data.Sqlite.SqliteConnection holder = new($"Data Source={path};Pooling=False");
+        await holder.OpenAsync(Ct);
+        await using (Microsoft.Data.Sqlite.SqliteCommand begin = holder.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;"; // another writer holds the write lock
+            await begin.ExecuteNonQueryAsync(Ct);
+        }
+
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => store.PutAsync(Part, MaterialRecordId.New(), new ProtectedRecord(1, new byte[] { 1 }), Ct));
+        TimeSpan waited = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+
+        // The provider retries for its command timeout (at least 1 s); with the old fixed 5000 ms busy timeout the
+        // first attempt alone took 5 s.
+        Assert.True(waited < TimeSpan.FromSeconds(4), $"waited {waited}");
+    }
+
+    [Fact]
+    public async Task A_negative_busy_timeout_is_refused()
+    {
+        Directory.CreateDirectory(dir);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = Path.Combine(dir, "m.db"), BusyTimeoutMilliseconds = -1 }, Ct));
+    }
+
+    [Fact]
     public async Task Deletion_window_hides_cancel_restores_purge_removes_and_backup_works()
     {
         Directory.CreateDirectory(dir);

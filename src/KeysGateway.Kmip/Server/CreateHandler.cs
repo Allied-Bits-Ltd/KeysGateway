@@ -4,6 +4,8 @@ using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
 using KeysGateway.Localization;
 
+using Microsoft.Extensions.Logging;
+
 namespace KeysGateway.Kmip.Server;
 
 /// <summary>
@@ -51,6 +53,7 @@ public sealed class CreateHandler(ManagedObjectService service) : IKmipOperation
             attributes = KmipAttributes.ParseV1(template?.FindAll(KmipTag.Attribute) ?? []);
         }
 
+        KmipHandlerLog.TraceParsed(context.Logger, Operation, attributes);
         if (attributes.FirstOrDefault(a => string.Equals(a.Name, "Object Type", StringComparison.Ordinal)) is { } declared // fixed text: KMIP attribute name
             && declared.Value.EnumerationValue != objectType)
         {
@@ -59,6 +62,19 @@ public sealed class CreateHandler(ManagedObjectService service) : IKmipOperation
 
         using KeyMaterial placeholder = KeyMaterial.CopyFrom([0]);
         RegisterRequest parsed = KmipAttributes.ApplyToRegister(attributes, new RegisterRequest { Kind = ManagedObjectKind.SymmetricKey, Material = placeholder }, context.Version);
+        KmipHandlerLog.TraceMapped(context.Logger, Operation, parsed);
+        if (context.Logger.IsEnabled(LogLevel.Debug))
+        {
+            context.Logger.LogCreateRequested(
+                context.Principal.Id,
+                KmipHandlerLog.Value(parsed.Algorithm),
+                KmipHandlerLog.Value(parsed.LengthBits),
+                KmipHandlerLog.Value(parsed.UsageMask),
+                KmipHandlerLog.List(parsed.Names),
+                KmipHandlerLog.List(parsed.Groups),
+                KmipHandlerLog.Value(parsed.ActivationDate));
+        }
+
         if (parsed.Algorithm.Length == 0 || parsed.LengthBits is not { } length)
         {
             throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CreateNeedsAlgorithmAndLength.GetValue(c)));

@@ -1,3 +1,10 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json.Nodes;
+
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Server.Configuration;
 using KeysGateway.Server.Translations;
@@ -42,6 +49,8 @@ internal sealed class ConfigurationReloader : BackgroundService
     private List<IDisposable> live = [];
     private string? warnedFingerprint;
     private string fileStamp;
+    private HashSet<string> ruleNames;
+    private HashSet<string> tokenNames;
 
     public ConfigurationReloader(
         IConfiguration configuration,
@@ -66,28 +75,44 @@ internal sealed class ConfigurationReloader : BackgroundService
         this.logger = logger;
         startupFingerprint = GatewayComposer.RestartFingerprint(startup);
         fileStamp = FileStamp(startup);
+        ruleNames = new(startup.Kmip.ClientRules.Select(r => r.Name), StringComparer.Ordinal);
+        tokenNames = new(startup.Vault.Tokens.Select(t => t.Name), StringComparer.Ordinal);
     }
 
     /// <summary>Reads the configuration and applies the reloadable settings once.</summary>
     /// <returns><see langword="true"/> if the new settings were applied.</returns>
     public bool ReloadNow()
     {
+        long started = Stopwatch.GetTimestamp();
         GatewayConfiguration next = new();
         configuration.GetSection(GatewayConfiguration.SectionName).Bind(next);
         ConfigurationPaths.Resolve(next, contentRoot);
         fileStamp = FileStamp(next);
 
         string fingerprint = GatewayComposer.RestartFingerprint(next);
+        if (logger.IsEnabled(LogLevel.Trace))
+        {
+            logger.LogReloadFingerprint(ShortHash(startupFingerprint), ShortHash(fingerprint), warnedFingerprint is null ? "-" : ShortHash(warnedFingerprint));
+        }
+
         if (fingerprint != startupFingerprint && fingerprint != warnedFingerprint)
         {
             warnedFingerprint = fingerprint;
             logger.LogConfigurationNeedsRestart();
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogReloadRestartSettingsChanged(string.Join(", ", ChangedSections(startupFingerprint, fingerprint)));
+            }
+        }
+        else if (fingerprint != startupFingerprint)
+        {
+            logger.LogReloadRestartAlreadyReported();
         }
 
         ReloadableSettings settings;
         try
         {
-            settings = GatewayComposer.BuildReloadable(next, namespaces, environment);
+            settings = GatewayComposer.BuildReloadable(next, namespaces, environment, logger);
         }
         catch (GatewayConfigurationException ex)
         {
@@ -100,16 +125,29 @@ internal sealed class ConfigurationReloader : BackgroundService
             if (kmip is not null && settings.Kmip is not null)
             {
                 kmip.Reload(settings.Kmip);
+                if (settings.Kmip.ServerCertificate is { } kmipCert)
+                {
+                    logger.LogReloadKmipApplied(kmipCert.Subject, kmipCert.Thumbprint, Expiry(kmipCert), settings.Kmip.TrustedClientRoots.Count, settings.Kmip.RevocationMode.ToString());
+                }
+            }
+            else if (settings.Kmip is not null)
+            {
+                logger.LogReloadNotRunning(nameof(GatewayConfiguration.Kmip));
             }
 
             if (vaultTokens is not null && settings.VaultTokens is not null)
             {
                 vaultTokens.ReplaceTokens(settings.VaultTokens);
             }
+            else if (settings.VaultTokens is not null)
+            {
+                logger.LogReloadNotRunning(nameof(GatewayConfiguration.Vault));
+            }
 
             if (vaultCertificate is not null && settings.VaultCertificate is not null)
             {
                 vaultCertificate.Current = settings.VaultCertificate;
+                logger.LogReloadVaultCertificateApplied(settings.VaultCertificate.Subject, settings.VaultCertificate.Thumbprint, Expiry(settings.VaultCertificate));
             }
         }
         catch (ArgumentException ex)
@@ -134,8 +172,64 @@ internal sealed class ConfigurationReloader : BackgroundService
 
         Retire(previous);
 
+        if (kmip is not null && settings.Kmip is not null)
+        {
+            ruleNames = ReportChanges(ruleNames, settings.Kmip.ClientRules.Select(r => r.Name), logger.LogReloadKmipRulesChanged);
+        }
+
+        if (vaultTokens is not null && settings.VaultTokens is not null)
+        {
+            tokenNames = ReportChanges(tokenNames, settings.VaultTokens.Select(t => t.Name), logger.LogReloadVaultTokensChanged);
+        }
+
         logger.LogConfigurationReloaded(Rules: settings.Kmip?.ClientRules.Count ?? 0, Tokens: settings.VaultTokens?.Count ?? 0);
+        logger.LogReloadApplied(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         return true;
+    }
+
+    // Short SHA-256 prefix of a restart fingerprint: enough to compare fingerprints in a log, no configuration content.
+    private static string ShortHash(string fingerprint) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(fingerprint)))[..12];
+
+    private static string Expiry(X509Certificate2 certificate) => certificate.NotAfter.ToUniversalTime().ToString("u", CultureInfo.InvariantCulture);
+
+    // The configuration sections (and their entries or options, one level down) whose restart-only settings differ.
+    private static List<string> ChangedSections(string running, string next)
+    {
+        JsonObject a = JsonNode.Parse(running)!.AsObject();
+        JsonObject b = JsonNode.Parse(next)!.AsObject();
+        List<string> sections = [];
+        foreach (string section in a.Select(p => p.Key).Union(b.Select(p => p.Key), StringComparer.Ordinal))
+        {
+            JsonNode? x = a[section];
+            JsonNode? y = b[section];
+            if (JsonNode.DeepEquals(x, y))
+            {
+                continue;
+            }
+
+            if (x is JsonObject xo && y is JsonObject yo)
+            {
+                sections.AddRange(xo.Select(p => p.Key).Union(yo.Select(p => p.Key), StringComparer.Ordinal)
+                    .Where(k => !JsonNode.DeepEquals(xo[k], yo[k]))
+                    .Select(k => GatewayComposer.Setting(section, k)));
+            }
+            else
+            {
+                sections.Add(section);
+            }
+        }
+
+        return sections;
+    }
+
+    // Logs which names were added and removed, and returns the new set.
+    private static HashSet<string> ReportChanges(HashSet<string> before, IEnumerable<string> names, Action<int, string, string> log)
+    {
+        HashSet<string> after = new(names, StringComparer.Ordinal);
+        string added = string.Join(", ", after.Except(before, StringComparer.Ordinal).Order(StringComparer.Ordinal));
+        string removed = string.Join(", ", before.Except(after, StringComparer.Ordinal).Order(StringComparer.Ordinal));
+        log(after.Count, added.Length == 0 ? "-" : added, removed.Length == 0 ? "-" : removed);
+        return after;
     }
 
     public override void Dispose()
@@ -159,21 +253,31 @@ internal sealed class ConfigurationReloader : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using IDisposable subscription = ChangeToken.OnChange(configuration.GetReloadToken, Signal);
+        logger.LogReloadWatching(filePollInterval.ToString("c", CultureInfo.InvariantCulture));
         while (!stoppingToken.IsCancellationRequested)
         {
             bool signalled = await changed.WaitAsync(filePollInterval, stoppingToken).ConfigureAwait(false);
-            if (!signalled)
+            if (signalled)
+            {
+                logger.LogReloadConfigurationChanged();
+            }
+            else
             {
                 GatewayConfiguration current = new();
                 configuration.GetSection(GatewayConfiguration.SectionName).Bind(current);
                 ConfigurationPaths.Resolve(current, contentRoot);
-                if (FileStamp(current) == fileStamp)
+                string stamp = FileStamp(current);
+                if (stamp == fileStamp)
                 {
+                    logger.LogReloadFilesUnchanged(stamp.Length == 0 ? 0 : stamp.Split('|').Length);
                     continue;
                 }
+
+                logger.LogReloadFilesChanged();
             }
 
             // Editors often write a file several times; wait until the burst is over.
+            logger.LogReloadDebounce(Debounce.TotalMilliseconds);
             await Task.Delay(Debounce, stoppingToken).ConfigureAwait(false);
             while (changed.CurrentCount > 0)
             {
@@ -198,13 +302,16 @@ internal sealed class ConfigurationReloader : BackgroundService
         DateTimeOffset now = DateTimeOffset.UtcNow;
         lock (retired)
         {
+            int released = 0;
             foreach ((DateTimeOffset when, IDisposable item) in retired.Where(r => now - r.Retired > TimeSpan.FromMinutes(1)).ToList())
             {
                 item.Dispose();
                 retired.Remove((when, item));
+                released++;
             }
 
             retired.AddRange(items.Select(i => (now, i)));
+            logger.LogReloadRetired(released, retired.Count);
         }
     }
 

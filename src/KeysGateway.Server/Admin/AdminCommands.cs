@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -72,33 +73,41 @@ internal static class AdminCommands
             return Usage;
         }
 
+        ILogger logger = loggers.CreateLogger(typeof(AdminCommands).FullName!);
+        long started = Stopwatch.GetTimestamp();
+        logger.LogAdminCommandStarted(args[0], options.Names.Count == 0 ? "-" : string.Join(", ", options.Names));
         GatewayRuntime runtime;
         try
         {
-            runtime = await GatewayComposer.BuildAsync(config, environment, ct, checkHealth: false).ConfigureAwait(false);
+            runtime = await GatewayComposer.BuildAsync(config, environment, ct, checkHealth: false, loggers: loggers).ConfigureAwait(false);
         }
         catch (GatewayConfigurationException ex)
         {
             await error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+            logger.LogAdminCommandCompleted(args[0], Usage, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             return Usage;
         }
 
+        int exitCode = Failed;
         try
         {
-            return args[0] switch
+            exitCode = args[0] switch
             {
                 "backup" => await BackupAsync(runtime, options, output, error, ct).ConfigureAwait(false),
-                "check" => await CheckAsync(runtime, options, output, error, ct).ConfigureAwait(false),
+                "check" => await CheckAsync(runtime, options, output, error, loggers, ct).ConfigureAwait(false),
                 _ => await RebuildAsync(runtime, options, output, error, loggers, ct).ConfigureAwait(false),
             };
+            return exitCode;
         }
         catch (AdminUsageException ex)
         {
             await error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+            exitCode = Usage;
             return Usage;
         }
         finally
         {
+            logger.LogAdminCommandCompleted(args[0], exitCode, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             foreach (IDisposable d in runtime.Disposables)
             {
                 d.Dispose();
@@ -155,8 +164,9 @@ internal static class AdminCommands
         }
     }
 
-    private static async Task<int> CheckAsync(GatewayRuntime runtime, Options options, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> CheckAsync(GatewayRuntime runtime, Options options, TextWriter output, TextWriter error, ILoggerFactory loggers, CancellationToken ct)
     {
+        ILogger logger = loggers.CreateLogger(typeof(MetadataConsistencyChecker));
         List<GatewayNamespace> namespaces = options.All("--namespace").Count == 0
             ? [.. runtime.Registry.Namespaces.OrderBy(n => n.Id.Value, StringComparer.Ordinal)]
             : [.. options.All("--namespace").Select(n => Namespace(runtime, n))];
@@ -164,7 +174,7 @@ internal static class AdminCommands
         List<ConsistencyReport> reports = [];
         foreach (GatewayNamespace ns in namespaces)
         {
-            ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(ns, options.Flag("--deep"), ct).ConfigureAwait(false);
+            ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(ns, options.Flag("--deep"), logger, ct).ConfigureAwait(false);
             reports.Add(report);
             string objects = report.Objects.Count == 0 ? "0" : string.Join(", ", report.Objects.OrderBy(o => o.Key, StringComparer.Ordinal).Select(o => $"{o.Value} {o.Key.ToLowerInvariant()}"));
             int objectCount = report.Objects.Values.Sum();
@@ -330,6 +340,8 @@ internal static class AdminCommands
             : null;
 
         public List<string> All(string name) => values.TryGetValue(name, out List<string>? list) ? list : [];
+
+        public List<string> Names => [.. values.Keys.Concat(flags).Order(StringComparer.Ordinal)];
 
         public bool Flag(string name) => flags.Contains(name);
 

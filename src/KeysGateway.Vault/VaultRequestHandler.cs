@@ -99,9 +99,15 @@ public sealed class VaultRequestHandler
                 >= 500 => RequestOutcome.Error,
                 _ => RequestOutcome.Rejected,
             };
-            GatewayMetrics.RecordRequest("vault", info.Operation, outcome, Stopwatch.GetElapsedTime(started));
-            if (!info.Probe)
+            TimeSpan elapsed = Stopwatch.GetElapsedTime(started);
+            GatewayMetrics.RecordRequest("vault", info.Operation, outcome, elapsed);
+            if (info.Probe)
             {
+                logger.LogVaultProbeCompleted(info.Operation, status, elapsed.TotalMilliseconds);
+            }
+            else
+            {
+                logger.LogVaultRequestCompleted(info.Method, info.Path, info.Operation, info.Principal ?? "(unauthenticated)", status, elapsed.TotalMilliseconds);
                 string remote = context.Connection.RemoteIpAddress?.ToString() ?? "?";
                 audit?.Record("vault", info.Principal ?? "(unauthenticated)", remote, info.Namespace, info.Operation, info.Target, outcome, status.ToString(CultureInfo.InvariantCulture));
             }
@@ -112,16 +118,25 @@ public sealed class VaultRequestHandler
     {
         context.Response.Headers.CacheControl = "no-store";
         CancellationToken ct = context.RequestAborted;
+        string remote = context.Connection.RemoteIpAddress?.ToString() ?? "?";
+        info.Method = context.Request.Method.ToUpperInvariant();
         try
         {
             if (!TryParseTarget(context, out string path, out Dictionary<string, string> query))
             {
                 info.Operation = "invalid-path";
+                logger.LogVaultInvalidPath(info.Method, remote, "/v1/");
                 await ErrorAsync(context, 400, "invalid request path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
             }
 
-            string method = context.Request.Method.ToUpperInvariant();
+            string method = info.Method;
+            info.Path = path;
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                logger.LogVaultRequestReceived(method, path, remote, string.Join(", ", query.Keys), context.Request.ContentLength?.ToString(CultureInfo.InvariantCulture) ?? "-");
+            }
+
             bool list = method == "LIST" || (method == "GET" && query.TryGetValue("list", out string? l) && ParseBool(l));
 
             // Unauthenticated status endpoints (probes): metrics only, no audit event, no rate limit.
@@ -157,7 +172,6 @@ public sealed class VaultRequestHandler
             info.Operation = Classify(path, method, list);
             info.Principal = identity?.Principal.Id;
             info.Namespace = identity?.Principal.Namespace.Value ?? string.Empty;
-            string remote = context.Connection.RemoteIpAddress?.ToString() ?? "?";
             if (rateLimiter is not null && !rateLimiter.TryAcquire("vault", identity?.Principal.Id, remote))
             {
                 GatewayMetrics.RateLimitRejected("vault");
@@ -181,27 +195,35 @@ public sealed class VaultRequestHandler
             }
 
             string nsPrefix = string.IsNullOrEmpty(vaultNamespace) ? string.Empty : vaultNamespace.Trim('/') + "/";
+            if (nsPrefix.Length > 0)
+            {
+                logger.LogVaultNamespaceHeader(vaultNamespace!, nsPrefix);
+            }
+
             List<KvMount> mounts = [.. authenticator.MountsFor(identity.Value.Entry)];
             GatewayPrincipal principal = identity.Value.Principal;
 
             if (path == "auth/token/lookup-self" && method == "GET")
             {
+                logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
                 await LookupSelfAsync(context, identity.Value.Entry).ConfigureAwait(false);
             }
             else if (path is "sys/mounts" or "sys/internal/ui/mounts" && method == "GET")
             {
+                logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
                 await ListMountsAsync(context, mounts, nsPrefix, path == "sys/mounts").ConfigureAwait(false);
             }
             else if ((path.StartsWith("sys/mounts/", StringComparison.Ordinal) || path.StartsWith("sys/internal/ui/mounts/", StringComparison.Ordinal)) && method == "GET")
             {
                 bool ui = path.StartsWith("sys/internal/ui/", StringComparison.Ordinal);
                 string target = nsPrefix + path[(ui ? "sys/internal/ui/mounts/" : "sys/mounts/").Length..];
-                await MountInfoAsync(context, mounts, target, ui).ConfigureAwait(false);
+                logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
+                await MountInfoAsync(context, mounts, target, ui, principal.Id).ConfigureAwait(false);
             }
             else
             {
                 info.Target = nsPrefix + path;
-                await KvAsync(context, principal, mounts, nsPrefix + path, method, list, query, ct).ConfigureAwait(false);
+                await KvAsync(context, new KvRequest(principal, info.Operation, method, list, query), mounts, nsPrefix + path, ct).ConfigureAwait(false);
             }
         }
         catch (GatewayException ex)
@@ -217,18 +239,22 @@ public sealed class VaultRequestHandler
                 _ => (500, "internal error"), // fixed text: Vault-compatible error that clients match on
             };
             logger.LogFailed(ex.Error);
+            logger.LogVaultRefused(info.Operation, info.Principal ?? "(unauthenticated)", status, ex.Error.ToString(), ex.Message);
             await ErrorAsync(context, status, message).ConfigureAwait(false);
         }
-        catch (StorageUnavailableException)
+        catch (StorageUnavailableException ex)
         {
+            logger.LogVaultBackendUnavailable(info.Operation, ex.GetType().Name);
             await ErrorAsync(context, 503, "backend temporarily unavailable").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
         catch (JsonException)
         {
+            logger.LogVaultInvalidJson(info.Operation);
             await ErrorAsync(context, 400, "failed to parse JSON input").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
         catch (BadHttpRequestException ex)
         {
+            logger.LogVaultBodyUnreadable(info.Operation, ex.StatusCode, options.MaxRequestBodySize);
             await ErrorAsync(context, ex.StatusCode, ex.StatusCode == 413 ? VaultMessages.RequestBodyTooLarge.GetValue(MessageLanguages.Protocol) : VaultMessages.BadRequest.GetValue(MessageLanguages.Protocol)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or FormatException or OverflowException or ArgumentException)
@@ -465,7 +491,7 @@ public sealed class VaultRequestHandler
         w.WriteEndObject();
     }
 
-    private static async Task<JsonNode?> ReadBodyAsync(HttpContext context, int max)
+    private async Task<JsonNode?> ReadBodyAsync(HttpContext context, int max)
     {
         if (context.Request.ContentLength > max)
         {
@@ -484,7 +510,18 @@ public sealed class VaultRequestHandler
             }
         }
 
-        return buffer.WrittenCount == 0 ? null : JsonNode.Parse(buffer.WrittenMemory.Span, documentOptions: new JsonDocumentOptions { MaxDepth = 32 });
+        JsonNode? body = buffer.WrittenCount == 0 ? null : JsonNode.Parse(buffer.WrittenMemory.Span, documentOptions: new JsonDocumentOptions { MaxDepth = 32 });
+        if (logger.IsEnabled(LogLevel.Trace))
+        {
+            // Field names only; of data (the secret), only the number of fields.
+            JsonObject? fields = body as JsonObject;
+            logger.LogVaultBody(
+                buffer.WrittenCount,
+                fields is null ? string.Empty : string.Join(", ", fields.Select(p => p.Key)),
+                fields?["data"] is JsonObject data ? data.Count : -1);
+        }
+
+        return body;
     }
 
     private static int? ReadCas(JsonNode? body)
@@ -671,11 +708,12 @@ public sealed class VaultRequestHandler
         }
     }
 
-    private static Task MountInfoAsync(HttpContext context, List<KvMount> mounts, string target, bool ui)
+    private Task MountInfoAsync(HttpContext context, List<KvMount> mounts, string target, bool ui, string tokenName)
     {
         KvMount? mount = ResolveMount(mounts, target);
         if (mount is null)
         {
+            logger.LogVaultMountLookupFailed(target, ui ? 403 : 400, tokenName);
             // As OpenBao/Vault: sys/mounts answers 400 for an unknown mount (pg_tde relies on it), while the CLI's
             // preflight sys/internal/ui/mounts answers 403 for any path the token cannot use, whether or not it exists.
             return ui
@@ -707,12 +745,17 @@ public sealed class VaultRequestHandler
         });
     }
 
-    private async Task KvAsync(
-        HttpContext context, GatewayPrincipal principal, List<KvMount> mounts, string fullPath, string method, bool list, Dictionary<string, string> query, CancellationToken ct)
+    private async Task KvAsync(HttpContext context, KvRequest request, List<KvMount> mounts, string fullPath, CancellationToken ct)
     {
+        (GatewayPrincipal principal, string operation, string method, bool list, _) = request;
         KvMount? mount = ResolveMount(mounts, fullPath);
         if (mount is null)
         {
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogVaultNoMount(method, fullPath, principal.Id, string.Join(", ", mounts.Select(m => m.Path)));
+            }
+
             // Unknown mount (or a mount outside the token's scope): Vault answers 403 for paths without a matching policy.
             await ErrorAsync(context, 403, "permission denied").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
             return;
@@ -723,6 +766,7 @@ public sealed class VaultRequestHandler
         int slash = rest.IndexOf('/', StringComparison.Ordinal);
         string area = slash < 0 ? rest : rest[..slash];
         string sub = slash < 0 ? string.Empty : rest[(slash + 1)..];
+        logger.LogVaultRouted(method, fullPath, operation, mount.Path, mount.Namespace.Value, area, sub);
 
         switch (area)
         {
@@ -737,37 +781,39 @@ public sealed class VaultRequestHandler
                 }).ConfigureAwait(false);
                 return;
             case "data" when sub.Length > 0 && !list:
-                await DataAsync(context, principal, mount, sub, method, query, ct).ConfigureAwait(false);
+                await DataAsync(context, request, mount, sub, ct).ConfigureAwait(false);
                 return;
             case "metadata" when list || (method == "GET" && trailingSlash) || (method == "GET" && sub.Length == 0):
-                await ListAsync(context, principal, mount, sub, ct).ConfigureAwait(false);
+                await ListAsync(context, request, mount, sub, ct).ConfigureAwait(false);
                 return;
             case "metadata" when sub.Length > 0:
-                await MetadataAsync(context, principal, mount, sub, method, ct).ConfigureAwait(false);
+                await MetadataAsync(context, request, mount, sub, ct).ConfigureAwait(false);
                 return;
             case "delete" or "undelete" or "destroy" when sub.Length > 0 && method is "POST" or "PUT":
             {
                 List<int> versions = ReadVersions(await ReadBodyAsync(context, options.MaxRequestBodySize).ConfigureAwait(false));
-                Task operation = area switch
+                Task change = area switch
                 {
                     "delete" => kv.SoftDeleteAsync(principal, mount, sub, versions, ct),
                     "undelete" => kv.UndeleteAsync(principal, mount, sub, versions, ct),
                     _ => kv.DestroyAsync(principal, mount, sub, versions, ct),
                 };
-                await operation.ConfigureAwait(false);
+                await change.ConfigureAwait(false);
                 context.Response.StatusCode = 204;
                 return;
             }
 
             default:
                 // Not a listable or known path (404, as HashiCorp Vault does for LIST on data paths).
+                logger.LogVaultUnsupportedPath(method, fullPath, mount.Path, 404, area);
                 await ErrorAsync(context, 404, list ? string.Empty : "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
         }
     }
 
-    private async Task DataAsync(HttpContext context, GatewayPrincipal principal, KvMount mount, string path, string method, Dictionary<string, string> query, CancellationToken ct)
+    private async Task DataAsync(HttpContext context, KvRequest request, KvMount mount, string path, CancellationToken ct)
     {
+        (GatewayPrincipal principal, string operation, string method, _, Dictionary<string, string> query) = request;
         switch (method)
         {
             case "GET":
@@ -781,6 +827,11 @@ public sealed class VaultRequestHandler
                 }
 
                 using KvReadResult? result = await kv.ReadAsync(principal, mount, path, version, ct).ConfigureAwait(false);
+                if (result?.Data is null)
+                {
+                    logger.LogVaultNotFound(operation, path, mount.Path);
+                }
+
                 if (result is null)
                 {
                     await ErrorAsync(context, 404, string.Empty).ConfigureAwait(false);
@@ -836,6 +887,7 @@ public sealed class VaultRequestHandler
             {
                 if (!string.Equals(context.Request.ContentType?.Split(';')[0].Trim(), "application/merge-patch+json", StringComparison.OrdinalIgnoreCase))
                 {
+                    logger.LogVaultMergePatchRequired(path, context.Request.ContentType ?? "-", "application/merge-patch+json");
                     await ErrorAsync(context, 415, VaultMessages.PatchRequiresMergePatch.GetValue(MessageLanguages.Protocol)).ConfigureAwait(false);
                     return;
                 }
@@ -849,6 +901,7 @@ public sealed class VaultRequestHandler
                 using KvReadResult? current = await kv.ReadAsync(principal, mount, path, null, ct).ConfigureAwait(false);
                 if (current?.Data is null)
                 {
+                    logger.LogVaultNotFound(operation, path, mount.Path);
                     await ErrorAsync(context, 404, string.Empty).ConfigureAwait(false);
                     return;
                 }
@@ -864,6 +917,7 @@ public sealed class VaultRequestHandler
                 context.Response.StatusCode = 204;
                 return;
             default:
+                logger.LogVaultUnsupportedPath(method, path, mount.Path, 405, operation);
                 await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
         }
@@ -883,11 +937,12 @@ public sealed class VaultRequestHandler
         }
     }
 
-    private async Task ListAsync(HttpContext context, GatewayPrincipal principal, KvMount mount, string folder, CancellationToken ct)
+    private async Task ListAsync(HttpContext context, KvRequest request, KvMount mount, string folder, CancellationToken ct)
     {
-        IReadOnlyList<string> keys = await kv.ListAsync(principal, mount, folder.Trim('/'), ct).ConfigureAwait(false);
+        IReadOnlyList<string> keys = await kv.ListAsync(request.Principal, mount, folder.Trim('/'), ct).ConfigureAwait(false);
         if (keys.Count == 0)
         {
+            logger.LogVaultNotFound(request.Operation, folder, mount.Path);
             await ErrorAsync(context, 404, string.Empty).ConfigureAwait(false); // Vault: an empty list is 404
             return;
         }
@@ -906,8 +961,9 @@ public sealed class VaultRequestHandler
         }).ConfigureAwait(false);
     }
 
-    private async Task MetadataAsync(HttpContext context, GatewayPrincipal principal, KvMount mount, string path, string method, CancellationToken ct)
+    private async Task MetadataAsync(HttpContext context, KvRequest request, KvMount mount, string path, CancellationToken ct)
     {
+        (GatewayPrincipal principal, string operation, string method, _, _) = request;
         switch (method)
         {
             case "GET":
@@ -915,6 +971,7 @@ public sealed class VaultRequestHandler
                 KvSecretMetadata? meta = await kv.GetMetadataAsync(principal, mount, path, ct).ConfigureAwait(false);
                 if (meta is null)
                 {
+                    logger.LogVaultNotFound(operation, path, mount.Path);
                     await ErrorAsync(context, 404, string.Empty).ConfigureAwait(false);
                     return;
                 }
@@ -973,15 +1030,28 @@ public sealed class VaultRequestHandler
                 context.Response.StatusCode = 204;
                 return;
             default:
+                logger.LogVaultUnsupportedPath(method, path, mount.Path, 405, operation);
                 await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
                 return;
         }
     }
 
+    /// <summary>The authenticated parts of a KV request that every KV endpoint needs.</summary>
+    /// <param name="Principal">The principal.</param>
+    /// <param name="Operation">The operation name, for the log.</param>
+    /// <param name="Method">The HTTP method, upper case.</param>
+    /// <param name="List">Whether the request lists keys.</param>
+    /// <param name="Query">The query parameters.</param>
+    private sealed record KvRequest(GatewayPrincipal Principal, string Operation, string Method, bool List, Dictionary<string, string> Query);
+
     /// <summary>What one request was about, filled in while it is handled.</summary>
     private sealed class RequestInfo
     {
         public string Operation { get; set; } = "unknown";
+
+        public string Method { get; set; } = string.Empty;
+
+        public string Path { get; set; } = string.Empty;
 
         public string? Principal { get; set; }
 

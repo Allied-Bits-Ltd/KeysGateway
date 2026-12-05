@@ -18,6 +18,7 @@ public sealed class ActivateHandler(ManagedObjectService service) : IKmipOperati
     {
         ArgumentNullException.ThrowIfNull(context);
         string uid = context.ResolveUniqueIdentifier(payload);
+        KmipHandlerLog.ObjectOperation(context, Operation, uid);
         await service.ActivateAsync(context.Principal, uid, cancellationToken).ConfigureAwait(false);
         context.IdPlaceholder = uid;
         return KmipAttributeRequests.Payload(uid);

@@ -16,12 +16,24 @@ public static class NamespaceHealth
     /// <param name="ns">The namespace.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>Whether the namespace can serve requests, and a short description without secrets.</returns>
-    public static async Task<(bool Ready, string Detail)> CheckAsync(GatewayNamespace ns, CancellationToken cancellationToken)
+    public static Task<(bool Ready, string Detail)> CheckAsync(GatewayNamespace ns, CancellationToken cancellationToken)
+        => CheckAsync(ns, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, cancellationToken);
+
+    /// <summary>
+    /// Checks one namespace and logs the root-key steps (Debug and Trace: load, pin check, unwrap failure). Each call
+    /// unwraps the root key afresh, so it costs one KEK call.
+    /// </summary>
+    /// <param name="ns">The namespace.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>Whether the namespace can serve requests, and a short description without secrets.</returns>
+    public static async Task<(bool Ready, string Detail)> CheckAsync(GatewayNamespace ns, Microsoft.Extensions.Logging.ILogger logger, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(ns);
+        ArgumentNullException.ThrowIfNull(logger);
         try
         {
-            using NamespaceKeys? keys = await NamespaceKeyring.LoadExistingAsync(ns, cancellationToken).ConfigureAwait(false);
+            using NamespaceKeys? keys = await NamespaceKeyring.LoadExistingAsync(ns, logger, cancellationToken).ConfigureAwait(false);
             return (true, keys is null ? CoreMessages.HealthNoRootKeyYet.CurrentValue : CoreMessages.HealthRootKeyUnwrapped.CurrentValue);
         }
         catch (StorageUnavailableException)

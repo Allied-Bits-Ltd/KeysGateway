@@ -1,5 +1,8 @@
 using KeysGateway.Kmip.Protocol;
+using KeysGateway.Kmip.Translations;
 using KeysGateway.Kmip.Ttlv;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Kmip.Server;
 
@@ -24,9 +27,17 @@ public sealed class DiscoverVersionsHandler : IKmipOperationHandler
             requested.Add(new KmipVersion(major.IntegerValue, minor.IntegerValue));
         }
 
-        IEnumerable<KmipVersion> result = requested.Count == 0
-            ? KmipEngine.SupportedVersions
-            : requested.Where(KmipEngine.SupportedVersions.Contains).Distinct();
+        List<KmipVersion> result = requested.Count == 0
+            ? [.. KmipEngine.SupportedVersions]
+            : [.. requested.Where(KmipEngine.SupportedVersions.Contains).Distinct()];
+        if (context.Logger.IsEnabled(LogLevel.Debug))
+        {
+            context.Logger.LogVersionsDiscovered(
+                context.Principal.Id,
+                KmipHandlerLog.List(requested.Select(v => v.ToString())),
+                KmipHandlerLog.List(result.Select(v => v.ToString())));
+        }
+
         List<TtlvItem> children = [];
         foreach (KmipVersion v in result)
         {

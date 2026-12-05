@@ -1,9 +1,11 @@
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using KeysGateway.Storage.Sql.Translations;
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Storage.Sql;
 
@@ -37,10 +39,12 @@ public class SqlMetadataStore : IMetadataStore
     /// <summary>Initializes a new instance of the <see cref="SqlMetadataStore"/> class.</summary>
     /// <param name="connectionFactory">Creates a new, unopened connection to the database.</param>
     /// <param name="dialect">The database dialect.</param>
-    public SqlMetadataStore(Func<DbConnection> connectionFactory, ISqlDialect dialect)
+    /// <param name="logger">The logger for diagnostics, or <see langword="null"/> for none.</param>
+    public SqlMetadataStore(Func<DbConnection> connectionFactory, ISqlDialect dialect, Microsoft.Extensions.Logging.ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         ArgumentNullException.ThrowIfNull(dialect);
+        Logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         this.connectionFactory = connectionFactory;
         this.dialect = dialect;
         pNs = dialect.ParameterName("ns");
@@ -63,6 +67,9 @@ public class SqlMetadataStore : IMetadataStore
     /// <summary>Gets the dialect.</summary>
     protected ISqlDialect Dialect => dialect;
 
+    /// <summary>Gets the logger for diagnostics (Debug and Trace). It never receives stored values.</summary>
+    protected Microsoft.Extensions.Logging.ILogger Logger { get; }
+
     /// <summary>
     /// Creates or upgrades the schema to the latest version (forward-only). Refuses a database whose schema is newer
     /// than this software.
@@ -72,6 +79,7 @@ public class SqlMetadataStore : IMetadataStore
     /// <exception cref="InvalidOperationException">The database schema is newer than this software supports.</exception>
     public async Task EnsureSchemaAsync(CancellationToken cancellationToken)
     {
+        long start = Stopwatch.GetTimestamp();
         try
         {
             DbConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -87,6 +95,7 @@ public class SqlMetadataStore : IMetadataStore
                 }
 
                 int before = await ReadSchemaVersionAsync(connection, null, cancellationToken).ConfigureAwait(false);
+                Logger.LogSqlSchemaChecked(before, dialect.LatestSchemaVersion);
                 if (before > 0 && before < dialect.LatestSchemaVersion)
                 {
                     await BeforeMigrationAsync(before, dialect.LatestSchemaVersion, cancellationToken).ConfigureAwait(false);
@@ -106,7 +115,9 @@ public class SqlMetadataStore : IMetadataStore
 
                     for (int version = current + 1; version <= dialect.LatestSchemaVersion; version++)
                     {
-                        foreach (string statement in dialect.GetMigrationStatements(version))
+                        IReadOnlyList<string> statements = dialect.GetMigrationStatements(version);
+                        Logger.LogSqlMigrationStep(version, statements.Count);
+                        foreach (string statement in statements)
                         {
                             await ExecuteAsync(connection, transaction, statement, cancellationToken).ConfigureAwait(false);
                         }
@@ -120,12 +131,16 @@ public class SqlMetadataStore : IMetadataStore
                     }
 
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    if (current < dialect.LatestSchemaVersion)
+                    {
+                        Logger.LogSqlMigrationCompleted(current, dialect.LatestSchemaVersion, ElapsedMs(start));
+                    }
                 }
             }
         }
         catch (DbException ex) when (dialect.IsTransient(ex))
         {
-            throw Unavailable(ex);
+            throw Unavailable(ex, "schema", string.Empty, start);
         }
     }
 
@@ -135,6 +150,7 @@ public class SqlMetadataStore : IMetadataStore
         ArgumentNullException.ThrowIfNull(document);
         string ns = Namespace(key);
         List<KeyValuePair<string, string>> fields = IndexFields(document.Index);
+        long start = Stopwatch.GetTimestamp();
         try
         {
             DbConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -143,6 +159,7 @@ public class SqlMetadataStore : IMetadataStore
                 DbTransaction transaction = await dialect.BeginWriteTransactionAsync(connection, cancellationToken).ConfigureAwait(false);
                 await using (transaction.ConfigureAwait(false))
                 {
+                    int rows;
                     try
                     {
                         DbCommand insert = CreateCommand(connection, transaction, insertSql);
@@ -152,24 +169,26 @@ public class SqlMetadataStore : IMetadataStore
                             AddParameter(insert, pKey, DbType.String, key.Key);
                             AddParameter(insert, pBody, DbType.Binary, document.Body.ToArray());
                             AddParameter(insert, pIdx, DbType.Binary, IndexCodec.Encode(fields));
-                            await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                            rows = await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                         }
                     }
                     catch (DbException ex) when (dialect.IsDuplicateKey(ex))
                     {
                         await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                        Logger.LogSqlInsertExists(ns, key.Key, ElapsedMs(start));
                         return null;
                     }
 
                     await InsertIndexRowsAsync(connection, transaction, ns, key.Key, fields, cancellationToken).ConfigureAwait(false);
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    Logger.LogSqlInsert(ns, key.Key, rows, 1, document.Body.Length, fields.Count, ElapsedMs(start));
                     return new ETag(1);
                 }
             }
         }
         catch (DbException ex) when (dialect.IsTransient(ex))
         {
-            throw Unavailable(ex);
+            throw Unavailable(ex, "insert", ns, start);
         }
     }
 
@@ -177,6 +196,7 @@ public class SqlMetadataStore : IMetadataStore
     public async Task<MetaEntry?> GetAsync(MetaKey key, CancellationToken cancellationToken)
     {
         string ns = Namespace(key);
+        long start = Stopwatch.GetTimestamp();
         try
         {
             DbConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -192,17 +212,20 @@ public class SqlMetadataStore : IMetadataStore
                     {
                         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                         {
+                            Logger.LogSqlSelectMissing(ns, key.Key, ElapsedMs(start));
                             return null;
                         }
 
-                        return ReadEntry(reader, key, firstColumn: 0);
+                        MetaEntry entry = ReadEntry(reader, key, firstColumn: 0);
+                        Logger.LogSqlSelect(ns, key.Key, entry.ETag.Version, entry.Document.Body.Length, ElapsedMs(start));
+                        return entry;
                     }
                 }
             }
         }
         catch (DbException ex) when (dialect.IsTransient(ex))
         {
-            throw Unavailable(ex);
+            throw Unavailable(ex, "select", ns, start);
         }
     }
 
@@ -212,6 +235,7 @@ public class SqlMetadataStore : IMetadataStore
         ArgumentNullException.ThrowIfNull(document);
         string ns = Namespace(key);
         List<KeyValuePair<string, string>> fields = IndexFields(document.Index);
+        long start = Stopwatch.GetTimestamp();
         try
         {
             DbConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -235,6 +259,7 @@ public class SqlMetadataStore : IMetadataStore
                     if (affected != 1)
                     {
                         await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                        Logger.LogSqlUpdateCasConflict(ns, key.Key, expected.Version, affected, ElapsedMs(start));
                         return null;
                     }
 
@@ -243,18 +268,20 @@ public class SqlMetadataStore : IMetadataStore
                     {
                         AddParameter(delete, pNs, DbType.String, ns);
                         AddParameter(delete, pKey, DbType.String, key.Key);
-                        await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        int deleted = await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        Logger.LogSqlIndexRows("delete-index", ns, key.Key, deleted);
                     }
 
                     await InsertIndexRowsAsync(connection, transaction, ns, key.Key, fields, cancellationToken).ConfigureAwait(false);
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    Logger.LogSqlUpdateCas(ns, key.Key, expected.Version, affected, expected.Version + 1, document.Body.Length, fields.Count, ElapsedMs(start));
                     return new ETag(expected.Version + 1);
                 }
             }
         }
         catch (DbException ex) when (dialect.IsTransient(ex))
         {
-            throw Unavailable(ex);
+            throw Unavailable(ex, "update-cas", ns, start);
         }
     }
 
@@ -381,8 +408,16 @@ public class SqlMetadataStore : IMetadataStore
         return new MetaEntry(key, new MetaDocument(body, IndexCodec.Decode(idx)), new ETag(version));
     }
 
-    private static StorageUnavailableException Unavailable(DbException ex)
-        => new(SqlStorageMessages.DatabaseUnavailable.CurrentValue, ex);
+    /// <summary>Returns the milliseconds elapsed since <paramref name="start"/> (a <see cref="Stopwatch"/> timestamp), for logs.</summary>
+    /// <param name="start">The start timestamp.</param>
+    /// <returns>The elapsed milliseconds, rounded to two decimals.</returns>
+    private static double ElapsedMs(long start) => Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
+
+    private StorageUnavailableException Unavailable(DbException ex, string statement, string ns, long start)
+    {
+        Logger.LogSqlDatabaseUnavailable(statement, ns, ElapsedMs(start), ex.GetType().Name, ex.ErrorCode);
+        return new StorageUnavailableException(SqlStorageMessages.DatabaseUnavailable.CurrentValue, ex);
+    }
 
     private async Task InsertIndexRowsAsync(
         DbConnection connection,
@@ -404,12 +439,15 @@ public class SqlMetadataStore : IMetadataStore
             AddParameter(insert, pKey, DbType.String, key);
             DbParameter fieldParameter = AddParameter(insert, pField, DbType.String, string.Empty);
             DbParameter valueParameter = AddParameter(insert, pValue, DbType.String, string.Empty);
+            int rows = 0;
             foreach (KeyValuePair<string, string> field in fields)
             {
                 fieldParameter.Value = field.Key;
                 valueParameter.Value = field.Value;
-                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                rows += await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
+
+            Logger.LogSqlIndexRows("insert-index", ns, key, rows);
         }
     }
 
@@ -430,6 +468,7 @@ public class SqlMetadataStore : IMetadataStore
     private async Task<List<MetaEntry>> QueryPageAsync(MetaPartition partition, MetaFilter filter, MetaPage page, CancellationToken cancellationToken)
     {
         string ns = partition.Namespace.Value;
+        long start = Stopwatch.GetTimestamp();
         try
         {
             DbConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -490,13 +529,19 @@ public class SqlMetadataStore : IMetadataStore
                         }
                     }
 
+                    if (Logger.IsEnabled(LogLevel.Trace))
+                    {
+                        string names = string.Join(",", filter.IndexEquals.Select(c => c.Key));
+                        Logger.LogSqlQueryIndex(ns, filter.KeyPrefix, page.AfterKey ?? string.Empty, names, page.Limit, entries.Count, ElapsedMs(start));
+                    }
+
                     return entries;
                 }
             }
         }
         catch (DbException ex) when (dialect.IsTransient(ex))
         {
-            throw Unavailable(ex);
+            throw Unavailable(ex, "query-index", ns, start);
         }
     }
 }

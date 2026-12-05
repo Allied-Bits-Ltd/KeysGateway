@@ -2,5 +2,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\KeysGateway.Abstractions\KeysGateway.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
+    <ProjectReference Include="..\KeysGateway.TestUtilities\KeysGateway.TestUtilities.csproj" />
   </ItemGroup>
 </Project>

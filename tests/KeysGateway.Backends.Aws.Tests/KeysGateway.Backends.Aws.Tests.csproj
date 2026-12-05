@@ -2,6 +2,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\KeysGateway.Backends.Aws\KeysGateway.Backends.Aws.csproj" />
     <ProjectReference Include="..\..\src\KeysGateway.Core\KeysGateway.Core.csproj" />
+    <ProjectReference Include="..\KeysGateway.TestUtilities\KeysGateway.TestUtilities.csproj" />
   </ItemGroup>
   <!-- Behaviour shared by every implementation (linked source, see tests/Shared). -->
   <ItemGroup>

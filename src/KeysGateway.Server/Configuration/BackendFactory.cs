@@ -55,22 +55,23 @@ internal static class BackendFactory
     }
 
     public static async Task<(IMaterialStore? Store, IKeyProtector? Protector)> BuildAsync(
-        string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, CancellationToken ct)
+        string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
     {
         string where = "Backends:" + name;
         TokenCredential? azureCredential = null;
         TokenCredential AzureCredential()
         {
+            // Validate refused a credential kind that Production does not allow; the credential choice is logged here.
             AzureCredentialConfiguration c = backend.AzureCredential;
-            return azureCredential ??= AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath);
+            return azureCredential ??= AzureCredentialFactory.Create(c.Kind, c.ClientId, c.TenantId, c.CertificatePath, loggers.CreateLogger(typeof(AzureCredentialFactory)));
         }
 
         IMaterialStore? store = null;
         try
         {
             store = backend.Store.Type == "SqliteMaterial"
-                ? await BuildSqliteMaterialAsync(where, backend.Store, backups, ct).ConfigureAwait(false)
-                : BuildStore(backend, AzureCredential);
+                ? await BuildSqliteMaterialAsync(where, backend.Store, backups, loggers, ct).ConfigureAwait(false)
+                : BuildStore(backend, AzureCredential, loggers);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException or IOException or UnauthorizedAccessException)
         {
@@ -84,13 +85,13 @@ internal static class BackendFactory
 
         if (store is not null && backend.Store.CacheCapacity > 0)
         {
-            store = new CachingMaterialStore(store, backend.Store.CacheCapacity);
+            store = new CachingMaterialStore(store, backend.Store.CacheCapacity) { Logger = loggers.CreateLogger<CachingMaterialStore>() };
         }
 
         IKeyProtector? protector = null;
         try
         {
-            protector = BuildProtector(where, backend, environment, errors, AzureCredential);
+            protector = BuildProtector(where, backend, environment, errors, AzureCredential, loggers);
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException)
         {
@@ -148,10 +149,10 @@ internal static class BackendFactory
         }
     }
 
-    private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(string where, MaterialStoreConfiguration s, List<SqliteMaterialBackup> backups, CancellationToken ct)
+    private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(string where, MaterialStoreConfiguration s, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
     {
         string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.GetFullPath(s.BackupDirectory);
-        SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path! }, ct).ConfigureAwait(false);
+        SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path!, Logger = loggers.CreateLogger<SqliteMaterialStore>() }, ct).ConfigureAwait(false);
         if (backupDir is not null)
         {
             backups.Add(new SqliteMaterialBackup(where["Backends:".Length..], store, backupDir, s.BackupInterval, s.BackupRetention));
@@ -195,33 +196,36 @@ internal static class BackendFactory
         }
     }
 
-    private static IMaterialStore BuildStore(BackendConfiguration backend, Func<TokenCredential> azureCredential)
+    private static IMaterialStore BuildStore(BackendConfiguration backend, Func<TokenCredential> azureCredential, ILoggerFactory loggers)
     {
         MaterialStoreConfiguration s = backend.Store;
         switch (s.Type)
         {
             case "InMemory":
-                return new InMemoryMaterialStore();
+                return new InMemoryMaterialStore { Logger = loggers.CreateLogger<InMemoryMaterialStore>() };
             case "AwsSecretsManager":
                 return new AwsSecretsManagerMaterialStore(new AwsSecretsManagerStoreOptions
                 {
                     Region = s.Region!,
                     Prefix = s.Prefix ?? "keysgateway",
                     KmsKeyId = s.KmsKeyId,
+                    Logger = loggers.CreateLogger<AwsSecretsManagerMaterialStore>(),
                 });
             default: // AzureKeyVaultSecrets: the others are refused by Validate
-                return new AzureKeyVaultSecretsMaterialStore(new AzureKeyVaultSecretsStoreOptions { VaultUri = new Uri(s.VaultUri!), Prefix = s.Prefix ?? "kg" }, azureCredential());
+                return new AzureKeyVaultSecretsMaterialStore(
+                    new AzureKeyVaultSecretsStoreOptions { VaultUri = new Uri(s.VaultUri!), Prefix = s.Prefix ?? "kg", Logger = loggers.CreateLogger<AzureKeyVaultSecretsMaterialStore>() },
+                    azureCredential());
         }
     }
 
     // Without DevelopmentKeyEnvironmentVariable the key is random and lives only as long as the process (tests and
     // throw-away runs). A variable that is named but unset or malformed is an error, not a silent random key: the
     // stored material would become unreadable at the next restart.
-    private static DevelopmentKeyProtector? BuildDevelopmentProtector(string where, string? variable, Func<string, string?> environment, List<string> errors)
+    private static DevelopmentKeyProtector? BuildDevelopmentProtector(string where, string? variable, Func<string, string?> environment, List<string> errors, ILogger logger)
     {
         if (string.IsNullOrEmpty(variable))
         {
-            return new DevelopmentKeyProtector();
+            return new DevelopmentKeyProtector { Logger = logger };
         }
 
         string? b64 = environment(variable);
@@ -240,7 +244,7 @@ internal static class BackendFactory
                 return null;
             }
 
-            return new DevelopmentKeyProtector(KeyMaterial.CopyFrom(key.AsSpan(0, length)), "dev-" + variable); // takes ownership
+            return new DevelopmentKeyProtector(KeyMaterial.CopyFrom(key.AsSpan(0, length)), "dev-" + variable) { Logger = logger }; // takes ownership
         }
         finally
         {
@@ -259,7 +263,7 @@ internal static class BackendFactory
                     errors.Add(ServerMessages.ConfigDevelopmentProtectorRefused.Filled(where));
                 }
 
-                using (DevelopmentKeyProtector? development = BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors))
+                using (DevelopmentKeyProtector? development = BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance))
                 {
                     if (production && development is not null && !development.Capabilities.IsProductionGrade)
                     {
@@ -292,18 +296,19 @@ internal static class BackendFactory
         }
     }
 
-    private static IKeyProtector? BuildProtector(string where, BackendConfiguration backend, Func<string, string?> environment, List<string> errors, Func<TokenCredential> azureCredential)
+    private static IKeyProtector? BuildProtector(
+        string where, BackendConfiguration backend, Func<string, string?> environment, List<string> errors, Func<TokenCredential> azureCredential, ILoggerFactory loggers)
     {
         ProtectorConfiguration p = backend.Protector;
         switch (p.Type)
         {
             case "Development":
-                return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors);
+                return BuildDevelopmentProtector(where, p.DevelopmentKeyEnvironmentVariable, environment, errors, loggers.CreateLogger<DevelopmentKeyProtector>());
             case "AwsKms":
-                return new AwsKmsKeyProtector(new AwsKmsProtectorOptions { Region = p.Region!, KeyId = p.KeyId!, AllowedKeyArns = [.. p.AllowedKeyArns] });
+                return new AwsKmsKeyProtector(new AwsKmsProtectorOptions { Region = p.Region!, KeyId = p.KeyId!, AllowedKeyArns = [.. p.AllowedKeyArns], Logger = loggers.CreateLogger<AwsKmsKeyProtector>() });
             default: // AzureKeyVaultKey: the others are refused by Validate
                 return new AzureKeyVaultKeyProtector(
-                    new AzureKeyVaultKeyProtectorOptions { KeyId = new Uri(p.KeyId!), Algorithm = p.Algorithm ?? "RSA-OAEP-256" },
+                    new AzureKeyVaultKeyProtectorOptions { KeyId = new Uri(p.KeyId!), Algorithm = p.Algorithm ?? "RSA-OAEP-256", Logger = loggers.CreateLogger<AzureKeyVaultKeyProtector>() },
                     azureCredential());
         }
     }

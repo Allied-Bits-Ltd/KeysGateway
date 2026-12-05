@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -53,7 +55,7 @@ public sealed class KmipTlsListener : BackgroundService
         this.options = options;
         this.engine = engine;
         this.logger = logger;
-        authenticator = new ClientCertificateAuthenticator(options);
+        authenticator = new ClientCertificateAuthenticator(options) { Logger = logger };
         connections = new SemaphoreSlim(options.MaxConnections, options.MaxConnections);
         handshakes = new SemaphoreSlim(options.MaxPendingHandshakes, options.MaxPendingHandshakes);
     }
@@ -79,7 +81,7 @@ public sealed class KmipTlsListener : BackgroundService
             throw new ArgumentException(KmipMessages.ServerCertificateHasNoPrivateKey.CurrentValue, nameof(updated));
         }
 
-        ClientCertificateAuthenticator nextAuthenticator = new(updated); // validates the rules
+        ClientCertificateAuthenticator nextAuthenticator = new(updated) { Logger = logger }; // validates the rules
         SslStreamCertificateContext nextContext = SslStreamCertificateContext.Create(certificate, updated.ServerCertificateChain, offline: true);
         authenticator = nextAuthenticator;
         certificateContext = nextContext;
@@ -166,6 +168,12 @@ public sealed class KmipTlsListener : BackgroundService
         bool inHandshake = true;
         bool hasSlot = false;
         X509Certificate2? clientCert = null;
+        ConnectionState state = new();
+        if (logger.IsEnabled(LogLevel.Debug))
+        {
+            logger.LogConnectionAccepted(remote, options.MaxPendingHandshakes - handshakes.CurrentCount, (long)options.HandshakeTimeout.TotalMilliseconds);
+        }
+
         try
         {
             socket.NoDelay = true;
@@ -183,12 +191,17 @@ public sealed class KmipTlsListener : BackgroundService
 
             LeaveHandshake(address);
             inHandshake = false;
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogTlsEstablished(remote, KmipEngine.Milliseconds(Stopwatch.GetElapsedTime(state.Opened)), ssl.SslProtocol, ssl.NegotiatedCipherSuite);
+            }
 
             if (ModernCipherSuites.NeedsPostHandshakeCheck && !ModernCipherSuites.IsAllowed(ssl.NegotiatedCipherSuite))
             {
                 // Windows applies the OS cipher policy during the handshake; enforce the modern cipher-suite policy here instead.
                 GatewayMetrics.TlsRejected("kmip", "cipher");
                 logger.LogCipherRefused(remote, ssl.NegotiatedCipherSuite);
+                state.Cause = "refused";
                 return;
             }
 
@@ -196,53 +209,78 @@ public sealed class KmipTlsListener : BackgroundService
             {
                 logger.LogConnectionLimit(socket.RemoteEndPoint);
                 GatewayMetrics.TlsRejected("kmip", "limit");
+                state.Cause = "refused";
                 return;
             }
 
             hasSlot = true;
             GatewayMetrics.KmipConnection(1);
             countedConnection = true;
+            logger.LogConnectionSlotTaken(remote, connections.CurrentCount, options.MaxConnections);
 
             KmipConnectionContext context;
             if (ssl.RemoteCertificate is not null)
             {
                 clientCert = X509CertificateLoader.LoadCertificate(ssl.RemoteCertificate.GetRawCertData());
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    logger.LogClientCertificate(
+                        remote,
+                        clientCert.Subject,
+                        clientCert.Issuer,
+                        clientCert.SerialNumber,
+                        clientCert.Thumbprint,
+                        clientCert.NotAfter.ToUniversalTime().ToString("u", CultureInfo.InvariantCulture));
+                }
+
                 context = auth.CreateContext(clientCert, remote);
-                logger.LogConnected(remote, context.Principal?.Id ?? KmipMessages.PrincipalNoMatchingClientRule.CurrentValue, ssl.SslProtocol);
+                state.Principal = context.Principal?.Id ?? KmipMessages.PrincipalNoMatchingClientRule.CurrentValue;
             }
             else
             {
                 context = new KmipConnectionContext(null, remote);
-                logger.LogConnected(remote, KmipMessages.PrincipalNoClientCertificate.CurrentValue, ssl.SslProtocol);
+                logger.LogNoClientCertificate(remote);
+                state.Principal = KmipMessages.PrincipalNoClientCertificate.CurrentValue;
             }
 
-            await ServeAsync(ssl, new Session(auth, context, clientCert, remote), stoppingToken).ConfigureAwait(false);
+            logger.LogConnected(remote, state.Principal, ssl.SslProtocol);
+            await ServeAsync(ssl, new Session(auth, context, clientCert, remote), state, stoppingToken).ConfigureAwait(false);
         }
         catch (AuthenticationException)
         {
+            state.Cause = "handshake-failed";
             logger.LogHandshakeFailed(remote, KmipMessages.HandshakeAuthenticationFailed.CurrentValue);
             GatewayMetrics.TlsRejected("kmip", "handshake");
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {
+            state.Cause = "timeout";
             logger.LogTimeout(remote);
+            logger.LogTimeoutPhase(remote, state.Phase, (long)TimeoutOf(state.Phase).TotalMilliseconds);
         }
         catch (OperationCanceledException)
         {
-            // shutting down
+            state.Cause = "shutdown";
         }
         catch (IOException)
         {
+            state.Cause = "io-error";
             logger.LogDisconnected(remote);
         }
         catch (TtlvFormatException ex)
         {
+            state.Cause = "framing-error";
             logger.LogFramingError(remote, ex.ErrorCode);
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                logger.LogFramingDetail(remote, ex.ErrorCode, ex.Offset);
+            }
         }
 #pragma warning disable CA1031 // Last resort: one connection's unexpected failure must be logged, not lost with the task.
         catch (Exception ex) when (ex is not OperationCanceledException)
 #pragma warning restore CA1031
         {
+            state.Cause = "error";
             logger.LogUnexpected(remote, ex.GetType().Name);
         }
         finally
@@ -263,43 +301,88 @@ public sealed class KmipTlsListener : BackgroundService
             {
                 connections.Release();
             }
+
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogConnectionClosed(remote, state.Principal, state.Cause, state.Requests, KmipEngine.Milliseconds(Stopwatch.GetElapsedTime(state.Opened)));
+            }
         }
     }
 
-    private async Task ServeAsync(SslStream ssl, Session session, CancellationToken stoppingToken)
+    private TimeSpan TimeoutOf(string phase) => phase switch
     {
+        ConnectionState.HandshakePhase => options.HandshakeTimeout,
+        ConnectionState.IdlePhase => options.IdleTimeout,
+        _ => options.MessageReadTimeout,
+    };
+
+    private async Task ServeAsync(SslStream ssl, Session session, ConnectionState state, CancellationToken stoppingToken)
+    {
+        bool trace = logger.IsEnabled(LogLevel.Trace);
+        KmipConnectionContext served = session.Context;
         while (true)
         {
             byte[]? request;
+            state.Phase = ConnectionState.IdlePhase;
             using (CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
             {
                 // The idle timeout bounds the wait for the next request; once its first byte arrives, the message read
                 // timeout bounds the rest, so a slow sender cannot stretch one message over the idle timeout.
                 idle.CancelAfter(options.IdleTimeout);
-                request = await TtlvFraming.ReadMessageAsync(ssl, options.MaxMessageSize, options.MessageReadTimeout, idle.Token, stoppingToken).ConfigureAwait(false);
+                try
+                {
+                    request = await TtlvFraming.ReadMessageAsync(ssl, options.MaxMessageSize, options.MessageReadTimeout, idle.Token, stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!idle.IsCancellationRequested)
+                {
+                    state.Phase = ConnectionState.MessagePhase; // the message read timeout, not the idle timeout
+                    throw;
+                }
             }
 
             if (request is not null && !session.Refresh(authenticator, this))
             {
                 CryptographicOperations.ZeroMemory(request);
+                state.Cause = "certificate-expired";
                 return; // the client certificate expired: close the connection
             }
 
             KmipConnectionContext context = session.Context;
+            if (!ReferenceEquals(context, served))
+            {
+                served = context; // re-matched after a reload
+                state.Principal = context.Principal?.Id ?? KmipMessages.PrincipalNoMatchingClientRule.CurrentValue;
+            }
 
             if (request is null)
             {
+                state.Cause = "client-closed";
                 return; // clean close
             }
 
+            int number = ++state.Requests;
+            state.Phase = ConnectionState.ProcessPhase;
+            logger.LogMessageRead(number, request.Length, session.Remote);
+            long received = trace ? Stopwatch.GetTimestamp() : 0;
             byte[]? response = null;
             try
             {
                 response = await engine.ProcessAsync(request, context, stoppingToken).ConfigureAwait(false);
+                long processed = trace ? Stopwatch.GetTimestamp() : 0;
+                state.Phase = ConnectionState.WritePhase;
                 using CancellationTokenSource write = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 write.CancelAfter(options.MessageReadTimeout);
                 await ssl.WriteAsync(response, write.Token).ConfigureAwait(false);
                 await ssl.FlushAsync(write.Token).ConfigureAwait(false);
+                if (trace)
+                {
+                    logger.LogResponseWritten(
+                        number,
+                        response.Length,
+                        session.Remote,
+                        KmipEngine.Milliseconds(Stopwatch.GetElapsedTime(received, processed)),
+                        KmipEngine.Milliseconds(Stopwatch.GetElapsedTime(processed)));
+                }
             }
             finally
             {
@@ -312,6 +395,7 @@ public sealed class KmipTlsListener : BackgroundService
 
             if (context.Principal is null)
             {
+                state.Cause = "unknown-client";
                 return; // a certificate matching no client rule gets one denied response, then the connection closes
             }
         }
@@ -324,6 +408,7 @@ public sealed class KmipTlsListener : BackgroundService
             int pending = pendingByAddress.GetValueOrDefault(address);
             if (pending >= options.MaxPendingHandshakesPerAddress || !handshakes.Wait(0))
             {
+                logger.LogHandshakeSlotRefused(address, pending, options.MaxPendingHandshakesPerAddress, handshakes.CurrentCount, options.MaxPendingHandshakes);
                 return false;
             }
 
@@ -390,6 +475,8 @@ public sealed class KmipTlsListener : BackgroundService
 
         public KmipConnectionContext Context { get; private set; } = context;
 
+        public string Remote => remote;
+
         public bool Refresh(ClientCertificateAuthenticator current, KmipTlsListener owner)
         {
             if (certificate is null)
@@ -412,5 +499,25 @@ public sealed class KmipTlsListener : BackgroundService
 
             return true;
         }
+    }
+
+    /// <summary>What a connection is doing and has done, for its log messages.</summary>
+    private sealed class ConnectionState
+    {
+        public const string HandshakePhase = "handshake";
+        public const string IdlePhase = "idle";
+        public const string MessagePhase = "message";
+        public const string ProcessPhase = "process";
+        public const string WritePhase = "write";
+
+        public long Opened { get; } = Stopwatch.GetTimestamp();
+
+        public string Phase { get; set; } = HandshakePhase;
+
+        public string Principal { get; set; } = "?";
+
+        public string Cause { get; set; } = "?";
+
+        public int Requests { get; set; }
     }
 }
