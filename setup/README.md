@@ -282,6 +282,28 @@ uninstalls the real service for the host architecture; it refuses to run when Ke
 removes everything it created at the end.
 
 ```powershell
+pwsh setup/test/run-linux-tests.ps1 -ArtifactsDir <dir N> -NextArtifactsDir <dir N+1> -DockerContext <name> [-Arch x64|arm64] [-Distributions ubuntu-24.04,debian-12,rocky-9] [-ScriptsFromSource] [-KeepContainers]
+```
+
+Run two builds with `-Packages linux` first, the second with a higher `-VersionOverride` (for the upgrade tests),
+into separate artifacts directories. For each distribution the test builds an image with systemd, starts a
+privileged container with systemd as PID 1 on the Docker engine of `-DockerContext` (or `-DockerHost <uri>`; the
+engine's architecture must match `-Arch`) and runs `setup/test/linux-package-test.sh` in it as root: argument,
+language and pre-check errors; a silent installation without a configuration (exit 10); a silent installation with a
+Development configuration and a pepper file (service active, `/health/live` 200, the hardening settings in
+`systemctl show` and in the running process, the service user, name resolution under the address-family restriction,
+neither the pepper nor the development key in the journal, in a process command line or in the install log); an
+upgrade of a stopped and disabled service (kept so) and of a running one (restarted, configuration, pepper and data
+kept); a reinstallation of the same version in German and with a language that has no translation; uninstall with and
+without `--purge-config` and `dpkg --purge` / `rpm -e` (data kept); an invalid configuration (exit 10, errors in the
+journal); a custom data directory; an interactive installation through a terminal; and a missing libssl with
+`--no-deps` (the missing package is named). Docker containers create no credentials directory for `LoadCredential=`,
+so the test adds a drop-in that gives the service a copy of the pepper in a runtime directory instead; the checks that
+depend on it are marked `[container substitute]`, and `LoadCredential=` itself (and `keysgateway config validate` run
+by root) must be checked on a real systemd host. The output of each container goes to
+`<ArtifactsDir>/logs/linux-test-<distribution>-<arch>.log`.
+
+```powershell
 pwsh setup/test/xcopy-test.ps1 [-DockerContext <name>] [-SkipUpgrade]
 ```
 
