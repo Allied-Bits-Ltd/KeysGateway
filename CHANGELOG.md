@@ -42,9 +42,16 @@ The first release will be 1.0.0.
   with a configurable number of old files kept, owner-only on Linux and macOS. A failed write never stops the gateway
   (events 5305–5307). A relative path is resolved against the content root.
 - `Logging:EventLog:SourceName` sets the Windows Event Log source.
+- `Kmip:IdleTimeoutSeconds` (default 120, 0 turns it off) sets how long a KMIP connection may wait for its next
+  request. The MySQL KMIP keyring keeps one connection open and does not reconnect before a request, so it needs 0 or
+  a longer value.
+- End-to-end tests with Percona Server for MySQL 8.4 (KMIP and Vault keyrings) and Percona Server for MongoDB 8.0
+  (KMIP and Vault encryption at rest), in `interop/mysql` and `interop/mongodb`, and client setup for both in the
+  user guide.
 
 ### Changed
 
+- The KMIP idle timeout was fixed at 120 seconds; it is now configurable (see above).
 - The SQLite material store uses the configured busy timeout; it always waited 5 seconds for a locked database.
 - The Windows Event Log source is `KeysGateway` (it was `.NET Runtime` in a console and `KeysGateway.Server` as a
   service). Register it once as an administrator; the installer does.

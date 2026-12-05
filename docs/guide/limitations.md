@@ -102,7 +102,6 @@ refused with Invalid Field.
   read 2.0 responses, so only KMIP 1.2 to 1.4 were run with it.
 - **kmipclient built from source.** The pg_tde runs used the real client inside the pg_tde binaries, but kmipclient was
   not built and tested on its own.
-- **MySQL and MongoDB** have not been tested end to end over KMIP or Vault.
 
 ## Vault API coverage
 
@@ -202,6 +201,29 @@ check left out applies only to the SQLite store). Not exercised:
 
 - pg_tde 2.3.0 from an official Percona build (none was published at the time of testing);
 - a standby during a gateway outage, failover and promotion, and `pg_tde_rewind`.
+
+## MySQL and MongoDB coverage
+
+Percona Server for MySQL 8.4.11 (official image `percona/percona-server:8.4.11-12`) passed 104 of 104 end-to-end
+checks with `component_keyring_kmip` and `component_keyring_vault`, and Percona Server for MongoDB 8.0.38 (official
+image `percona/percona-server-mongodb:8.0.38-16`) passed 62 of 62 over KMIP and Vault, all with the development
+backends (`interop/mysql`, `interop/mongodb`). Both cover start-up with the key store, encrypted data, master key
+rotation, restarts of the database and of the gateway, a gateway outage and wrong credentials; see the READMEs there.
+
+What these clients need from the configuration (details in [clients.md](clients.md#percona-server-for-mysql)):
+
+- The MySQL KMIP keyring keeps one connection open and does not reconnect before a request, so
+  `Kmip:IdleTimeoutSeconds` must be 0 or longer than any pause between its key operations. With the default of 120
+  seconds, the first key operation after a pause fails.
+- MySQL binary log master key rotation destroys keys and registers a key under a destroyed name again: the KMIP client
+  rule needs `Destroy` and the namespace `AllowDestroy`. Without them the rotation fails, and in the test the
+  half-done rotation left mysqld unable to start. The MySQL Vault keyring rewrites deleted paths, so its mount must be
+  `Versioned`.
+- Both MySQL and MongoDB activate the KMIP keys they register (`Lifecycle`). MongoDB's KMIP keys have no name.
+
+Not exercised: Percona Server for MySQL 8.0 and 9.x, MongoDB 6.0, 7.0 and 8.3, MongoDB Enterprise, replication and
+replica sets, the MySQL `object_group` setting and `keyring_udf` functions, revoking MongoDB's key while it runs, and
+the AWS and Azure backends with these clients.
 
 ## Platform notes
 

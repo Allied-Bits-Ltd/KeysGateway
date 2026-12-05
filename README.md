@@ -46,6 +46,8 @@ Version 1.0.0, not yet released.
 | Vault KV v2 API and the `sys` calls clients make | Implemented |
 | pg_tde 2.2.2 and 2.3.0 | End-to-end tested: KMIP and Vault providers, WAL encryption, rotation, standby, outage |
 | Vault clients | Tested with hvac, VaultSharp and the `vault` and `bao` CLIs, and compared with OpenBao and HashiCorp Vault |
+| Percona Server for MySQL 8.4 | End-to-end tested: KMIP and Vault keyrings, encrypted tablespaces, redo, undo and binary logs, master key rotation, outage |
+| Percona Server for MongoDB 8.0 | End-to-end tested: KMIP and Vault encryption at rest, master key rotation, outage |
 | Other KMIP clients | Tested with PyKMIP and the SecureBlackbox KMIP client (KMIP 1.2–1.4) |
 | AWS backend | Tested against real KMS and Secrets Manager, including pg_tde end to end with the documented minimum IAM permissions |
 | Azure backend | Tested against real Key Vault, including pg_tde end to end with a certificate service principal holding the narrow roles from the deployment guide |
@@ -112,7 +114,7 @@ The [user guide](docs/guide/README.md):
 | `src/KeysGateway.Backends.Aws`, `src/KeysGateway.Backends.Azure` | Cloud material stores and key protectors |
 | `src/KeysGateway.Server` | The server: configuration, hosting, health, admin CLI, container image |
 | `tests/` | Unit, contract and integration tests |
-| `interop/` | End-to-end and interop scripts (pg_tde, Vault clients, container smoke test) |
+| `interop/` | End-to-end and interop scripts (pg_tde, MySQL, MongoDB, Vault clients, container smoke test) |
 | `tools/specgen` | Generator of the KMIP tables from the OASIS specifications |
 
 Build and test:

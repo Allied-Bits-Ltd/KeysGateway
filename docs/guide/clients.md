@@ -4,8 +4,8 @@ KeysGateway speaks two protocols:
 
 | Protocol | Default endpoint | Client authentication | Typical client |
 |---|---|---|---|
-| KMIP 1.0–1.4 and 2.0 (TTLV over TLS) | TCP 5696 | TLS client certificate, matched by a client rule; optional username and password as a second factor | pg_tde KMIP provider, PyKMIP, SecureBlackbox |
-| Vault-compatible KV v2 API | `https://0.0.0.0:8200` | Vault token (`X-Vault-Token` or `Authorization: Bearer`) | pg_tde Vault v2 provider, `vault` and `bao` CLIs, hvac, VaultSharp |
+| KMIP 1.0–1.4 and 2.0 (TTLV over TLS) | TCP 5696 | TLS client certificate, matched by a client rule; optional username and password as a second factor | pg_tde KMIP provider, MySQL and MongoDB keyrings, PyKMIP, SecureBlackbox |
+| Vault-compatible KV v2 API | `https://0.0.0.0:8200` | Vault token (`X-Vault-Token` or `Authorization: Bearer`) | pg_tde Vault v2 provider, MySQL and MongoDB keyrings, `vault` and `bao` CLIs, hvac, VaultSharp |
 
 Each client identity (client rule or token) belongs to exactly one namespace. A client sees only the keys and secrets of
 its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.md](configuration.md) for every setting.
@@ -16,6 +16,8 @@ its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.
 |---|---|---|---|
 | Percona pg_tde (official image `percona-distribution-postgresql:18.7`) | 2.2.2 | KMIP 1.4 and Vault v2 | 73 of 73 end-to-end checks (`interop/pgtde/run-e2e.sh`) |
 | Percona pg_tde (image built from the tagged source) | 2.3.0 | KMIP 1.4 and Vault v2 | 73 of 73 checks |
+| Percona Server for MySQL (official image `percona-server:8.4.11-12`) | 8.4.11 | KMIP 1.4 (`component_keyring_kmip`) and Vault KV v2 (`component_keyring_vault`) | 104 of 104 end-to-end checks (`interop/mysql/run-e2e.sh`) |
+| Percona Server for MongoDB (official image `percona-server-mongodb:8.0.38-16`) | 8.0.38 | KMIP 1.0 and Vault KV v2 | 62 of 62 end-to-end checks (`interop/mongodb/run-e2e.sh`) |
 | PyKMIP | 0.11.0 | KMIP 1.4 and 2.0 | 19 of 19 steps in each version |
 | SecureBlackbox `TElKMIPClient` | — | KMIP 1.2, 1.3, 1.4 | 16 of 16 steps; also with a header credential on 1.4 |
 | HashiCorp `vault` CLI | 2.2.2 | Vault KV v2 | 21 of 21 steps |
@@ -216,6 +218,166 @@ Use a `WriteOnce` mount. pg_tde never overwrites a key; rotation writes a key un
 
 Only the database-scope Vault provider was exercised in the end-to-end test. The global Vault provider and pg_tde's
 Vault namespace argument were not.
+
+## Percona Server for MySQL
+
+Percona Server for MySQL 8.4 can use the gateway as its keyring, through `component_keyring_kmip` (KMIP 1.4) or
+`component_keyring_vault` (Vault KV v2). The keyring holds the InnoDB master key (tablespaces, redo and undo logs, the
+`mysql` system tablespace) and the binary log master key. The settings below are what the end-to-end test
+(`interop/mysql/run-e2e.sh`) uses; replace the placeholders.
+
+Keyring components are loaded from a manifest, not with `INSTALL COMPONENT` or `--early-plugin-load`. Put a global
+manifest `mysqld.my` next to the `mysqld` binary (`/usr/sbin` in Percona's packages and image):
+
+```json
+{ "components": "file://component_keyring_kmip" }
+```
+
+The component reads its global configuration file from the plugin directory (`/usr/lib64/mysql/plugin` in the image).
+Both files must be in place before the data directory is initialised if the system tablespace or redo log is to be
+encrypted from the start. Check the result with
+`SELECT * FROM performance_schema.keyring_component_status` (`Component_status` must be `Active`).
+
+### KMIP keyring
+
+`component_keyring_kmip.cnf`:
+
+```json
+{
+  "server_addr": "<gateway-host>", "server_port": "5696",
+  "client_ca": "/etc/mysql-keyring/client.pem", "client_key": "/etc/mysql-keyring/client.key",
+  "server_ca": "/etc/mysql-keyring/ca.pem",
+  "tls_peer_verification": true, "tls_hostname_verification": true
+}
+```
+
+`client_ca` is the client certificate, despite its name. Peer and host name verification are off by default in the
+component; turn both on, and put `<gateway-host>` into the gateway certificate's subject alternative names.
+
+Gateway side:
+
+```json
+"Namespaces": { "mysql-a": { "Backend": "<backend>", "MetadataStore": "<store>", "AllowDestroy": true } },
+"Kmip": {
+  "IdleTimeoutSeconds": 0,
+  "ClientRules": [
+    { "Name": "mysql-host-1", "Namespace": "mysql-a", "SubjectCommonName": "<client-certificate-cn>",
+      "Permissions": [ "DatabaseClient", "Lifecycle", "Destroy" ] }
+  ]
+}
+```
+
+- **`Lifecycle`:** the keyring registers every key and then activates it.
+- **`Destroy` and `AllowDestroy`:** binary log master key rotation removes keys (Revoke, then Destroy) and registers a
+  key under a removed name again. A name is free again only after its object is destroyed. Without `Destroy`,
+  `ALTER INSTANCE ROTATE BINLOG MASTER KEY` fails, and in the test the half-done rotation left mysqld unable to start
+  ("Unable to recover binary log master key"). Whether `Destroy` can be left out when binary log encryption is off
+  was not tested; the keyring also removes a probe key at every start-up and logs a warning when that is refused.
+- **`Kmip:IdleTimeoutSeconds`:** the keyring keeps one KMIP connection open and does not reconnect before a request.
+  After the gateway closes an idle connection, the next key operation fails ("Can't find master key from keyring")
+  and only the one after it reconnects. Set `0`, or a value longer than any pause between key operations.
+- Give MySQL its own namespace. Other clients (for example Percona Server for MongoDB) register keys without a name,
+  and Percona reports that such keys can disturb the MySQL keyring (PS-9762).
+
+### Vault keyring
+
+`component_keyring_vault.cnf`:
+
+```json
+{
+  "vault_url": "https://<gateway-host>:8200", "secret_mount_point": "mysql",
+  "secret_mount_point_version": "AUTO", "token": "<token>",
+  "vault_ca": "/etc/mysql-keyring/ca.pem", "timeout": 15
+}
+```
+
+Gateway side:
+
+```json
+"Vault": {
+  "Mounts": [ { "Path": "mysql", "Namespace": "mysql-a", "WritePolicy": "Versioned" } ],
+  "Tokens": [
+    { "Name": "mysql-host-1", "Namespace": "mysql-a", "TokenHash": "<64-hex-characters-from-token-create>",
+      "Permissions": [ "DatabaseClient", "Lifecycle" ] }
+  ]
+}
+```
+
+- With `AUTO`, the keyring reads `<mount>/config` to detect KV v2; it lists `<mount>/metadata/` at start-up and stores
+  each key at `<mount>/data/<encoded-key-id>`.
+- **`Lifecycle`:** removals are soft deletes.
+- **`Versioned`:** the keyring writes paths again after deleting them (a probe key at every start-up and the binary
+  log key markers during rotation), which a `WriteOnce` mount refuses.
+- The token is stored in the configuration file in plain text; protect that file.
+
+### What MySQL does when the gateway is unavailable
+
+- With an encrypted system tablespace or redo log, mysqld does not start when the keyring cannot reach the gateway or
+  is refused (unmapped certificate, untrusted certificate, wrong token, wrong server CA). It starts normally once the
+  gateway is back or the credential is fixed.
+- With the Vault keyring, mysqld 8.4.11 aborts with a C++ assertion in that case instead of a clean error (Percona
+  tracks a crash after a Vault initialisation failure as PS-11531). The effect is the same.
+- Without encrypted system tablespaces, MySQL starts with the keyring disabled and cannot open encrypted tables until
+  `ALTER INSTANCE RELOAD KEYRING` succeeds (MySQL's documented behaviour; not exercised by the test).
+
+## Percona Server for MongoDB
+
+Percona Server for MongoDB 8.0 encrypts WiredTiger data at rest with a master key held by the gateway, over KMIP
+(KMIP 1.0) or the Vault KV v2 API. MongoDB Community has no encryption at rest, and MongoDB Enterprise was not tested.
+The options below are what the end-to-end test (`interop/mongodb/run-e2e.sh`) uses; they work equally as
+`security.kmip.*` and `security.vault.*` settings in the configuration file.
+
+### KMIP
+
+```sh
+mongod --enableEncryption \
+  --kmipServerName <gateway-host> --kmipPort 5696 \
+  --kmipServerCAFile /etc/mongodb-kms/ca.pem \
+  --kmipClientCertificateFile /etc/mongodb-kms/client-and-key.pem
+```
+
+The client certificate file holds the certificate followed by its private key. Gateway side, a client rule with
+`"Permissions": [ "DatabaseClient", "Lifecycle" ]`: mongod registers the master key and then activates it, and it polls
+the key's State attribute (`keyStatePollingSeconds`, default 900). Percona documents that mongod stops if the key is
+no longer Active, so revoking the key at the gateway would take the node down; the test did not exercise this.
+
+The keys mongod registers have no name. Keep MongoDB in its own namespace (see the MySQL section).
+
+Rotation: stop mongod and start it once with `--kmipRotateMasterKey`. It registers a new key, re-encrypts its key
+database and exits; start it normally afterwards. The old key stays at the gateway.
+
+### Vault
+
+```sh
+mongod --enableEncryption \
+  --vaultServerName <gateway-host> --vaultPort 8200 \
+  --vaultServerCAFile /etc/mongodb-kms/ca.pem \
+  --vaultTokenFile /etc/mongodb-kms/token \
+  --vaultSecret mongo/data/<secret-path>
+```
+
+Gateway side:
+
+```json
+"Vault": {
+  "Mounts": [ { "Path": "mongo", "Namespace": "mongo-a", "WritePolicy": "Versioned" } ],
+  "Tokens": [ { "Name": "mongo-host-1", "Namespace": "mongo-a", "TokenHash": "<64-hex-characters-from-token-create>" } ]
+}
+```
+
+- Restrict the token file to mongod's user (the test uses mode 0600).
+- mongod reads `<mount>/config` and `<mount>/metadata/<secret-path>` (`max_versions`, `current_version`) before
+  writing, and writes with check-and-set.
+- **`Versioned`:** rotation (`--vaultRotateMasterKey`, run once like the KMIP variant) writes a new version of the same
+  secret, and mongod reads the version it recorded. Keep `max_versions` (10 by default) above the number of
+  rotations you will make: Percona documents that mongod refuses to rotate when the next version would remove the
+oldest one (not exercised by the test).
+- The default `DatabaseClient` permissions are enough.
+
+### What MongoDB does when the gateway is unavailable
+
+mongod does not start when it cannot read its master key: gateway down, unmapped or untrusted client certificate,
+wrong token, or a gateway certificate not issued by the configured CA. It starts normally once the problem is fixed.
 
 ## Generic KMIP clients
 
