@@ -22,10 +22,9 @@ $script:KeyPattern = '^(Win|Sh|Common)[A-Za-z0-9]+$'
 $script:PlaceholderPattern = '\{([A-Za-z][A-Za-z0-9]*)\}'
 
 # Inno Setup's message file for each language code. A language that is not here fails the Windows build; add it
-# (Inno Setup 6.3 ships these in its Languages folder).
+# (Inno Setup 6.3 ships these in its Languages folder; Test-InnoLanguageFiles checks the table against an installation).
 $script:InnoLanguageFiles = @{
     'en'    = 'compiler:Default.isl'
-    'ar'    = 'compiler:Languages\Arabic.isl'
     'bg'    = 'compiler:Languages\Bulgarian.isl'
     'ca'    = 'compiler:Languages\Catalan.isl'
     'co'    = 'compiler:Languages\Corsican.isl'
@@ -342,4 +341,37 @@ function Export-ShellMessages {
     return $messagesDir
 }
 
-Export-ModuleMember -Function Test-SetupMessages, Import-SetupMessages, Export-InnoMessages, Export-ShellMessages
+function Test-InnoLanguageFiles {
+    <#
+    .SYNOPSIS
+        Checks the InnoLanguageFiles table against an Inno Setup installation: every language that has a translation
+        must map to a message file that exists (an error); table entries whose file is missing are warnings.
+    .PARAMETER InnoDirectory
+        The Inno Setup folder (the one with ISCC.exe and Default.isl).
+    #>
+    [CmdletBinding()]
+    param(
+        [string] $Directory = $script:DefaultDirectory,
+        [Parameter(Mandatory)] [string] $InnoDirectory
+    )
+    $data = Resolve-SetupData $Directory $true
+    $errors = [System.Collections.Generic.List[string]]::new()
+    foreach ($lang in ($script:InnoLanguageFiles.Keys | Sort-Object)) {
+        $file = Join-Path $InnoDirectory ($script:InnoLanguageFiles[$lang] -replace '^compiler:', '')
+        $exists = Test-Path -LiteralPath $file -PathType Leaf
+        if ($data.Languages -contains $lang) {
+            if (-not $exists) { $errors.Add("The language '$lang' needs $file, which this Inno Setup installation does not have.") }
+        }
+        elseif (-not $exists) {
+            Write-Warning "The InnoLanguageFiles entry '$lang' names $file, which this Inno Setup installation does not have."
+        }
+    }
+    foreach ($lang in $data.Languages) {
+        if (-not $script:InnoLanguageFiles.ContainsKey($lang)) {
+            $errors.Add("No Inno Setup language file is known for the language '$lang'. Add it to the InnoLanguageFiles table in setup/Localization/SetupMessages.psm1.")
+        }
+    }
+    if ($errors.Count -gt 0) { throw ($errors -join "`n") }
+}
+
+Export-ModuleMember -Function Test-SetupMessages, Import-SetupMessages, Export-InnoMessages, Export-ShellMessages, Test-InnoLanguageFiles

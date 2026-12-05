@@ -247,6 +247,16 @@ end;
         [System.IO.File]::WriteAllText((Join-Path $work 'test.iss'), $script, $utf8)
         $output = & $IsccPath (Join-Path $work 'test.iss') 2>&1 | Out-String
         Check 'ISCC compiles a script that includes the generated files' ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $work 'out' 'loctest.exe'))) $output
+        $innoDir = Split-Path -Parent $IsccPath
+        $mapping = ''
+        try { Test-InnoLanguageFiles -InnoDirectory $innoDir -WarningAction SilentlyContinue } catch { $mapping = $_.Exception.Message }
+        Check 'every translated language has its Inno message file in the installed Inno Setup' ($mapping -eq '') $mapping
+        $fakeInno = Join-Path $root 'fake-inno'
+        New-Item -ItemType Directory -Path $fakeInno | Out-Null
+        Copy-Item -LiteralPath (Join-Path $innoDir 'Default.isl') -Destination $fakeInno
+        $mapping = ''
+        try { Test-InnoLanguageFiles -InnoDirectory $fakeInno -WarningAction SilentlyContinue } catch { $mapping = $_.Exception.Message }
+        Check 'a translated language without its Inno message file fails the mapping check' ($mapping -match "'de'" -and $mapping -match 'German\.isl') $mapping
     }
     else {
         Write-Host "  skip ISCC not found at $IsccPath"

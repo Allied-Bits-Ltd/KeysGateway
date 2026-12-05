@@ -238,6 +238,38 @@ function Assert-KgStage {
     }
 }
 
+function Find-KgInnoCompiler {
+    <#
+    .SYNOPSIS
+        The path of Inno Setup's ISCC.exe: -InnoSetupPath (the folder or the file), then KEYSGATEWAY_ISCC, then
+        C:\Libs\Inno Setup 6, then the location Inno Setup's own installer registered, then Program Files.
+    #>
+    param([string] $InnoSetupPath)
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($given in $InnoSetupPath, $env:KEYSGATEWAY_ISCC) {
+        if ([string]::IsNullOrWhiteSpace($given)) { continue }
+        $file = if (Test-Path -LiteralPath $given -PathType Container) { Join-Path $given 'ISCC.exe' } else { $given }
+        # An explicit choice that does not exist is an error, not a reason to look elsewhere.
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "ISCC.exe not found at '$file' (from -InnoSetupPath or KEYSGATEWAY_ISCC)." }
+        return (Resolve-Path -LiteralPath $file).Path
+    }
+    $candidates.Add('C:\Libs\Inno Setup 6\ISCC.exe')
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') {
+        $entry = Get-ItemProperty -LiteralPath (Join-Path $root 'Inno Setup 6_is1') -ErrorAction SilentlyContinue
+        if ($entry -and $entry.PSObject.Properties['InstallLocation'] -and $entry.InstallLocation) {
+            $candidates.Add((Join-Path $entry.InstallLocation 'ISCC.exe'))
+        }
+    }
+    foreach ($programFiles in ${env:ProgramFiles(x86)}, $env:ProgramFiles) {
+        if ($programFiles) { $candidates.Add((Join-Path $programFiles 'Inno Setup 6' 'ISCC.exe')) }
+    }
+    foreach ($file in $candidates) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { return (Resolve-Path -LiteralPath $file).Path }
+    }
+    throw "Inno Setup 6 (ISCC.exe) was not found. Install Inno Setup 6.3 or later, or name it with -InnoSetupPath or KEYSGATEWAY_ISCC."
+}
+
 function New-KgTarGz {
     <# .SYNOPSIS Writes a .tar.gz of a directory under a root folder name: directories and executables 0755, other files 0644, owner root (0/0). #>
     param(
@@ -331,5 +363,5 @@ function New-KgZip {
     finally { $zip.Dispose() }
 }
 
-Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative,
+Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler,
     Invoke-KgPublish, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip

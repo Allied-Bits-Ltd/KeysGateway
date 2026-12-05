@@ -29,3 +29,4 @@ setup/**/*.sh text eol=lf
 setup/Linux/** text eol=lf
 setup/Xcopy/run.cmd text eol=crlf
 setup/Localization/*.arb text eol=lf
+setup/Windows/*.iss text eol=crlf

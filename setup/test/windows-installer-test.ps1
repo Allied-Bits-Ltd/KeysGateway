@@ -1,0 +1,472 @@
+#Requires -Version 7.3
+<#
+.SYNOPSIS
+    Tests the Windows installer (artifacts/packages/KeysGateway-<version>-<rid>-setup.exe); run setup/build.ps1 with
+    -Packages windows first.
+.DESCRIPTION
+    Part 1 (no elevation needed): the unit tests of kg-setup.ps1 with Windows PowerShell 5.1 and PowerShell 7, the
+    Windows PowerShell 5.1 parse check of kg-setup.ps1, and the installer files of both architectures.
+    Part 2 (elevated only; the script refuses to run it otherwise) installs, upgrades and removes the real service on this
+    computer, for the runtime identifier of this computer. It refuses to start when KeysGateway is already installed
+    (service, uninstall entry, program or ProgramData folder). Scenarios, in order:
+      1. invalid configuration (/CONFIG without certificates): exit code 10, service installed but stopped, the
+         validation errors in setup.log; then uninstall with /PURGECONFIG: configuration and logs deleted, data kept
+      2. fresh silent install with /CONFIG (a Development configuration), /DATADIR and /DIR (with a space): exit 0,
+         service running as NT SERVICE\KeysGateway with delayed start and restart on failure, /health/live 200,
+         folder ACLs exact (Users absent), pepper file present, firewall rule for the network ports, Event Log
+         source, development key in the service environment; neither the pepper nor the development key in setup.log,
+         the setup logs, %TEMP%, C:\Windows\Temp or any process command line seen during the installer runs
+      3. upgrade to build N+1 while running: configuration, pepper and data kept, still running
+      4. service stopped and disabled by the administrator, upgrade to build N+2: still stopped and disabled
+      5. service enabled and started again, repair (same version): still running, configuration unchanged
+      6. repair with /LANG=de: the setup log shows the German texts
+      7. silent uninstall: service, firewall rule, Event Log source and binaries gone; configuration, data and logs kept
+      8. reinstall over the kept configuration (kept unchanged), then uninstall with /PURGECONFIG: configuration and
+         logs deleted, data kept
+    Everything the test created is removed at the end. Builds N+1 and N+2 are made with build.ps1 -VersionOverride.
+.PARAMETER ArtifactsDir
+    The artifacts directory of the build under test. Default: <repository>/artifacts.
+.PARAMETER UnitOnly
+    Only part 1 (no elevation needed).
+.PARAMETER KeepWork
+    Keep the work folder (logs of every installer run) for inspection.
+#>
+[CmdletBinding()]
+param(
+    [string] $ArtifactsDir,
+    [switch] $UnitOnly,
+    [switch] $KeepWork
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1') -Force
+
+$repo = Get-KgRepoRoot
+if (-not $ArtifactsDir) { $ArtifactsDir = Join-Path $repo 'artifacts' }
+$ArtifactsDir = [System.IO.Path]::GetFullPath($ArtifactsDir)
+$version = Get-KgVersion
+$helper = Join-Path $repo 'setup' 'Windows' 'kg-setup.ps1'
+$failures = [System.Collections.Generic.List[string]]::new()
+
+function Check([string] $Name, [bool] $Condition, [string] $Detail = '') {
+    if ($Condition) { Write-Host "  ok   $Name" }
+    else { Write-Host "  FAIL $Name $Detail"; $script:failures.Add($Name) }
+}
+
+function Get-HostRid { return 'win-' + [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant() }
+
+function Exit-WithResult {
+    if ($script:failures.Count -gt 0) {
+        Write-Host "Windows installer test FAILED: $($script:failures.Count) check(s): $($script:failures -join '; ')"
+        exit 1
+    }
+    Write-Host 'Windows installer test passed.'
+    exit 0
+}
+
+# ------------------------------------------------------------------------------------------- part 1: no elevation
+Write-Host 'Part 1: kg-setup.ps1 and the installer files'
+$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+& $powershell -NoProfile -Command "[void] [ScriptBlock]::Create([System.IO.File]::ReadAllText('$helper'))" 2>&1 | ForEach-Object { Write-Host "    $_" }
+Check 'kg-setup.ps1 parses in Windows PowerShell 5.1' ($LASTEXITCODE -eq 0)
+$helperBytes = [System.IO.File]::ReadAllBytes($helper)
+Check 'kg-setup.ps1 is UTF-8 with a BOM' ($helperBytes[0] -eq 0xEF -and $helperBytes[1] -eq 0xBB -and $helperBytes[2] -eq 0xBF)
+$hostRid = Get-HostRid
+$stageExe = Join-Path $ArtifactsDir 'stage' $hostRid 'KeysGateway.Server.exe'
+$unit = Join-Path $PSScriptRoot 'kg-setup-unit-test.ps1'
+& $powershell -NoProfile -ExecutionPolicy Bypass -File $unit -ServerPath $stageExe | ForEach-Object { Write-Host "    $_" }
+Check 'kg-setup.ps1 unit tests (Windows PowerShell 5.1)' ($LASTEXITCODE -eq 0)
+& (Get-Command pwsh).Source -NoProfile -File $unit -ServerPath $stageExe | ForEach-Object { Write-Host "    $_" }
+Check 'kg-setup.ps1 unit tests (PowerShell 7)' ($LASTEXITCODE -eq 0)
+foreach ($rid in 'win-x64', 'win-arm64') {
+    $setup = Join-Path $ArtifactsDir 'packages' "KeysGateway-$version-$rid-setup.exe"
+    Check "$rid installer exists" (Test-Path -LiteralPath $setup)
+    if (-not (Test-Path -LiteralPath $setup)) { continue }
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
+    Check "$rid installer version info is $version" ("$($info.ProductVersion)".Trim().TrimEnd([char] 0) -eq $version) "[$($info.ProductVersion)]"
+    $manifest = Get-Content -LiteralPath (Join-Path $ArtifactsDir 'stage' $rid 'build-manifest.json') -Raw | ConvertFrom-Json
+    $signature = Get-AuthenticodeSignature -LiteralPath $setup
+    if ($manifest.signed) { Check "$rid installer is signed (stage signed)" ($signature.Status -eq 'Valid') "$($signature.Status)" }
+    else { Write-Host "  note $rid stage unsigned; installer signature: $($signature.Status)" }
+}
+if ($UnitOnly) { Exit-WithResult }
+
+# ------------------------------------------------------------------------------------------- part 2: elevated
+$principal = [Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host ''
+    Write-Host 'Part 2 installs, upgrades and removes the KeysGateway Windows service and must run elevated.'
+    Write-Host 'Start PowerShell 7 with "Run as administrator" and run this script again (or pass -UnitOnly for part 1 only).'
+    exit 2
+}
+
+$programData = $env:ProgramData
+$root = Join-Path $programData 'KeysGateway'
+$configDir = Join-Path $root 'config'
+$logDir = Join-Path $root 'logs'
+$dataDir = Join-Path $programData 'KeysGatewayTestData'
+$appDir = Join-Path $env:ProgramFiles 'KeysGateway Test'
+$uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{417C87F4-638C-4458-B86E-992471C0FF15}_is1'
+$serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\KeysGateway'
+$existing = @()
+if (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue) { $existing += 'the KeysGateway service' }
+foreach ($p in $uninstallKey, $root, $dataDir, $appDir, (Join-Path $env:ProgramFiles 'KeysGateway')) {
+    if (Test-Path -LiteralPath $p) { $existing += $p }
+}
+if ($existing.Count -gt 0) {
+    Write-Host "KeysGateway is already installed or was not cleaned up ($($existing -join ', ')). The test would change it; remove it first."
+    exit 2
+}
+$setupN = Join-Path $ArtifactsDir 'packages' "KeysGateway-$version-$hostRid-setup.exe"
+if (-not (Test-Path -LiteralPath $setupN)) { Write-Host "Build the installer first: $setupN is missing."; exit 2 }
+
+$work = Join-Path $env:SystemDrive ('kg-installer-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $work | Out-Null
+$started = Get-Date
+$commandLines = [System.Collections.Generic.HashSet[string]]::new()
+$innoLogs = [System.Collections.Generic.List[string]]::new()
+$run = 0
+
+function Get-FreePort {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 0)
+    $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
+    return $port
+}
+
+function New-TestCertificates([string] $Directory) {
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+    $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=KeysGateway installer test', $rsa,
+        [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+    $san.AddDnsName('localhost'); $san.AddIpAddress([System.Net.IPAddress]::Loopback)
+    $request.CertificateExtensions.Add($san.Build())
+    $cert = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(30))
+    [System.IO.File]::WriteAllText((Join-Path $Directory 'server.pem'), $cert.ExportCertificatePem())
+    [System.IO.File]::WriteAllText((Join-Path $Directory 'server-key.pem'), $rsa.ExportPkcs8PrivateKeyPem())
+    $caKey = [System.Security.Cryptography.RSA]::Create(2048)
+    $ca = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=KeysGateway installer test CA', $caKey,
+        [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $ca.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+    $caCert = $ca.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(30))
+    [System.IO.File]::WriteAllText((Join-Path $Directory 'client-ca.pem'), $caCert.ExportCertificatePem())
+}
+
+function Start-CommandLineSampler {
+    $stop = Join-Path $work "sampler-stop-$script:run"
+    $job = Start-ThreadJob -ArgumentList $stop -ScriptBlock {
+        param($StopFile)
+        $seen = [System.Collections.Generic.HashSet[string]]::new()
+        while (-not (Test-Path -LiteralPath $StopFile)) {
+            foreach ($p in (Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)) { if ($p.CommandLine) { [void] $seen.Add($p.CommandLine) } }
+            Start-Sleep -Milliseconds 200
+        }
+        , @($seen)
+    }
+    return [pscustomobject]@{ Job = $job; Stop = $stop }
+}
+
+function Stop-CommandLineSampler($Sampler) {
+    Set-Content -LiteralPath $Sampler.Stop -Value 'stop'
+    $lines = Receive-Job -Job $Sampler.Job -Wait -AutoRemoveJob
+    foreach ($l in @($lines)) { if ($l) { [void] $script:commandLines.Add([string] $l) } }
+}
+
+function Invoke-Installer([string] $Exe, [string[]] $Arguments) {
+    # Runs setup.exe silently with a log; returns the exit code.
+    $script:run++
+    $log = Join-Path $work "setup-$script:run.log"
+    $script:innoLogs.Add($log)
+    $all = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $Arguments
+    Write-Host "  > $(Split-Path -Leaf $Exe) $($all -join ' ')"
+    $sampler = Start-CommandLineSampler
+    try { $process = Start-Process -FilePath $Exe -ArgumentList ($all -join ' ') -Wait -PassThru }
+    finally { Stop-CommandLineSampler $sampler }
+    Write-Host "    exit code $($process.ExitCode); log $log"
+    return $process.ExitCode
+}
+
+function Invoke-Uninstaller([string[]] $Arguments) {
+    $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+    if (-not $entry) { Write-Host '    no uninstall entry'; return -1 }
+    $exe = ($entry.UninstallString -replace '^"([^"]+)".*$', '$1')
+    $script:run++
+    $log = Join-Path $work "uninstall-$script:run.log"
+    $script:innoLogs.Add($log)
+    $all = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $Arguments
+    Write-Host "  > $(Split-Path -Leaf $exe) $($all -join ' ')"
+    $sampler = Start-CommandLineSampler
+    try {
+        $process = Start-Process -FilePath $exe -ArgumentList ($all -join ' ') -Wait -PassThru
+        # The uninstaller runs a copy of itself from %TEMP%; wait until the uninstall entry is gone.
+        $deadline = (Get-Date).AddMinutes(5)
+        while ((Test-Path -LiteralPath $uninstallKey) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+        Start-Sleep -Seconds 2
+    }
+    finally { Stop-CommandLineSampler $sampler }
+    Write-Host "    exit code $($process.ExitCode); log $log"
+    return $process.ExitCode
+}
+
+function Get-ServiceFacts {
+    $s = Get-CimInstance -ClassName Win32_Service -Filter "Name='KeysGateway'"
+    if (-not $s) { return $null }
+    $reg = Get-ItemProperty -LiteralPath $serviceKey
+    $delayed = $reg.PSObject.Properties['DelayedAutostart'] -and $reg.DelayedAutostart -eq 1
+    return [pscustomobject]@{ State = $s.State; StartMode = $s.StartMode; StartName = $s.StartName; PathName = $s.PathName; Delayed = $delayed }
+}
+
+function Wait-Health([int] $Port, [int] $Seconds = 60) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health/live" -TimeoutSec 3 -SkipHttpErrorCheck
+            if ($r.StatusCode -eq 200) { return $true }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Get-ServiceSid { return ([System.Security.Principal.NTAccount]::new('NT SERVICE', 'KeysGateway')).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+
+function Test-ExactAcl([string] $Path, [hashtable] $Expected) {
+    # $Expected: SID -> FileSystemRights that must be granted, and nothing else. Returns the problems.
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $acl = Get-Acl -LiteralPath $Path
+    if (-not $acl.AreAccessRulesProtected -and -not (Test-Path -LiteralPath $Path -PathType Leaf)) { $problems.Add('inheritance not removed') }
+    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    foreach ($sid in $Expected.Keys) {
+        $want = [System.Security.AccessControl.FileSystemRights] $Expected[$sid]
+        if (-not ($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band $want) -eq $want })) {
+            $problems.Add("$sid lacks $($Expected[$sid])")
+        }
+    }
+    foreach ($r in $rules) {
+        $sid = $r.IdentityReference.Value
+        if (-not $Expected.ContainsKey($sid)) { $problems.Add("unexpected $sid $($r.AccessControlType) $($r.FileSystemRights)"); continue }
+        $allowed = ([System.Security.AccessControl.FileSystemRights] $Expected[$sid]) -bor [System.Security.AccessControl.FileSystemRights]::Synchronize
+        if (($r.FileSystemRights -band (-bnot $allowed)) -ne 0) { $problems.Add("$sid has $($r.FileSystemRights)") }
+    }
+    return , $problems.ToArray()
+}
+
+function Find-Secret([string[]] $Secrets, [string[]] $Files) {
+    # Returns the files that contain one of the secrets (as ASCII/UTF-8 or UTF-16 text).
+    $hits = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in $Files) {
+        try { $bytes = [System.IO.File]::ReadAllBytes($file) } catch { continue }
+        $ascii = [System.Text.Encoding]::Latin1.GetString($bytes)
+        $unicode = [System.Text.Encoding]::Unicode.GetString($bytes)
+        foreach ($s in $Secrets) { if ($s -and ($ascii.Contains($s) -or $unicode.Contains($s))) { $hits.Add($file); break } }
+    }
+    return , $hits.ToArray()
+}
+
+function Get-FileHashOrNull([string] $Path) { if (Test-Path -LiteralPath $Path) { (Get-FileHash -LiteralPath $Path).Hash } else { $null } }
+
+function New-DevelopmentConfig([string] $Path, [hashtable] $Ports, [switch] $WithoutCertificates) {
+    $arguments = @('config', 'init', '--out', $Path, '--backend', 'development', '--data-dir', $dataDir, '--acknowledge-single-copy',
+        '--pepper-file', (Join-Path $configDir 'secrets\token-pepper'), '--log-file', (Join-Path $logDir 'keysgateway.log'),
+        '--kmip-port', "$($Ports.kmip)", '--vault-port', "$($Ports.vault)", '--health-port', "$($Ports.health)")
+    if (-not $WithoutCertificates) {
+        $arguments += @('--server-cert', 'certs\server.pem', '--server-key', 'certs\server-key.pem', '--client-ca', 'certs\client-ca.pem')
+    }
+    & $stageExe @arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "config init failed for $Path" }
+}
+
+$serviceSid = $null
+try {
+    Write-Host ''
+    Write-Host "Part 2: install, upgrade, repair and uninstall ($hostRid, version $version)"
+    $ports = @{ kmip = Get-FreePort; vault = Get-FreePort; health = Get-FreePort }
+    $validConfig = Join-Path $work 'valid.json'
+    $invalidConfig = Join-Path $work 'invalid.json'
+    New-DevelopmentConfig $validConfig $ports
+    New-DevelopmentConfig $invalidConfig $ports -WithoutCertificates
+
+    # Builds N+1 and N+2 for the upgrades (test-only version override).
+    $baseVersion = ($version -split '-')[0]
+    $builds = @{}
+    foreach ($step in 1, 2) {
+        $v = $baseVersion -replace '\d+$', { [string] ([int] $_.Value + $step) }
+        $out = Join-Path $work "build-$step"
+        Write-Host "  building $v for the upgrade test"
+        & pwsh -NoProfile -File (Join-Path $repo 'setup' 'build.ps1') -Targets $hostRid -Packages windows -SkipSigning -VersionOverride $v -ArtifactsDir $out | ForEach-Object { Write-Host "    $_" }
+        $builds[$step] = [pscustomobject]@{ Version = $v; Setup = (Join-Path $out 'packages' "KeysGateway-$v-$hostRid-setup.exe") }
+        Check "build $v made its installer" (Test-Path -LiteralPath $builds[$step].Setup)
+    }
+    $common = @("/DIR=`"$appDir`"", "/DATADIR=`"$dataDir`"")
+
+    # ------------------------------------------------------------------ 1. invalid configuration
+    Write-Host 'Scenario 1: invalid configuration'
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$invalidConfig`""))
+    Check 'invalid configuration: exit code 10' ($code -eq 10) "exit $code"
+    $facts = Get-ServiceFacts
+    Check 'invalid configuration: service installed and stopped' ($facts -and $facts.State -eq 'Stopped') "$($facts | ConvertTo-Json -Compress)"
+    $setupLog = Join-Path $logDir 'setup.log'
+    $logText = if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Raw } else { '' }
+    Check 'invalid configuration: the validation errors are in setup.log' ($logText -match 'Invalid KeysGateway configuration' -and $logText -match 'CertificatePath')
+    $code = Invoke-Uninstaller @('/PURGECONFIG')
+    Check 'uninstall /PURGECONFIG: service removed' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
+    Check 'uninstall /PURGECONFIG: configuration deleted' (-not (Test-Path -LiteralPath $configDir))
+    Check 'uninstall /PURGECONFIG: logs deleted' (-not (Test-Path -LiteralPath $logDir))
+    Check 'uninstall /PURGECONFIG: data directory kept' (Test-Path -LiteralPath $dataDir)
+    Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+
+    # ------------------------------------------------------------------ 2. fresh install
+    Write-Host 'Scenario 2: fresh silent install'
+    New-TestCertificates (Join-Path $configDir 'certs')
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
+    Check 'fresh install: exit code 0' ($code -eq 0) "exit $code"
+    $serviceSid = Get-ServiceSid
+    $facts = Get-ServiceFacts
+    Check 'service runs' ($facts -and $facts.State -eq 'Running') "$($facts | ConvertTo-Json -Compress)"
+    Check 'service account NT SERVICE\KeysGateway' ($facts -and $facts.StartName -eq 'NT SERVICE\KeysGateway') "$($facts.StartName)"
+    Check 'automatic start, delayed' ($facts -and $facts.StartMode -eq 'Auto' -and $facts.Delayed)
+    $expectedPath = "`"$appDir\KeysGateway.Server.exe`" --contentRoot `"$configDir`""
+    Check 'service command line' ($facts -and $facts.PathName -eq $expectedPath) "$($facts.PathName)"
+    $sidType = (& sc.exe qsidtype KeysGateway) -join ' '
+    Check 'service SID type unrestricted' ($sidType -match 'UNRESTRICTED') $sidType
+    $failure = (& sc.exe qfailure KeysGateway) -join ' '
+    Check 'failure actions restart' ($failure -match 'RESTART' -and $failure -match '86400') $failure
+    Check '/health/live is 200' (Wait-Health $ports.health)
+    $full = 'FullControl'
+    $aclSpec = @{
+        $configDir = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; $serviceSid = 'ReadAndExecute' }
+        $dataDir   = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; $serviceSid = 'Modify' }
+        $logDir    = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; $serviceSid = 'Modify' }
+    }
+    foreach ($dir in $aclSpec.Keys) {
+        $problems = Test-ExactAcl $dir $aclSpec[$dir]
+        Check "ACL of $dir exact (Users absent)" ($problems.Count -eq 0) ($problems -join '; ')
+        $owner = (Get-Acl -LiteralPath $dir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        Check "owner of $dir is Administrators" ($owner -eq 'S-1-5-32-544') $owner
+    }
+    $pepper = Join-Path $configDir 'secrets\token-pepper'
+    Check 'pepper file present' (Test-Path -LiteralPath $pepper)
+    $problems = Test-ExactAcl $pepper $aclSpec[$configDir]
+    Check 'pepper file ACL: SYSTEM, Administrators, service read only' ($problems.Count -eq 0) ($problems -join '; ')
+    $rule = Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue
+    Check 'firewall rule KeysGateway exists, inbound allow' ($rule -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow')
+    if ($rule) {
+        $rulePorts = @(($rule | Get-NetFirewallPortFilter).LocalPort | Sort-Object)
+        Check 'firewall rule: the KMIP and Vault ports (not the loopback health port)' (($rulePorts -join ',') -eq ((@($ports.kmip, $ports.vault) | Sort-Object) -join ',')) ($rulePorts -join ',')
+        $program = ($rule | Get-NetFirewallApplicationFilter).Program
+        Check 'firewall rule: program-scoped' ($program -eq (Join-Path $appDir 'KeysGateway.Server.exe')) $program
+    }
+    Check 'Event Log source KeysGateway registered' ([System.Diagnostics.EventLog]::SourceExists('KeysGateway'))
+    $environment = @((Get-ItemProperty -LiteralPath $serviceKey -Name Environment -ErrorAction SilentlyContinue).Environment)
+    $devKey = @($environment | Where-Object { $_ -like 'KEYSGATEWAY_DEVELOPMENT_KEY=*' } | ForEach-Object { $_.Substring($_.IndexOf('=') + 1) })
+    Check 'development key in the service environment' ($devKey.Count -eq 1 -and ([Convert]::FromBase64String($devKey[0])).Length -eq 32)
+    Check 'uninstall entry version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $version)
+    $configHash = Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')
+    $pepperHash = Get-FileHashOrNull $pepper
+    $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File | ForEach-Object { $_.Name })
+    Check 'the service wrote its data directory' ($dataFiles.Count -gt 0)
+
+    # ------------------------------------------------------------------ 3. upgrade while running
+    Write-Host "Scenario 3: upgrade to $($builds[1].Version) while running"
+    $code = Invoke-Installer $builds[1].Setup @()
+    Check 'upgrade: exit code 0' ($code -eq 0) "exit $code"
+    Check 'upgrade: version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $builds[1].Version)
+    Check 'upgrade: configuration unchanged' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash)
+    Check 'upgrade: pepper unchanged' ((Get-FileHashOrNull $pepper) -eq $pepperHash)
+    $after = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File | ForEach-Object { $_.Name })
+    Check 'upgrade: data files kept' (@($dataFiles | Where-Object { $after -notcontains $_ }).Count -eq 0)
+    $facts = Get-ServiceFacts
+    Check 'upgrade: still running, still delayed automatic' ($facts.State -eq 'Running' -and $facts.StartMode -eq 'Auto' -and $facts.Delayed)
+    Check 'upgrade: /health/live is 200' (Wait-Health $ports.health)
+
+    # ------------------------------------------------------------------ 4. stopped and disabled
+    Write-Host "Scenario 4: stopped and disabled, upgrade to $($builds[2].Version)"
+    Stop-Service -Name KeysGateway
+    Set-Service -Name KeysGateway -StartupType Disabled
+    $code = Invoke-Installer $builds[2].Setup @()
+    Check 'stopped upgrade: exit code 0' ($code -eq 0) "exit $code"
+    $facts = Get-ServiceFacts
+    Check 'stopped upgrade: still stopped' ($facts.State -eq 'Stopped') $facts.State
+    Check 'stopped upgrade: still disabled' ($facts.StartMode -eq 'Disabled') $facts.StartMode
+    Check 'stopped upgrade: configuration unchanged' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash)
+    Check 'stopped upgrade: pepper unchanged' ((Get-FileHashOrNull $pepper) -eq $pepperHash)
+
+    # ------------------------------------------------------------------ 5. repair while running
+    Write-Host 'Scenario 5: repair while running'
+    & sc.exe config KeysGateway start= delayed-auto | Out-Null
+    Start-Service -Name KeysGateway
+    Check 'service runs again' (Wait-Health $ports.health)
+    $code = Invoke-Installer $builds[2].Setup @()
+    Check 'repair: exit code 0' ($code -eq 0) "exit $code"
+    $facts = Get-ServiceFacts
+    Check 'repair: still running' ($facts.State -eq 'Running') $facts.State
+    Check 'repair: /health/live is 200' (Wait-Health $ports.health)
+    Check 'repair: configuration unchanged' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash)
+    Check 'repair: pepper unchanged' ((Get-FileHashOrNull $pepper) -eq $pepperHash)
+
+    # ------------------------------------------------------------------ 6. German
+    Write-Host 'Scenario 6: repair with /LANG=de'
+    $code = Invoke-Installer $builds[2].Setup @('/LANG=de')
+    Check 'German repair: exit code 0' ($code -eq 0) "exit $code"
+    # Inno Setup writes its log in the ANSI code page; the checked texts are ASCII.
+    $innoText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($innoLogs[$innoLogs.Count - 1]))
+    Check 'German repair: the log shows the German texts' ($innoText -match 'Der KeysGateway-Dienst wurde beendet' -and $innoText -match 'Der KeysGateway-Dienst wurde gestartet')
+    Check 'German repair: still running' (Wait-Health $ports.health)
+
+    # Secrets: never in the logs, %TEMP% or a command line.
+    $secrets = @(([System.IO.File]::ReadAllText($pepper)).Trim()) + $devKey
+    $tempFiles = @(foreach ($t in $env:TEMP, (Join-Path $env:SystemRoot 'Temp')) {
+            Get-ChildItem -LiteralPath $t -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started -and $_.Length -lt 20MB } | ForEach-Object { $_.FullName }
+        })
+    $hits = Find-Secret $secrets (@($setupLog) + $innoLogs.ToArray() + @(Get-ChildItem -LiteralPath $logDir -File | ForEach-Object { $_.FullName }))
+    Check 'no secret in setup.log or the installer logs' ($hits.Count -eq 0) ($hits -join ', ')
+    $hits = Find-Secret $secrets $tempFiles
+    Check "no secret in %TEMP% or the Windows Temp folder ($($tempFiles.Count) new files)" ($hits.Count -eq 0) ($hits -join ', ')
+    $leaks = @($commandLines | Where-Object { $line = $_; @($secrets | Where-Object { $_ -and $line.Contains($_) }).Count -gt 0 })
+    Check "no secret on a process command line ($($commandLines.Count) seen)" ($leaks.Count -eq 0)
+    Check 'the installer ran kg-setup.ps1 (command lines were seen)' (@($commandLines | Where-Object { $_ -match 'kg-setup\.ps1' }).Count -gt 0)
+
+    # ------------------------------------------------------------------ 7. uninstall, keep
+    Write-Host 'Scenario 7: silent uninstall'
+    $code = Invoke-Uninstaller @()
+    Check 'uninstall: service removed' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
+    Check 'uninstall: firewall rule removed' (-not (Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue))
+    Check 'uninstall: Event Log source removed' (-not [System.Diagnostics.EventLog]::SourceExists('KeysGateway'))
+    Check 'uninstall: binaries removed' (-not (Test-Path -LiteralPath (Join-Path $appDir 'KeysGateway.Server.exe')))
+    Check 'uninstall: configuration kept' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash -and (Get-FileHashOrNull $pepper) -eq $pepperHash)
+    Check 'uninstall: data kept' (Test-Path -LiteralPath $dataDir)
+    Check 'uninstall: logs kept' (Test-Path -LiteralPath $setupLog)
+    $uninstallText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($innoLogs[$innoLogs.Count - 1]))
+    Check 'uninstall: the log names the kept data directory' ($uninstallText.Contains($dataDir))
+
+    # ------------------------------------------------------------------ 8. reinstall, purge
+    Write-Host 'Scenario 8: reinstall over the kept configuration, uninstall with /PURGECONFIG'
+    $code = Invoke-Installer $builds[2].Setup $common
+    # The development key was part of the removed service, so the kept evaluation data may not open: 0 or 10.
+    Write-Host "  note reinstall exit code $code (0 = started; 10 = not started)"
+    Check 'reinstall: exit code 0 or 10' ($code -in 0, 10) "exit $code"
+    Check 'reinstall: configuration and pepper kept' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash -and (Get-FileHashOrNull $pepper) -eq $pepperHash)
+    $code = Invoke-Uninstaller @('/PURGECONFIG')
+    Check 'purge: configuration deleted' (-not (Test-Path -LiteralPath $configDir))
+    Check 'purge: logs deleted' (-not (Test-Path -LiteralPath $logDir))
+    Check 'purge: data kept' (@(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0)
+    Check 'purge: service removed' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
+}
+catch {
+    Check "unexpected error: $($_.Exception.Message)" $false $_.ScriptStackTrace
+}
+finally {
+    Write-Host 'Cleanup'
+    if (Test-Path -LiteralPath $uninstallKey) { try { [void] (Invoke-Uninstaller @('/PURGECONFIG')) } catch { Write-Host "    $($_.Exception.Message)" } }
+    if (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue) {
+        Stop-Service -Name KeysGateway -Force -ErrorAction SilentlyContinue
+        & sc.exe delete KeysGateway | Out-Null
+    }
+    Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    if ([System.Diagnostics.EventLog]::SourceExists('KeysGateway')) { [System.Diagnostics.EventLog]::DeleteEventSource('KeysGateway') }
+    foreach ($p in $root, $dataDir, $appDir) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
+    if ($KeepWork) { Write-Host "  work folder kept: $work" }
+    else { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Exit-WithResult

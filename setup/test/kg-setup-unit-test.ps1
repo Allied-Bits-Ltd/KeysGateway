@@ -1,0 +1,189 @@
+﻿<#
+.SYNOPSIS
+    Unit tests of setup/Windows/kg-setup.ps1 that need no elevation (Windows PowerShell 5.1 and PowerShell 7).
+.DESCRIPTION
+    Command-line quoting (checked against CommandLineToArgvW), the service command line, the folder permission rules
+    (applied to a temporary folder with the current user instead of the service account), the folder safety check,
+    the 'config init' argument building, the configuration reader (ports, development key variables), the message
+    file format, and the Stop and Purge actions where no service is installed.
+    windows-installer-test.ps1 runs this file with both PowerShell editions.
+.PARAMETER ServerPath
+    Optional KeysGateway.Server.exe of a stage; when given, the configuration reader is also tested on a file written
+    by 'config init'.
+#>
+[CmdletBinding()]
+param([string] $ServerPath)
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'Windows\kg-setup.ps1'
+. $helper
+
+$script:failures = New-Object System.Collections.Generic.List[string]
+function Check([string] $Name, [bool] $Condition, [string] $Detail = '') {
+    if ($Condition) { Write-Host "  ok   $Name" }
+    else { Write-Host "  FAIL $Name $Detail"; $script:failures.Add($Name) }
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class KgArgv {
+    [DllImport("shell32.dll", SetLastError = true)]
+    static extern IntPtr CommandLineToArgvW([MarshalAs(UnmanagedType.LPWStr)] string cmdLine, out int numArgs);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr hMem);
+    public static string[] Split(string commandLine) {
+        int count;
+        IntPtr argv = CommandLineToArgvW("x.exe " + commandLine, out count);
+        try {
+            string[] result = new string[count - 1];
+            for (int i = 1; i < count; i++) result[i - 1] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+            return result;
+        } finally { LocalFree(argv); }
+    }
+}
+'@
+
+Write-Host "kg-setup.ps1 unit tests (PowerShell $($PSVersionTable.PSVersion))"
+
+# Quoting.
+$samples = @('plain', 'with space', 'C:\Program Files\KeysGateway', 'D:\', 'trailing\\', 'quote"inside', '"C:\a b\x.exe" --contentRoot "C:\c d"', '', 'ä ö ü')
+$line = ConvertTo-KgCommandLine $samples
+$parsed = [KgArgv]::Split($line)
+Check 'command line quoting round-trips through CommandLineToArgvW' (($parsed -join '|') -eq ($samples -join '|')) $line
+Check 'a plain argument is not quoted' ((ConvertTo-KgArgument 'config') -eq 'config')
+
+# Service command line.
+$binary = Get-KgServiceBinaryPath 'C:\Program Files\KeysGateway\' 'C:\ProgramData\KeysGateway\config'
+Check 'service command line' ($binary -eq '"C:\Program Files\KeysGateway\KeysGateway.Server.exe" --contentRoot "C:\ProgramData\KeysGateway\config"') $binary
+
+# Permission rules.
+$sid = 'S-1-5-80-1'
+$config = Get-KgAclSpec 'config' $sid
+$data = Get-KgAclSpec 'data' $sid
+$logs = Get-KgAclSpec 'logs' $sid
+Check 'config: SYSTEM, Administrators full; service read' ((($config | ForEach-Object { "$($_.Sid)=$($_.Rights)" }) -join ';') -eq "S-1-5-18=FullControl;S-1-5-32-544=FullControl;$sid=ReadAndExecute")
+Check 'data: service modify' (@($data | Where-Object { $_.Sid -eq $sid -and $_.Rights -eq 'Modify' }).Count -eq 1)
+Check 'logs: service modify' (@($logs | Where-Object { $_.Sid -eq $sid -and $_.Rights -eq 'Modify' }).Count -eq 1)
+Check 'no rule for Users (S-1-5-32-545) on any folder' (@(($config + $data + $logs) | Where-Object { $_.Sid -eq 'S-1-5-32-545' }).Count -eq 0)
+
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ('kg-setup-unit-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work | Out-Null
+try {
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $rules = @([pscustomobject]@{ Sid = 'S-1-5-18'; Rights = 'FullControl' }, [pscustomobject]@{ Sid = $me; Rights = 'FullControl' })
+    $dir = Join-Path $work 'acl'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $child = Join-Path $dir 'child.txt'
+    Set-Content -LiteralPath $child -Value 'x'
+    Set-KgDirectoryAcl -Path $dir -Rules $rules
+    $problems = @(Test-KgDirectoryAcl -Path $dir -Rules $rules)
+    Check 'applied ACL: protected, exactly the given rules' ($problems.Count -eq 0) ($problems -join '; ')
+    $childAcl = Get-Acl -LiteralPath $child
+    $childSids = @($childAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+    Check 'an existing file inherits the new rules only' ((@($childSids | Sort-Object) -join ',') -eq (@(@('S-1-5-18', $me) | Sort-Object) -join ',')) ($childSids -join ',')
+    Set-KgDirectoryAcl -Path $dir -Rules ($rules + @([pscustomobject]@{ Sid = 'S-1-5-32-545'; Rights = 'Read' }))
+    $problems = @(Test-KgDirectoryAcl -Path $dir -Rules $rules)
+    Check 'the ACL check reports an extra Users entry' (@($problems | Where-Object { $_ -match 'S-1-5-32-545' }).Count -eq 1) ($problems -join '; ')
+
+    # Folder safety.
+    Check 'a drive root is refused' ($null -ne (Test-KgSafeDirectory 'C:\'))
+    Check 'a UNC path is refused' ($null -ne (Test-KgSafeDirectory '\\server\share\kg'))
+    Check 'a relative path is refused' ($null -ne (Test-KgSafeDirectory 'data'))
+    Check 'the Windows folder is refused' ($null -ne (Test-KgSafeDirectory (Join-Path $env:SystemRoot 'KeysGateway')))
+    Check 'ProgramData itself is refused' ($null -ne (Test-KgSafeDirectory $env:ProgramData))
+    Check 'ProgramData\KeysGateway\data is accepted' ($null -eq (Test-KgSafeDirectory (Join-Path $env:ProgramData 'KeysGateway\data')))
+    Check 'D:\KeysGateway\data is accepted' ($null -eq (Test-KgSafeDirectory 'D:\KeysGateway\data'))
+
+    # config init arguments.
+    $plan = Get-KgInitArguments -Choices @('--backend', 'development', '--acknowledge-single-copy', '--kmip-port', '5697', '--no-health', '') `
+        -ConfigDir 'C:\ProgramData\KeysGateway\config\' -DataDir 'D:\KG Data' -LogDir 'C:\ProgramData\KeysGateway\logs'
+    $expected = @('config', 'init', '--out', 'C:\ProgramData\KeysGateway\config\appsettings.json', '--data-dir', 'D:\KG Data',
+        '--pepper-file', 'C:\ProgramData\KeysGateway\config\secrets\token-pepper', '--log-file', 'C:\ProgramData\KeysGateway\logs\keysgateway.log',
+        '--backend', 'development', '--acknowledge-single-copy', '--kmip-port', '5697', '--no-health')
+    Check 'init arguments: fixed paths first, then the choices' (($plan.Arguments -join '|') -eq ($expected -join '|')) ($plan.Arguments -join ' ')
+    Check 'init arguments: no copies without -CopyCertificates' (@($plan.Copies).Count -eq 0)
+    foreach ($bad in @(@('--force'), @('--out', 'x'), @('--data-dir', 'x'), @('--pepper-file', 'x'), @('--log-file', 'x'), @('--backend'), @('--backend', '--no-kmip'))) {
+        $message = ''
+        try { $null = Get-KgInitArguments -Choices $bad -ConfigDir 'C:\c' -DataDir 'C:\d' -LogDir 'C:\l' } catch { $message = $_.Exception.Message }
+        Check "init arguments refuse $($bad -join ' ')" ($message -ne '')
+    }
+    $plan = Get-KgInitArguments -Choices @('--server-cert', 'C:\in\server.pem', '--server-key', 'C:\in\server-key.pem', '--client-ca', 'C:\a\ca.pem', '--client-ca', 'C:\b\ca.pem') `
+        -ConfigDir 'C:\cfg' -DataDir 'C:\d' -LogDir 'C:\l' -CopyCertificates
+    $copies = @($plan.Copies | ForEach-Object { "$($_.Source)>$($_.Destination)" })
+    Check 'certificates are copied into config\certs; equal names get a suffix' (($copies -join ';') -eq 'C:\in\server.pem>C:\cfg\certs\server.pem;C:\in\server-key.pem>C:\cfg\certs\server-key.pem;C:\a\ca.pem>C:\cfg\certs\ca.pem;C:\b\ca.pem>C:\cfg\certs\ca-2.pem') ($copies -join ';')
+    Check 'the init arguments name the copies' ((@($plan.Arguments) -contains 'C:\cfg\certs\ca-2.pem') -and -not (@($plan.Arguments) -contains 'C:\b\ca.pem'))
+
+    # Configuration reader.
+    $text = @'
+// a comment with "quotes" and a , before }
+{
+  "KeysGateway": {
+    /* block
+       comment */
+    "Backends": { "local": { "Protector": { "Type": "Development", "DevelopmentKeyEnvironmentVariable": "KG_DEV_KEY" } } },
+    "Kmip": { "Enabled": true, "Address": "0.0.0.0", "Port": 5697, "Note": "http://not-a-comment" },
+    "Vault": { "Enabled": true, "Url": "https://0.0.0.0:8210", },
+    "Health": { "Enabled": true, "Url": "http://127.0.0.1:8211" },
+  },
+}
+'@
+    $facts = Get-KgConfigFacts $text
+    Check 'config reader: ports beyond loopback (KMIP, Vault; not the loopback health port)' ((@($facts.Ports) -join ',') -eq '5697,8210') (@($facts.Ports) -join ',')
+    Check 'config reader: development key variable' ((@($facts.DevelopmentKeyVariables) -join ',') -eq 'KG_DEV_KEY')
+    $facts = Get-KgConfigFacts '{ "KeysGateway": { "Kmip": { "Enabled": false }, "Vault": { "Enabled": true, "Url": "https://[::1]:8200" }, "Health": { "Url": "http://0.0.0.0:9000" } } }'
+    Check 'config reader: disabled KMIP and loopback Vault are not opened' ((@($facts.Ports) -join ',') -eq '9000') (@($facts.Ports) -join ',')
+    Check 'config reader: no development key variable' (@($facts.DevelopmentKeyVariables).Count -eq 0)
+    if ($ServerPath -and (Test-Path -LiteralPath $ServerPath)) {
+        $generated = Join-Path $work 'generated.json'
+        & $ServerPath config init --out $generated --backend development --data-dir (Join-Path $work 'data') --acknowledge-single-copy --vault-port 8300 | Out-Null
+        $facts = Get-KgConfigFacts ([System.IO.File]::ReadAllText($generated))
+        Check "config reader on a 'config init' file: KMIP 5696 and Vault 8300 (health is loopback)" ((@($facts.Ports) -join ',') -eq '5696,8300') (@($facts.Ports) -join ',')
+        Check "config reader on a 'config init' file: KEYSGATEWAY_DEVELOPMENT_KEY" ((@($facts.DevelopmentKeyVariables) -join ',') -eq 'KEYSGATEWAY_DEVELOPMENT_KEY')
+    }
+
+    # Message lines.
+    Check 'message line format' ((Format-KgMessageLine 'ConfigInvalid' @('C:\a|b', "x`r`ny")) -eq 'ConfigInvalid|C:\a/b|x  y')
+    Check 'message line without arguments' ((Format-KgMessageLine 'ConfigValid' @()) -eq 'ConfigValid')
+
+    # Actions that need no elevation when no KeysGateway service is installed.
+    $engine = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Command pwsh).Source } else { Join-Path $PSHOME 'powershell.exe' }
+    if (-not (Get-Service -Name 'KeysGateway' -ErrorAction SilentlyContinue)) {
+        $logDir = Join-Path $work 'logs'
+        $messages = Join-Path $work 'messages.txt'
+        $argsFile = Join-Path $work 'init-args.txt'
+        Set-Content -LiteralPath $argsFile -Value '--backend'
+        & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Stop -LogDir $logDir -MessageFile $messages -InitArgsFile $argsFile | Out-Null
+        $code = $LASTEXITCODE
+        $bytes = [System.IO.File]::ReadAllBytes($messages)
+        Check 'Stop without a service: exit 0, ServiceNotInstalled' ($code -eq 0 -and ([System.IO.File]::ReadAllText($messages)).Trim() -eq 'ServiceNotInstalled')
+        Check 'the message file is UTF-8 with a BOM' ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        Check 'setup.log is written' ((Get-Content -LiteralPath (Join-Path $logDir 'setup.log') -Raw) -match 'kg-setup Stop finished with exit code 0')
+        Check 'the init arguments file is deleted' (-not (Test-Path -LiteralPath $argsFile))
+    }
+    else {
+        Write-Host '  skip Stop action test: a KeysGateway service is installed'
+    }
+    $purgeRoot = Join-Path $work 'purge'
+    foreach ($d in 'config\secrets', 'logs', 'data') { New-Item -ItemType Directory -Path (Join-Path $purgeRoot $d) -Force | Out-Null }
+    Set-Content -LiteralPath (Join-Path $purgeRoot 'data\meta.db') -Value 'x'
+    & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Purge -ConfigDir (Join-Path $purgeRoot 'config') -LogDir (Join-Path $purgeRoot 'logs') `
+        -DataDir (Join-Path $purgeRoot 'data') -MessageFile (Join-Path $work 'purge.txt') | Out-Null
+    Check 'Purge deletes config and logs and keeps data' ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $purgeRoot 'config')) -and
+        -not (Test-Path -LiteralPath (Join-Path $purgeRoot 'logs')) -and (Test-Path -LiteralPath (Join-Path $purgeRoot 'data\meta.db')))
+    New-Item -ItemType Directory -Path (Join-Path $purgeRoot 'config\data') -Force | Out-Null
+    & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Purge -ConfigDir (Join-Path $purgeRoot 'config') -DataDir (Join-Path $purgeRoot 'config\data') `
+        -MessageFile (Join-Path $work 'purge2.txt') | Out-Null
+    Check 'Purge keeps a folder that contains the data folder' (Test-Path -LiteralPath (Join-Path $purgeRoot 'config\data'))
+}
+finally {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if ($script:failures.Count -gt 0) {
+    Write-Host "kg-setup.ps1 unit tests FAILED: $($script:failures -join '; ')"
+    exit 1
+}
+Write-Host 'kg-setup.ps1 unit tests passed.'
+exit 0

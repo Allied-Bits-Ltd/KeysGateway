@@ -1,0 +1,699 @@
+﻿<#
+.SYNOPSIS
+    Service, permission and configuration steps of the KeysGateway Windows installer (Windows PowerShell 5.1).
+.DESCRIPTION
+    The installer (KeysGateway.iss) calls this script; it is installed to <InstallDir>\setup. Actions:
+      Stop       stops the KeysGateway service (if it exists and runs); exit 0, or 2 when it cannot be stopped
+      Configure  creates or updates the service, sets the folder permissions, registers the Event Log source, places
+                 the token pepper and the configuration (never overwriting either), sets the development key of an
+                 evaluation configuration, sets the firewall rule and validates the configuration;
+                 exit 0 = valid, 1 = installed but the configuration is missing or invalid, 2 = failed
+      Start      starts the service and checks that it keeps running; exit 0, or 1 when it did not start
+      Remove     stops and deletes the service, removes the firewall rule and the Event Log source
+      Purge      deletes the configuration and log folders (never the data folder)
+    Every step is written to <LogDir>\setup.log. The installer shows the results from -MessageFile: one line per
+    message, "Id|argument|...", which it maps to its translated WinHelper<Id> texts.
+    No secret value is passed on a command line, written to a log or to a temporary file. Inputs are paths only.
+    Dot-sourcing the script without -Action only defines the functions (for the tests).
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('', 'Stop', 'Configure', 'Start', 'Remove', 'Purge')]
+    [string] $Action = '',
+    [string] $InstallDir,
+    [string] $ConfigDir,
+    [string] $DataDir,
+    [string] $LogDir,
+    # An existing appsettings.json to install (only when the configuration folder has none).
+    [string] $ConfigFile,
+    # An existing token pepper file to install (only when the configuration folder has none).
+    [string] $PepperFile,
+    # Create or update the inbound firewall rule for the enabled ports.
+    [switch] $Firewall,
+    # A file with the 'config init' arguments chosen in the installer, one per line (no secret); deleted afterwards.
+    [string] $InitArgsFile,
+    # Copy the certificate files named in the init arguments into <ConfigDir>\certs.
+    [switch] $CopyCertificates,
+    [string] $MessageFile
+)
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:ServiceName = 'KeysGateway'
+$script:ServiceAccount = 'NT SERVICE\KeysGateway'
+$script:EventSource = 'KeysGateway'
+$script:FirewallRule = 'KeysGateway'
+$script:ServerExe = 'KeysGateway.Server.exe'
+$script:PepperName = 'token-pepper'
+$script:SidSystem = 'S-1-5-18'
+$script:SidAdministrators = 'S-1-5-32-544'
+$script:Messages = New-Object System.Collections.Generic.List[string]
+$script:LogFile = $null
+
+# --------------------------------------------------------------------------------------------- pure helpers (tested)
+
+function ConvertTo-KgArgument([string] $Value) {
+    <# Quotes one argument for a Windows command line (the rules of CommandLineToArgvW and the C runtime). #>
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void] $builder.Append('"')
+    $backslashes = 0
+    foreach ($c in $Value.ToCharArray()) {
+        if ($c -eq '\') { $backslashes++; continue }
+        if ($c -eq '"') {
+            [void] $builder.Append('\', 2 * $backslashes + 1)
+            [void] $builder.Append('"')
+        }
+        else {
+            if ($backslashes -gt 0) { [void] $builder.Append('\', $backslashes) }
+            [void] $builder.Append($c)
+        }
+        $backslashes = 0
+    }
+    if ($backslashes -gt 0) { [void] $builder.Append('\', 2 * $backslashes) }
+    [void] $builder.Append('"')
+    return $builder.ToString()
+}
+
+function ConvertTo-KgCommandLine([string[]] $Arguments) {
+    return (@($Arguments | ForEach-Object { ConvertTo-KgArgument $_ }) -join ' ')
+}
+
+function Get-KgServiceBinaryPath([string] $InstallDir, [string] $ConfigDir) {
+    <# The service command line: "<app>\KeysGateway.Server.exe" --contentRoot "<config>". #>
+    $exe = Join-Path $InstallDir.TrimEnd('\') $script:ServerExe
+    return '"' + $exe + '" --contentRoot "' + $ConfigDir.TrimEnd('\') + '"'
+}
+
+function Get-KgAclSpec([ValidateSet('root', 'config', 'data', 'logs')][string] $Kind, [string] $ServiceSid) {
+    <#
+    The access rules of an installer folder (design: inheritance removed; SYSTEM and Administrators full control;
+    the service account read on config, modify on data and logs; nobody else). The root folder
+    (ProgramData\KeysGateway) gets the same owners and read access for the service account.
+    #>
+    $serviceRights = switch ($Kind) {
+        'root' { 'ReadAndExecute' }
+        'config' { 'ReadAndExecute' }
+        'data' { 'Modify' }
+        'logs' { 'Modify' }
+    }
+    return @(
+        [pscustomobject]@{ Sid = $script:SidSystem; Rights = 'FullControl' },
+        [pscustomobject]@{ Sid = $script:SidAdministrators; Rights = 'FullControl' },
+        [pscustomobject]@{ Sid = $ServiceSid; Rights = $serviceRights }
+    )
+}
+
+function Test-KgSafeDirectory([string] $Path) {
+    <#
+    Returns $null when the folder may get the installer's permissions, otherwise the reason. Refused: relative paths,
+    drive roots, UNC paths, the Windows folder, the Program Files and ProgramData roots, the users folder.
+    #>
+    if ([string]::IsNullOrWhiteSpace($Path)) { return 'the path is empty' }
+    if ($Path.StartsWith('\\')) { return 'network (UNC) paths are not supported' }
+    if ($Path -notmatch '^[A-Za-z]:\\') { return 'the path is not absolute' }
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full -match '^[A-Za-z]:$') { return 'a drive root cannot be used' }
+    $denied = @()
+    foreach ($variable in 'SystemRoot', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'PUBLIC') {
+        $value = [Environment]::GetEnvironmentVariable($variable)
+        if ($value) { $denied += $value.TrimEnd('\') }
+    }
+    $users = [Environment]::GetEnvironmentVariable('PUBLIC')
+    if ($users) { $denied += (Split-Path -Parent $users.TrimEnd('\')) }
+    foreach ($d in $denied) {
+        if ($full -ieq $d) { return "'$d' itself cannot be used" }
+    }
+    $windows = [Environment]::GetEnvironmentVariable('SystemRoot')
+    if ($windows -and ($full + '\').StartsWith($windows.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        return 'a folder inside the Windows folder cannot be used'
+    }
+    return $null
+}
+
+# Options the installer may pass to 'config init'; the script adds --out, --data-dir, --pepper-file and --log-file.
+$script:InitValueOptions = @('--backend', '--mode', '--aws-region', '--aws-kms-key', '--aws-prefix', '--azure-key-id',
+    '--azure-secrets-vault', '--azure-credential', '--azure-tenant-id', '--azure-client-id', '--azure-certificate',
+    '--namespace', '--kmip-port', '--vault-port', '--health-port', '--server-cert', '--server-key', '--client-ca')
+$script:InitFlagOptions = @('--acknowledge-single-copy', '--no-kmip', '--no-vault', '--no-health')
+$script:InitFileOptions = @('--server-cert', '--server-key', '--client-ca', '--azure-certificate')
+
+function Get-KgInitArguments {
+    <#
+    Builds the 'config init' arguments from the installer's choices. Returns Arguments (string[]) and Copies (Source,
+    Destination) for the certificate files that are copied into <ConfigDir>\certs. Unknown options, --force and
+    the options the script sets itself are refused.
+    #>
+    param(
+        [string[]] $Choices,
+        [string] $ConfigDir,
+        [string] $DataDir,
+        [string] $LogDir,
+        [switch] $CopyCertificates
+    )
+    $configDir = $ConfigDir.TrimEnd('\')
+    $result = New-Object System.Collections.Generic.List[string]
+    $copies = New-Object System.Collections.Generic.List[object]
+    $usedNames = @{}
+    $result.AddRange([string[]] @('config', 'init', '--out', (Join-Path $configDir 'appsettings.json'),
+            '--data-dir', $DataDir.TrimEnd('\'),
+            '--pepper-file', (Join-Path (Join-Path $configDir 'secrets') $script:PepperName),
+            '--log-file', (Join-Path $LogDir.TrimEnd('\') 'keysgateway.log')))
+    $items = @($Choices | Where-Object { $_ -ne $null -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $option = $items[$i]
+        if ($script:InitFlagOptions -contains $option) { $result.Add($option); continue }
+        if ($script:InitValueOptions -notcontains $option) { throw "The installer option '$option' is not allowed." }
+        if ($i + 1 -ge $items.Count) { throw "The installer option '$option' has no value." }
+        $value = $items[++$i]
+        if ($value.StartsWith('--')) { throw "The installer option '$option' has no value." }
+        if ($CopyCertificates -and $script:InitFileOptions -contains $option) {
+            $leaf = Split-Path -Leaf $value
+            $name = $leaf
+            $n = 1
+            while ($usedNames.ContainsKey($name.ToLowerInvariant())) {
+                $n++
+                $name = [System.IO.Path]::GetFileNameWithoutExtension($leaf) + "-$n" + [System.IO.Path]::GetExtension($leaf)
+            }
+            $usedNames[$name.ToLowerInvariant()] = $true
+            $destination = Join-Path (Join-Path $configDir 'certs') $name
+            $copies.Add([pscustomobject]@{ Source = $value; Destination = $destination })
+            $value = $destination
+        }
+        $result.Add($option)
+        $result.Add($value)
+    }
+    return [pscustomobject]@{ Arguments = $result.ToArray(); Copies = $copies.ToArray() }
+}
+
+function Remove-KgJsonComments([string] $Text) {
+    <# Removes // and /* */ comments and trailing commas outside strings, so that ConvertFrom-Json (5.1) reads the file. #>
+    $out = New-Object System.Text.StringBuilder
+    $i = 0
+    $n = $Text.Length
+    $inString = $false
+    while ($i -lt $n) {
+        $c = $Text[$i]
+        if ($inString) {
+            [void] $out.Append($c)
+            if ($c -eq '\' -and $i + 1 -lt $n) { [void] $out.Append($Text[$i + 1]); $i += 2; continue }
+            if ($c -eq '"') { $inString = $false }
+            $i++
+            continue
+        }
+        if ($c -eq '"') { $inString = $true; [void] $out.Append($c); $i++; continue }
+        if ($c -eq '/' -and $i + 1 -lt $n -and $Text[$i + 1] -eq '/') {
+            while ($i -lt $n -and $Text[$i] -ne "`n") { $i++ }
+            continue
+        }
+        if ($c -eq '/' -and $i + 1 -lt $n -and $Text[$i + 1] -eq '*') {
+            $end = $Text.IndexOf('*/', $i + 2)
+            if ($end -lt 0) { $i = $n } else { $i = $end + 2 }
+            continue
+        }
+        if ($c -eq ',') {
+            $j = $i + 1
+            while ($j -lt $n -and [char]::IsWhiteSpace($Text[$j])) { $j++ }
+            if ($j -lt $n -and ($Text[$j] -eq '}' -or $Text[$j] -eq ']')) { $i++; continue }
+        }
+        [void] $out.Append($c)
+        $i++
+    }
+    return $out.ToString()
+}
+
+function Get-KgProperty($Object, [string] $Name) {
+    if ($null -eq $Object) { return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function Get-KgUrlEndpoint([string] $Url) {
+    # Host and port of a Kestrel URL such as https://0.0.0.0:8200 or http://[::1]:8201.
+    if ($Url -notmatch '^[A-Za-z]+://(\[[^\]]+\]|[^/:]+)(:(\d+))?') { return $null }
+    $hostName = $Matches[1]
+    $port = if ($Matches[3]) { [int] $Matches[3] } elseif ($Url -match '^https') { 443 } else { 80 }
+    return [pscustomobject]@{ Host = $hostName; Port = $port }
+}
+
+function Test-KgLoopbackHost([string] $HostName) {
+    $h = $HostName.Trim('[', ']').ToLowerInvariant()
+    return ($h -eq 'localhost' -or $h -eq '::1' -or $h.StartsWith('127.'))
+}
+
+function Get-KgConfigFacts([string] $Text) {
+    <#
+    Reads what the installer needs from a configuration: the TCP ports that listen beyond the loopback interface (for
+    the firewall rule) and the names of the development key environment variables. Defaults as the server's:
+    KMIP 5696 on all interfaces, Vault and Health from their URLs.
+    #>
+    $json = (Remove-KgJsonComments $Text) | ConvertFrom-Json
+    $root = Get-KgProperty $json 'KeysGateway'
+    $ports = New-Object System.Collections.Generic.List[int]
+    $kmip = Get-KgProperty $root 'Kmip'
+    if ($null -ne $kmip -and (Get-KgProperty $kmip 'Enabled') -ne $false) {
+        $address = Get-KgProperty $kmip 'Address'
+        $port = Get-KgProperty $kmip 'Port'
+        if ($null -eq $port) { $port = 5696 }
+        if (-not ($address -and (Test-KgLoopbackHost $address))) { $ports.Add([int] $port) }
+    }
+    foreach ($section in 'Vault', 'Health') {
+        $s = Get-KgProperty $root $section
+        if ($null -eq $s -or (Get-KgProperty $s 'Enabled') -eq $false) { continue }
+        $url = Get-KgProperty $s 'Url'
+        if (-not $url) { continue }
+        $endpoint = Get-KgUrlEndpoint $url
+        if ($endpoint -and -not (Test-KgLoopbackHost $endpoint.Host) -and -not $ports.Contains($endpoint.Port)) { $ports.Add($endpoint.Port) }
+    }
+    $variables = @([regex]::Matches($Text, '"DevelopmentKeyEnvironmentVariable"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"') |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    return [pscustomobject]@{ Ports = $ports.ToArray(); DevelopmentKeyVariables = $variables }
+}
+
+function Format-KgMessageLine([string] $Id, [string[]] $Arguments) {
+    $parts = @($Id) + @($Arguments | ForEach-Object { ([string] $_).Replace('|', '/').Replace("`r", ' ').Replace("`n", ' ') })
+    return ($parts -join '|')
+}
+
+# --------------------------------------------------------------------------------------------- logging and messages
+
+function Write-KgLog([string] $Text) {
+    $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Action, $Text
+    if ($script:LogFile) {
+        try { [System.IO.File]::AppendAllText($script:LogFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    }
+    Write-Host $line
+}
+
+function Add-KgMessage([string] $Id, [string[]] $Arguments = @()) {
+    $script:Messages.Add((Format-KgMessageLine $Id $Arguments))
+    Write-KgLog ("message {0}: {1}" -f $Id, ($Arguments -join ' | '))
+}
+
+function Save-KgMessages {
+    if (-not $MessageFile) { return }
+    try {
+        [System.IO.File]::WriteAllLines($MessageFile, $script:Messages.ToArray(), (New-Object System.Text.UTF8Encoding($true)))
+    }
+    catch { Write-KgLog "Could not write the message file: $($_.Exception.Message)" }
+}
+
+# --------------------------------------------------------------------------------------------- system helpers
+
+function Invoke-KgProcess {
+    <# Runs a program with a properly quoted command line; returns ExitCode and Output. Environment adds variables to
+       the child only (used for the development key, which must not appear on a command line). #>
+    param([string] $File, [string[]] $Arguments, [hashtable] $Environment = @{}, [switch] $Quiet)
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $File
+    $info.Arguments = ConvertTo-KgCommandLine $Arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($key in $Environment.Keys) { $info.EnvironmentVariables[$key] = $Environment[$key] }
+    if (-not $Quiet) { Write-KgLog ("run: {0} {1}" -f $File, $info.Arguments) }
+    $process = [System.Diagnostics.Process]::Start($info)
+    $errorTask = $process.StandardError.ReadToEndAsync()
+    $output = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    $text = ($output + $errorTask.Result).Trim()
+    if (-not $Quiet -and $text) { foreach ($line in ($text -split "`r?`n")) { Write-KgLog "  | $line" } }
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $text }
+}
+
+function Invoke-KgSc([string[]] $Arguments, [switch] $AllowFailure) {
+    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+    $r = Invoke-KgProcess -File $sc -Arguments $Arguments
+    if ($r.ExitCode -ne 0 -and -not $AllowFailure) { throw "sc.exe $($Arguments[0]) failed with exit code $($r.ExitCode): $($r.Output)" }
+    return $r
+}
+
+function Get-KgService {
+    return Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:ServiceName)'" -ErrorAction SilentlyContinue
+}
+
+function Wait-KgServiceState([string] $State, [int] $Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        $s = Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
+        if ($null -eq $s) { return $false }
+        if ($s.Status.ToString() -eq $State) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Get-KgServiceSid {
+    $account = New-Object System.Security.Principal.NTAccount('NT SERVICE', $script:ServiceName)
+    return $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+function Set-KgDirectoryAcl {
+    <# Replaces the ACL of a folder: inheritance removed, exactly the given rules (inherited by files and subfolders),
+       owner set when given. Existing children that inherit get the new rules. #>
+    param([string] $Path, [object[]] $Rules, [string] $OwnerSid)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    if ($OwnerSid) { $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($OwnerSid))) }
+    foreach ($rule in $Rules) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($rule.Sid)
+        $ace = New-Object System.Security.AccessControl.FileSystemAccessRule($sid,
+            [System.Security.AccessControl.FileSystemRights] $rule.Rights,
+            ([System.Security.AccessControl.InheritanceFlags] 'ContainerInherit, ObjectInherit'),
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+        $security.AddAccessRule($ace)
+    }
+    # Not Set-Acl: it may try to write the audit rules too, which needs SeSecurityPrivilege.
+    $info = New-Object System.IO.DirectoryInfo($Path)
+    if ($info.PSObject.Methods['SetAccessControl']) { $info.SetAccessControl($security) }
+    else { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $security) }
+}
+
+function Test-KgDirectoryAcl {
+    <# Returns the differences between a folder's ACL and the rules (empty when they match exactly). #>
+    param([string] $Path, [object[]] $Rules)
+    $problems = New-Object System.Collections.Generic.List[string]
+    $acl = Get-Acl -LiteralPath $Path
+    if (-not $acl.AreAccessRulesProtected) { $problems.Add('inheritance is not removed') }
+    $actual = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    foreach ($rule in $Rules) {
+        $wanted = [System.Security.AccessControl.FileSystemRights] $rule.Rights
+        $match = @($actual | Where-Object { $_.IdentityReference.Value -eq $rule.Sid -and $_.AccessControlType -eq 'Allow' -and
+                (($_.FileSystemRights -band $wanted) -eq $wanted) })
+        if ($match.Count -eq 0) { $problems.Add("$($rule.Sid) lacks $($rule.Rights)") }
+    }
+    foreach ($ace in $actual) {
+        $sid = $ace.IdentityReference.Value
+        $rule = @($Rules | Where-Object { $_.Sid -eq $sid })
+        if ($rule.Count -eq 0) { $problems.Add("unexpected entry for $sid ($($ace.FileSystemRights))"); continue }
+        $allowed = [System.Security.AccessControl.FileSystemRights] $rule[0].Rights
+        $extra = $ace.FileSystemRights -band (-bnot ($allowed -bor [System.Security.AccessControl.FileSystemRights]::Synchronize))
+        if ($extra -ne 0) { $problems.Add("$sid has more than $($rule[0].Rights): $($ace.FileSystemRights)") }
+    }
+    return $problems.ToArray()
+}
+
+function Copy-KgNewFile([string] $Source, [string] $Destination) {
+    <# Copies the bytes into a new file that inherits the ACL of its folder (fails if the destination exists). Nothing
+       of the content is logged. #>
+    $bytes = [System.IO.File]::ReadAllBytes($Source)
+    $stream = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length) }
+    finally { $stream.Dispose(); [Array]::Clear($bytes, 0, $bytes.Length) }
+}
+
+function Get-KgServiceEnvironment {
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:ServiceName)"
+    $value = (Get-ItemProperty -LiteralPath $key -Name Environment -ErrorAction SilentlyContinue)
+    if ($null -eq $value) { return @() }
+    return @($value.Environment)
+}
+
+# --------------------------------------------------------------------------------------------- actions
+
+function Invoke-KgStop {
+    $service = Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
+    if ($null -eq $service) { Add-KgMessage 'ServiceNotInstalled'; return 0 }
+    if ($service.Status.ToString() -eq 'Stopped') { Add-KgMessage 'ServiceNotRunning'; return 0 }
+    Write-KgLog "Stopping the service (state $($service.Status))."
+    try { Stop-Service -Name $script:ServiceName -Force -ErrorAction Stop } catch { Write-KgLog "Stop-Service: $($_.Exception.Message)" }
+    if (Wait-KgServiceState 'Stopped' 90) { Add-KgMessage 'ServiceStopped'; return 0 }
+    Add-KgMessage 'ServiceStopFailed' @($script:LogFile)
+    return 2
+}
+
+function Set-KgService {
+    $binary = Get-KgServiceBinaryPath $InstallDir $ConfigDir
+    $existing = Get-KgService
+    if ($null -eq $existing) {
+        New-Service -Name $script:ServiceName -BinaryPathName $binary -DisplayName 'KeysGateway' -StartupType Automatic | Out-Null
+        # Delayed automatic start only when the service is created; an upgrade keeps the administrator's start type.
+        [void] (Invoke-KgSc @('config', $script:ServiceName, 'start=', 'delayed-auto'))
+        Add-KgMessage 'ServiceCreated'
+    }
+    else {
+        if ($existing.PathName -ne $binary) { [void] (Invoke-KgSc @('config', $script:ServiceName, 'binPath=', $binary)) }
+        Write-KgLog "The service exists (start mode $($existing.StartMode), state $($existing.State)); its start type is kept."
+        Add-KgMessage 'ServiceUpdated'
+    }
+    [void] (Invoke-KgSc @('sidtype', $script:ServiceName, 'unrestricted'))
+    [void] (Invoke-KgSc @('config', $script:ServiceName, 'obj=', $script:ServiceAccount))
+    [void] (Invoke-KgSc @('failure', $script:ServiceName, 'reset=', '86400', 'actions=', 'restart/60000/restart/60000/restart/300000'))
+    [void] (Invoke-KgSc @('failureflag', $script:ServiceName, '1'))
+}
+
+function Set-KgPermissions {
+    $serviceSid = Get-KgServiceSid
+    $root = Split-Path -Parent $ConfigDir.TrimEnd('\')
+    $targets = @(
+        @{ Path = $root; Kind = 'root' },
+        @{ Path = $ConfigDir; Kind = 'config' },
+        @{ Path = $DataDir; Kind = 'data' },
+        @{ Path = $LogDir; Kind = 'logs' })
+    foreach ($t in $targets) {
+        $problem = Test-KgSafeDirectory $t.Path
+        if ($problem) { throw "The folder '$($t.Path)' cannot be used: $problem." }
+    }
+    foreach ($t in $targets) {
+        Set-KgDirectoryAcl -Path $t.Path -Rules (Get-KgAclSpec $t.Kind $serviceSid) -OwnerSid $script:SidAdministrators
+        Write-KgLog "Permissions set on $($t.Path) ($($t.Kind))."
+    }
+    foreach ($sub in 'secrets', 'certs') {
+        $path = Join-Path $ConfigDir $sub
+        if (-not (Test-Path -LiteralPath $path)) { New-Item -ItemType Directory -Path $path | Out-Null }
+    }
+}
+
+function Register-KgEventSource {
+    if (-not [System.Diagnostics.EventLog]::SourceExists($script:EventSource)) {
+        [System.Diagnostics.EventLog]::CreateEventSource($script:EventSource, 'Application')
+        Write-KgLog "Event Log source '$($script:EventSource)' registered in the Application log."
+    }
+}
+
+function Set-KgPepper {
+    $target = Join-Path (Join-Path $ConfigDir 'secrets') $script:PepperName
+    if (Test-Path -LiteralPath $target) {
+        if ($PepperFile) { Write-KgLog "A pepper file is already installed; the given pepper file is not used." }
+        Add-KgMessage 'PepperKept' @($target)
+        return $true
+    }
+    if ($PepperFile) {
+        if (-not (Test-Path -LiteralPath $PepperFile -PathType Leaf)) { Add-KgMessage 'FileNotFound' @($PepperFile); return $false }
+        Copy-KgNewFile $PepperFile $target
+        Add-KgMessage 'PepperCopied' @($target)
+        return $true
+    }
+    $r = Invoke-KgProcess -File (Join-Path $InstallDir $script:ServerExe) -Arguments @('pepper', 'create', '--out', $target)
+    if ($r.ExitCode -ne 0) { Add-KgMessage 'PepperFailed' @($script:LogFile); return $false }
+    Add-KgMessage 'PepperCreated' @($target)
+    return $true
+}
+
+function Set-KgConfiguration {
+    # Returns $true when appsettings.json exists afterwards.
+    $example = Join-Path $InstallDir 'appsettings.example.json'
+    if (Test-Path -LiteralPath $example) {
+        [System.IO.File]::WriteAllBytes((Join-Path $ConfigDir 'appsettings.example.json'), [System.IO.File]::ReadAllBytes($example))
+    }
+    $target = Join-Path $ConfigDir 'appsettings.json'
+    if (Test-Path -LiteralPath $target) {
+        if ($ConfigFile -or $InitArgsFile) { Write-KgLog 'A configuration is already installed; it is not replaced.' }
+        Add-KgMessage 'ConfigKept' @($target)
+        return $true
+    }
+    if ($ConfigFile) {
+        if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) { Add-KgMessage 'FileNotFound' @($ConfigFile); return $false }
+        Copy-KgNewFile $ConfigFile $target
+        Add-KgMessage 'ConfigCopied' @($target)
+        return $true
+    }
+    if ($InitArgsFile) {
+        $choices = @(Get-Content -LiteralPath $InitArgsFile -Encoding UTF8)
+        $plan = Get-KgInitArguments -Choices $choices -ConfigDir $ConfigDir -DataDir $DataDir -LogDir $LogDir -CopyCertificates:$CopyCertificates
+        foreach ($copy in $plan.Copies) {
+            if (-not (Test-Path -LiteralPath $copy.Source -PathType Leaf)) { Add-KgMessage 'FileNotFound' @($copy.Source); return $false }
+            $destination = $copy.Destination
+            $n = 1
+            while (Test-Path -LiteralPath $destination) {
+                $same = (Get-FileHash -LiteralPath $destination).Hash -eq (Get-FileHash -LiteralPath $copy.Source).Hash
+                if ($same) { break }
+                $n++
+                $destination = Join-Path (Split-Path -Parent $copy.Destination) ([System.IO.Path]::GetFileNameWithoutExtension($copy.Destination) + "-$n" + [System.IO.Path]::GetExtension($copy.Destination))
+            }
+            if (-not (Test-Path -LiteralPath $destination)) { Copy-KgNewFile $copy.Source $destination }
+            if ($destination -ne $copy.Destination) {
+                $index = [Array]::IndexOf($plan.Arguments, $copy.Destination)
+                if ($index -ge 0) { $plan.Arguments[$index] = $destination }
+            }
+            Add-KgMessage 'CertificateCopied' @($destination)
+        }
+        $r = Invoke-KgProcess -File (Join-Path $InstallDir $script:ServerExe) -Arguments $plan.Arguments
+        if ($r.ExitCode -ne 0) { Add-KgMessage 'ConfigInitFailed' @($script:LogFile); return $false }
+        Add-KgMessage 'ConfigCreated' @($target)
+        return $true
+    }
+    Add-KgMessage 'ConfigMissing' @($target)
+    return $false
+}
+
+function Set-KgDevelopmentKeys([string[]] $Variables) {
+    # Evaluation configurations only: the development protector reads its key from an environment variable, which the
+    # service gets from its registry Environment value. The value is generated here and never written anywhere else.
+    if ($Variables.Count -eq 0) { return }
+    $environment = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in (Get-KgServiceEnvironment)) { if ($entry) { $environment.Add($entry) } }
+    $changed = $false
+    foreach ($name in $Variables) {
+        if (@($environment | Where-Object { $_.StartsWith("$name=", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) {
+            Write-KgLog "The development key variable $name is already set for the service; it is kept."
+            continue
+        }
+        $bytes = New-Object byte[] 32
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $environment.Add("$name=" + [Convert]::ToBase64String($bytes))
+        [Array]::Clear($bytes, 0, $bytes.Length)
+        $changed = $true
+        Add-KgMessage 'DevelopmentKeyCreated' @($name)
+    }
+    if ($changed) {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:ServiceName)"
+        New-ItemProperty -LiteralPath $key -Name Environment -PropertyType MultiString -Value $environment.ToArray() -Force | Out-Null
+    }
+}
+
+function Get-KgDevelopmentEnvironment([string[]] $Variables) {
+    $result = @{}
+    foreach ($entry in (Get-KgServiceEnvironment)) {
+        $index = $entry.IndexOf('=')
+        if ($index -le 0) { continue }
+        $name = $entry.Substring(0, $index)
+        if ($Variables -contains $name) { $result[$name] = $entry.Substring($index + 1) }
+    }
+    return $result
+}
+
+function Set-KgFirewall([int[]] $Ports) {
+    $exe = Join-Path $InstallDir $script:ServerExe
+    Get-NetFirewallRule -Name $script:FirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    Get-NetFirewallRule -Group $script:FirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    if ($Ports.Count -eq 0) { Write-KgLog 'No endpoint listens beyond the loopback interface; no firewall rule.'; return }
+    New-NetFirewallRule -Name $script:FirewallRule -DisplayName $script:FirewallRule -Group $script:FirewallRule -Direction Inbound `
+        -Action Allow -Protocol TCP -LocalPort ([string[]] $Ports) -Program $exe -Profile Any | Out-Null
+    Add-KgMessage 'FirewallSet' @(($Ports -join ', '))
+}
+
+function Invoke-KgConfigure {
+    foreach ($name in 'InstallDir', 'ConfigDir', 'DataDir', 'LogDir') {
+        if (-not (Get-Variable -Name $name -ValueOnly)) { throw "-$name is required." }
+    }
+    Set-KgService
+    Set-KgPermissions
+    Register-KgEventSource
+    $pepperOk = Set-KgPepper
+    $configOk = Set-KgConfiguration
+    $configPath = Join-Path $ConfigDir 'appsettings.json'
+    $facts = $null
+    if ($configOk) {
+        try { $facts = Get-KgConfigFacts ([System.IO.File]::ReadAllText($configPath)) }
+        catch { Write-KgLog "The configuration could not be read as JSON: $($_.Exception.Message)" }
+    }
+    if ($facts) { Set-KgDevelopmentKeys $facts.DevelopmentKeyVariables }
+    if ($Firewall) {
+        if ($facts) { Set-KgFirewall $facts.Ports }
+        else { Write-KgLog 'The firewall rule was not changed: the ports are not known without a readable configuration.' }
+    }
+    if (-not ($pepperOk -and $configOk)) { return 1 }
+
+    $environment = @{}
+    if ($facts) { $environment = Get-KgDevelopmentEnvironment $facts.DevelopmentKeyVariables }
+    $r = Invoke-KgProcess -File (Join-Path $InstallDir $script:ServerExe) -Arguments @('config', 'validate', '--contentRoot', $ConfigDir.TrimEnd('\')) -Environment $environment
+    if ($r.ExitCode -ne 0) { Add-KgMessage 'ConfigInvalid' @($script:LogFile); return 1 }
+    Add-KgMessage 'ConfigValid'
+    return 0
+}
+
+function Invoke-KgStart {
+    $service = Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
+    if ($null -eq $service) { Add-KgMessage 'ServiceNotInstalled'; return 1 }
+    try { Start-Service -Name $script:ServiceName -ErrorAction Stop } catch { Write-KgLog "Start-Service: $($_.Exception.Message)" }
+    if (Wait-KgServiceState 'Running' 60) {
+        # The gateway stops itself when the key store cannot be opened; give it a moment to do so.
+        Start-Sleep -Seconds 5
+        if ((Get-Service -Name $script:ServiceName).Status.ToString() -eq 'Running') { Add-KgMessage 'ServiceStarted'; return 0 }
+    }
+    Add-KgMessage 'ServiceStartFailed' @($script:LogFile)
+    return 1
+}
+
+function Invoke-KgRemove {
+    [void] (Invoke-KgStop)
+    if ($null -ne (Get-KgService)) {
+        [void] (Invoke-KgSc @('delete', $script:ServiceName) -AllowFailure)
+        Add-KgMessage 'ServiceRemoved'
+    }
+    $rules = @(Get-NetFirewallRule -Name $script:FirewallRule -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -Group $script:FirewallRule -ErrorAction SilentlyContinue)
+    if ($rules.Count -gt 0) { $rules | Remove-NetFirewallRule -ErrorAction SilentlyContinue; Add-KgMessage 'FirewallRemoved' }
+    if ([System.Diagnostics.EventLog]::SourceExists($script:EventSource)) {
+        [System.Diagnostics.EventLog]::DeleteEventSource($script:EventSource)
+        Write-KgLog "Event Log source '$($script:EventSource)' removed."
+    }
+    return 0
+}
+
+function Invoke-KgPurge {
+    # The data folder is never deleted, even when it is inside the configuration or log folder's parent.
+    $data = if ($DataDir) { [System.IO.Path]::GetFullPath($DataDir).TrimEnd('\') + '\' } else { $null }
+    foreach ($dir in @($ConfigDir, $LogDir)) {
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $full = [System.IO.Path]::GetFullPath($dir).TrimEnd('\') + '\'
+        if ($data -and $data.StartsWith($full, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-KgLog "$dir contains the data folder; it is not deleted."
+            continue
+        }
+        Write-KgLog "Deleting $dir."
+        $script:LogFile = $null
+        Remove-Item -LiteralPath $dir -Recurse -Force
+        Add-KgMessage 'Purged' @($dir)
+    }
+    return 0
+}
+
+# --------------------------------------------------------------------------------------------- entry point
+
+if (-not $Action) { return }
+
+$exitCode = 2
+try {
+    if ($LogDir) {
+        if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+        $script:LogFile = Join-Path $LogDir 'setup.log'
+    }
+    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall))"
+    # The last output of an action is its exit code.
+    $result = switch ($Action) {
+        'Stop' { Invoke-KgStop }
+        'Configure' { Invoke-KgConfigure }
+        'Start' { Invoke-KgStart }
+        'Remove' { Invoke-KgRemove }
+        'Purge' { Invoke-KgPurge }
+    }
+    $exitCode = [int] (@($result) | Select-Object -Last 1)
+}
+catch {
+    Write-KgLog "ERROR: $($_.Exception.Message)"
+    Write-KgLog "  at $($_.InvocationInfo.PositionMessage -replace "`r?`n", ' ')"
+    Add-KgMessage 'Failed' @($_.Exception.Message)
+    $exitCode = 2
+}
+finally {
+    if ($InitArgsFile -and (Test-Path -LiteralPath $InitArgsFile)) { Remove-Item -LiteralPath $InitArgsFile -Force -ErrorAction SilentlyContinue }
+    Save-KgMessages
+}
+Write-KgLog "kg-setup $Action finished with exit code $exitCode."
+exit $exitCode

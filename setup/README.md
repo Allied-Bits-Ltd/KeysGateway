@@ -9,6 +9,7 @@ build them.
 - PowerShell 7.3 or later (`pwsh`). The scripts run on Windows and Linux.
 - The .NET SDK named in `global.json` (a newer feature band or major version is accepted).
 - Optional, Windows only: a code-signing command (see Signing).
+- For `-Packages windows`: Inno Setup 6.3 or later (`ISCC.exe`; see The Windows installer).
 - Optional: Docker, for the Linux container run test (`xcopy-test.ps1 -DockerContext <name>`) and for the Linux
   packages that later steps add.
 
@@ -21,13 +22,14 @@ pwsh setup/build.ps1 -Targets all -Packages xcopy
 | Parameter | Meaning |
 | --- | --- |
 | `-Targets` | `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64` (comma separated), or `all`, `windows`, `linux`. Default `all`. |
-| `-Packages` | `xcopy`, `windows`, `linux` (comma separated) or `all`. Default `xcopy`. `windows` and `linux` call `setup/Windows/make-setup-windows.ps1` and `setup/Linux/make-packages-linux.ps1`; until those exist the build stops with a "not implemented yet" error before it builds anything. |
+| `-Packages` | `xcopy`, `windows`, `linux` (comma separated) or `all`. Default `xcopy`. `windows` makes the Inno Setup installers (`setup/Windows/make-setup-windows.ps1`); `linux` calls `setup/Linux/make-packages-linux.ps1` and stops with a "not implemented yet" error until it exists. |
 | `-SkipPublish` | Reuse `artifacts/publish/<rid>` from an earlier run. |
 | `-RequireSigning` | Fail when no signing command is configured. Without it that only skips signing (the build reports UNSIGNED). A configured command that fails always fails the build. |
 | `-SkipSigning` | Do not sign (local builds). |
 | `-LinuxBuild`, `-LinuxBuildHosts`, `-DockerContext` | Validated here and passed to the Linux packager: `container` or `remote`, the build host per architecture (`@{ x64 = 'user@host'; arm64 = 'user@host' }` or `'x64=user@host,arm64=user@host'`), and the Docker context for container builds. |
 | `-VersionOverride` | Test only: builds with another version, to make a "newer" build for upgrade tests. Release builds always use `<Version>` in `Directory.Build.props`. |
 | `-ArtifactsDir` | Output directory. Default `artifacts` in the repository root (not committed). |
+| `-InnoSetupPath` | Inno Setup's folder or `ISCC.exe`. Default: `KEYSGATEWAY_ISCC`, then `C:\Libs\Inno Setup 6`, then the registered Inno Setup 6 installation, then Program Files. |
 
 The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. A transcript is written to
 `artifacts/logs/build-<timestamp>.log`.
@@ -58,6 +60,40 @@ configuration resolve against `config/`. The package contains no `appsettings.js
 an installed one keeps the configuration and the data. The Linux `.tar.gz` stores directories and executables as
 0755, other files as 0644, all owned by root (0/0).
 
+### The Windows installer
+
+`KeysGateway-<version>-<rid>-setup.exe` (one per architecture: `x64os`, `arm64`) is compiled from
+`setup/Windows/KeysGateway.iss`. When `windows` is requested, `build.ps1` first finds `ISCC.exe` and checks that every
+translated language has its Inno Setup message file (`Test-InnoLanguageFiles`). The translations and the license text
+(converted from `LICENSE.md`) are generated into `artifacts/obj/windows-setup/`. When the stage was signed, Inno Setup
+signs `setup.exe` and the uninstaller through `setup/sign.ps1 -Require` (Sign Tool `kgsign`, defined on the ISCC command
+line); an unsigned stage gives an unsigned installer. The `AppId` in the script never changes (upgrade detection).
+
+The installer needs Windows 10 1809 / Server 2019 or later and administrator rights. It installs the binaries to
+`C:\Program Files\KeysGateway` (selectable) and the helper `setup\kg-setup.ps1` (Windows PowerShell 5.1), which
+creates the `KeysGateway` service (account `NT SERVICE\KeysGateway`, delayed automatic start, restart on failure),
+restricts `C:\ProgramData\KeysGateway\config`, `...\logs` and the data directory (default
+`C:\ProgramData\KeysGateway\data`) to SYSTEM, Administrators and the service, registers the Event Log source
+`KeysGateway`, adds the firewall rule `KeysGateway` for the ports that listen beyond the loopback interface, creates the
+token pepper `config\secrets	oken-pepper` and the configuration (never overwriting either), validates the
+configuration and starts the service only when it is valid. Each step is logged to
+`C:\ProgramData\KeysGateway\logs\setup.log`. An upgrade or repair (same `AppId` installed) skips the configuration
+pages, keeps the configuration, the pepper and the start type, and starts the service again only if it was running.
+For the Development (evaluation) backend the installer generates the development key into the service's registry
+`Environment` value, which local users can read; the page warns that it is not for production keys.
+
+Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /DIR=<folder> /DATADIR=<folder>
+/CONFIG=<appsettings.json> /PEPPERFILE=<file> /NOFIREWALL /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
+configuration folder only when it has no `appsettings.json` or `token-pepper` yet. A silent first installation without
+`/CONFIG` installs no configuration (`configppsettings.example.json` shows the settings) and does not start the
+service. Uninstall: `unins000.exe /VERYSILENT [/PURGECONFIG]` removes the service, the firewall rule, the Event Log
+source and the binaries; the configuration and logs are deleted only with `/PURGECONFIG` (interactively: a question,
+default No); the data directory is never deleted.
+
+Exit codes: Inno Setup's own (0 success, 1-8 errors, see its documentation), and **10: installed, but the service was
+not started** (no or an invalid configuration, or the service did not start; see `setup.log`). With `/NOSTART` a valid
+installation returns 0.
+
 ## Signing
 
 `setup/sign.ps1 -Files <paths> [-Require]` signs with a command that is not part of this repository. The command is
@@ -69,6 +105,16 @@ stages are signed. Without a signing command signing is skipped with a message (
 `pwsh setup/sign.ps1 -SelfTest` tests the retry and verification logic with a stand-in command.
 
 ## Tests
+
+```powershell
+pwsh setup/test/windows-installer-test.ps1 [-UnitOnly] [-KeepWork]
+```
+
+Run the build with `-Packages windows` first. Without elevation (or with `-UnitOnly`) it runs the unit tests of
+`kg-setup.ps1` (`setup/test/kg-setup-unit-test.ps1`) in Windows PowerShell 5.1 and PowerShell 7 and checks the
+installer files. Run elevated, it also installs, upgrades (two more builds made with `-VersionOverride`), repairs and
+uninstalls the real service for the host architecture; it refuses to run when KeysGateway is already installed and
+removes everything it created at the end.
 
 ```powershell
 pwsh setup/test/xcopy-test.ps1 [-DockerContext <name>] [-SkipUpgrade]
@@ -101,7 +147,7 @@ review by a native speaker.
 
 The Windows and Linux packagers are separate scripts that `build.ps1` calls when requested and when they exist:
 
-- `setup/Windows/make-setup-windows.ps1 -StageRoot <dir> -Rids <win rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir>`
+- `setup/Windows/make-setup-windows.ps1 -StageRoot <dir> -Rids <win rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> [-InnoSetupPath <path>]`
 - `setup/Linux/make-packages-linux.ps1 -StageRoot <dir> -Rids <linux rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> -LinuxBuild <container|remote> [-LinuxBuildHosts <hashtable>] [-DockerContext <name>]`
 
 `<StageRoot>/<rid>` is the stage of each runtime identifier. `SHA256SUMS` is rewritten afterwards over everything in

@@ -15,8 +15,8 @@
 .PARAMETER Targets
     Runtime identifiers (win-x64, win-arm64, linux-x64, linux-arm64) separated by commas, or all, windows, linux. Default: all.
 .PARAMETER Packages
-    xcopy, windows, linux (comma separated) or all. Default: xcopy. 'windows' and 'linux' call
-    setup/Windows/make-setup-windows.ps1 and setup/Linux/make-packages-linux.ps1; they fail until those scripts exist.
+    xcopy, windows, linux (comma separated) or all. Default: xcopy. 'windows' calls setup/Windows/make-setup-windows.ps1
+    (Inno Setup installers); 'linux' calls setup/Linux/make-packages-linux.ps1 and fails until that script exists.
 .PARAMETER SkipPublish
     Reuse artifacts/publish/<rid> from an earlier run.
 .PARAMETER RequireSigning
@@ -36,6 +36,9 @@
     build for upgrade tests. Release builds never use it.
 .PARAMETER ArtifactsDir
     The output directory. Default: <repository>/artifacts.
+.PARAMETER InnoSetupPath
+    Inno Setup's folder or ISCC.exe for the Windows installer. Default: KEYSGATEWAY_ISCC, then C:\Libs\Inno Setup 6,
+    then the registered Inno Setup 6 installation, then Program Files.
 #>
 [CmdletBinding()]
 param(
@@ -48,7 +51,8 @@ param(
     [object] $LinuxBuildHosts,
     [string] $DockerContext,
     [string] $VersionOverride,
-    [string] $ArtifactsDir
+    [string] $ArtifactsDir,
+    [string] $InnoSetupPath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -100,6 +104,12 @@ try {
         Import-Module (Join-Path $PSScriptRoot 'Localization' 'SetupMessages.psm1') -Force
         Test-SetupMessages
     }
+    # The Windows installer needs Inno Setup and an Inno message file for every translated language.
+    $iscc = $null
+    if ($kinds.Contains('windows')) {
+        $iscc = Find-KgInnoCompiler -InnoSetupPath $InnoSetupPath
+        Test-InnoLanguageFiles -InnoDirectory (Split-Path -Parent $iscc)
+    }
     if ($SkipSigning -and $RequireSigning) { throw '-SkipSigning and -RequireSigning exclude each other.' }
 
     if ($LinuxBuild -notin 'container', 'remote') { throw "Unknown -LinuxBuild '$LinuxBuild'. Use container or remote." }
@@ -145,7 +155,7 @@ try {
     $linuxPackager = Join-Path $PSScriptRoot 'Linux' 'make-packages-linux.ps1'
     if ($kinds.Contains('windows')) {
         if ($windowsRids.Count -eq 0) { throw "-Packages windows needs a Windows target." }
-        if (-not (Test-Path -LiteralPath $windowsPackager)) { throw "The Windows setup package is not implemented yet ($windowsPackager is missing)." }
+        if (-not (Test-Path -LiteralPath $windowsPackager)) { throw "The Windows packager $windowsPackager is missing." }
     }
     if ($kinds.Contains('linux')) {
         if ($linuxRids.Count -eq 0) { throw "-Packages linux needs a Linux target." }
@@ -204,7 +214,7 @@ try {
     # The platform packagers take the stage directories; they are called only when they exist (see the README).
     if ($kinds.Contains('windows')) {
         $global:LASTEXITCODE = 0
-        & $windowsPackager -StageRoot $stageRoot -Rids $windowsRids -Version $version -PackagesDir $packagesDir -ArtifactsDir $ArtifactsDir
+        & $windowsPackager -StageRoot $stageRoot -Rids $windowsRids -Version $version -PackagesDir $packagesDir -ArtifactsDir $ArtifactsDir -InnoSetupPath $iscc
         if ($LASTEXITCODE -ne 0) { throw "The Windows packager failed (exit code $LASTEXITCODE)." }
     }
     if ($kinds.Contains('linux')) {
