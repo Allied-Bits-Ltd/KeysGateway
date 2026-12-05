@@ -55,9 +55,11 @@ function Test-FileSignature {
 function Invoke-SignFile {
     param([string] $Command, [string] $Path, [scriptblock] $Verify)
     $last = ''
+    $output = @()
     for ($attempt = 1; $attempt -le $script:MaxAttempts; $attempt++) {
         $global:LASTEXITCODE = 0
-        & $Command $Path *> $null
+        # The output is kept (not shown) and printed only when every attempt failed, so a failure explains itself.
+        $output = @(& $Command $Path 2>&1 | ForEach-Object { "$_" })
         $code = $LASTEXITCODE
         if ($code -ne 0) {
             $last = "the signing command exited with code $code"
@@ -74,6 +76,10 @@ function Invoke-SignFile {
         if ($attempt -lt $script:MaxAttempts -and $script:RetryDelaySeconds -gt 0) {
             Start-Sleep -Seconds $script:RetryDelaySeconds
         }
+    }
+    if ($output.Count -gt 0) {
+        Write-Host "Output of the signing command (last attempt):"
+        $output | ForEach-Object { Write-Host "  | $_" }
     }
     throw "Could not sign $Path after $($script:MaxAttempts) attempts: $last"
 }
