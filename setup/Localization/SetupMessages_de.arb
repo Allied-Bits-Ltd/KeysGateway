@@ -195,5 +195,12 @@
   "ShNotInstalled": "KeysGateway ist nicht installiert.",
   "ShConfigPurged": "{Path} wurde gelöscht.",
   "ShPurgeRefused": "{Path} ist ein Link oder enthält das Datenverzeichnis und wurde nicht gelöscht. Löschen Sie es selbst.",
-  "ShDropInsKept": "Die systemd-Drop-ins in {Path} wurden beibehalten."
+  "ShDropInsKept": "Die systemd-Drop-ins in {Path} wurden beibehalten.",
+  "ShReinstalling": "KeysGateway {Version} wird neu installiert...",
+  "ShDowngradeRefused": "KeysGateway {Installed} ist installiert und damit neuer als {Version} in diesem Installationsprogramm. Ein Downgrade wird nicht unterstützt; verwenden Sie das Installationsprogramm von {Installed} oder ein neueres.",
+  "ShPepperSourceReadable": "Die Token-Pepper-Datei {Path} kann von anderen Benutzern gelesen werden. Löschen Sie sie nach der Installation; die installierte Kopie ist {Target}.",
+  "ShCertificateHidden": "Warnung: Der Dienst kann {Path} nicht lesen: /root, /home, /tmp und /var/tmp sind für ihn verborgen. Kopieren Sie die Datei nach /etc/keysgateway/certs (root:keysgateway 0640) und ändern Sie die Konfiguration.",
+  "ShCertificateNotReadable": "Warnung: Der Dienstbenutzer keysgateway kann {Path} nicht lesen; der Dienst startet erst, wenn er es kann.",
+  "ShStaleDropInRemoved": "Das Drop-in {Path} einer früheren Installation mit einem anderen Datenverzeichnis wurde entfernt.",
+  "ShDropInRemoved": "{Path} wurde gelöscht."
 }

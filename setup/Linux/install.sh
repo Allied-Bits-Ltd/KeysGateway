@@ -22,6 +22,8 @@ umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/messages.sh
 . "$here/lib/messages.sh"
+# shellcheck source=lib/log.sh
+. "$here/lib/log.sh"
 
 readonly server=/opt/keysgateway/KeysGateway.Server
 readonly config_dir=/etc/keysgateway
@@ -37,11 +39,8 @@ readonly unit=keysgateway.service
 
 # ------------------------------------------------------------------------------------------------ output and log
 
-log_ready=no
 log() {
-    if [ "$log_ready" = yes ]; then
-        printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$log_file"
-    fi
+    kg_log "$@"
 }
 say() {
     local text
@@ -57,18 +56,11 @@ warn() {
 }
 
 open_log() {
-    # /var/log may be writable by a group (syslog on Ubuntu): only a regular file of root is used, never a link.
-    if [ -L "$log_file" ] || { [ -e "$log_file" ] && [ ! -f "$log_file" ]; }; then
+    # Opened once; a link or a file that is not a regular file of root is refused (see lib/log.sh).
+    if ! kg_open_log "$log_file"; then
         warn ShLogFileRefused Path="$log_file"
         exit 1
     fi
-    if [ -e "$log_file" ] && [ "$(stat -c %u "$log_file")" != 0 ]; then
-        warn ShLogFileRefused Path="$log_file"
-        exit 1
-    fi
-    : >> "$log_file"
-    chmod 0600 "$log_file"
-    log_ready=yes
     log "=== install.sh $(printf '%q ' "${original_args[@]}")(language $KG_LANGUAGE)"
 }
 
@@ -78,9 +70,9 @@ run_output=
 run() {
     local rc=0
     log "> $(printf '%q ' "$@")"
-    run_output=$("$@" 2>&1) || rc=$?
+    run_output=$(kg_run_closed "$@" 2>&1) || rc=$?
     if [ -n "$run_output" ]; then
-        printf '%s\n' "$run_output" >> "$log_file"
+        kg_log_raw "$run_output"
         if [ "$silent" = no ] || [ "$rc" -ne 0 ]; then
             printf '%s\n' "$run_output"
         fi
@@ -238,6 +230,20 @@ else
     fi
 fi
 log "Package version $package_version; installed version ${installed_version:-none}."
+# version_older <a> <b>: true when package version a sorts before b (dpkg rules for a deb; for an rpm the versions,
+# checked to hold only version characters, are compared by sort -V, which also sorts "~" first).
+version_older() {
+    if [ "$kind" = deb ]; then
+        dpkg --compare-versions "$1" lt "$2"
+        return
+    fi
+    [[ $1 =~ ^[A-Za-z0-9.~+_-]+$ && $2 =~ ^[A-Za-z0-9.~+_-]+$ ]] || return 1
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
+if [ -n "$installed_version" ] && version_older "$package_version" "$installed_version"; then
+    warn ShDowngradeRefused Installed="$installed_version" Version="$package_version"
+    exit 1
+fi
 if [ "$upgrade_only" = yes ] && [ -z "$installed_version" ]; then
     warn ShNotInstalledForUpgrade
     exit 1
@@ -258,13 +264,22 @@ fi
 
 # ------------------------------------------------------------------------------------------------ helpers
 
-# is_safe_path <path>: absolute, without "." or ".." components, only characters that need no quoting in a unit file
-# or in JSON.
+# is_safe_path <path>: absolute, without "." or ".." components or a trailing "/", only characters that need no
+# quoting in a unit file or in JSON.
 is_safe_path() {
     local path=$1
     [[ $path =~ ^/[A-Za-z0-9._/+-]+$ ]] || return 1
-    [[ /$path/ == */./* || /$path/ == */../* || $path == *//* ]] && return 1
+    [[ /$path/ == */./* || /$path/ == */../* || $path == *//* || $path == */ ]] && return 1
     return 0
+}
+
+# strip_slashes <path>: prints the path without trailing slashes ("/" stays "/").
+strip_slashes() {
+    local path=$1
+    while [[ $path == ?*/ ]]; do
+        path=${path%/}
+    done
+    printf '%s' "$path"
 }
 
 # check_data_dir <dir>: the data directory must be safe to give to the service: not a system directory, every existing
@@ -292,8 +307,8 @@ check_data_dir() {
             warn ShDataDirUnsafeParent Path="$dir" Parent="$parent"
             return 1
         fi
-        owner=$(stat -c %u "$parent")
-        mode=$(stat -c %a "$parent")
+        owner=$(stat -c %u "$parent") || return 1
+        mode=$(stat -c %a "$parent") || return 1
         if [ "$owner" != 0 ] || (((8#$mode & 8#022) != 0)); then
             warn ShDataDirUnsafeParent Path="$dir" Parent="$parent"
             return 1
@@ -304,7 +319,7 @@ check_data_dir() {
         return 1
     fi
     if [ -d "$dir" ] && [ "$dir" != "$default_data_dir" ]; then
-        owner=$(stat -c %U "$dir")
+        owner=$(stat -c %U "$dir") || return 1
         if [ "$owner" != root ] && [ "$owner" != keysgateway ]; then
             warn ShDataDirNotOwned Path="$dir"
             return 1
@@ -336,8 +351,19 @@ prepare_data_dir() {
         run install -d -m 0700 -o keysgateway -g keysgateway "$dir" || return 1
     fi
     if [ "$dir" != "$default_data_dir" ]; then
+        # Also replaces a drop-in that names another directory (left from an earlier installation).
         write_dropin data-dir.conf "# Written by install.sh: the KeysGateway data directory $dir." "ReadWritePaths=$dir" || return 1
         say ShDataDirDropIn Path="$dropin_dir/data-dir.conf"
+    elif [ -e "$dropin_dir/data-dir.conf" ] || [ -L "$dropin_dir/data-dir.conf" ]; then
+        # A drop-in left from an earlier installation with another data directory would keep that directory writable
+        # for the service (or break its start when the directory is gone).
+        if [ -L "$dropin_dir" ]; then
+            warn ShLinkRefused Path="$dropin_dir"
+            return 1
+        fi
+        log "Removing the stale drop-in $dropin_dir/data-dir.conf: $(sed -n 's/^ReadWritePaths=//p' "$dropin_dir/data-dir.conf" 2> /dev/null | head -n 1)"
+        run rm -f -- "$dropin_dir/data-dir.conf" || return 1
+        say ShStaleDropInRemoved Path="$dropin_dir/data-dir.conf"
     fi
     return 0
 }
@@ -348,10 +374,12 @@ write_dropin() {
         warn ShLinkRefused Path="$dropin_dir/$1"
         return 1
     fi
-    install -d -m 0755 -o root -g root "$dropin_dir"
-    printf '%s\n[Service]\n%s\n' "$2" "$3" > "$dropin_dir/$1.new"
-    chmod 0644 "$dropin_dir/$1.new"
-    mv -f "$dropin_dir/$1.new" "$dropin_dir/$1"
+    # Called as "write_dropin ... || exit 1", where errexit does not apply: every step is checked.
+    install -d -m 0755 -o root -g root "$dropin_dir" || return 1
+    rm -f -- "$dropin_dir/$1.new" || return 1
+    printf '%s\n[Service]\n%s\n' "$2" "$3" > "$dropin_dir/$1.new" || return 1
+    chmod 0644 "$dropin_dir/$1.new" || return 1
+    mv -f -- "$dropin_dir/$1.new" "$dropin_dir/$1" || return 1
     log "Wrote $dropin_dir/$1 ($3)."
 }
 
@@ -382,7 +410,7 @@ copy_certificate() {
         n=$((n + 1))
         target=$certs_dir/$base-$n$extension
     done
-    install -m 0640 -o root -g keysgateway "$source" "$target" || return 1
+    install -m 0640 -o root -g keysgateway "$source" "$target" < /dev/null || return 1
     log "Copied $source to $target."
     printf '%s\n' "$target"
 }
@@ -492,6 +520,7 @@ ask_configuration() {
     echo
     while true; do
         ask value "$(msg CommonDataDirectoryPrompt)" "${data_dir:-$default_data_dir}"
+        value=$(strip_slashes "$value")
         if check_data_dir "$value"; then
             data_dir=$value
             break
@@ -625,13 +654,16 @@ if [ "$configured" = no ] && [ "$upgrade_only" = no ]; then
         fi
     fi
     if [ -n "$data_dir" ]; then
-        data_dir=${data_dir%/}
+        data_dir=$(strip_slashes "$data_dir")
         check_data_dir "$data_dir" || exit 1
     fi
 fi
 if [ -n "$pepper_source" ] && [ ! -f "$pepper_source" ]; then
     warn ShFileNotFound Path="$pepper_source"
     exit 1
+fi
+if [ -n "$pepper_source" ] && (((8#$(stat -L -c %a "$pepper_source") & 8#044) != 0)); then
+    warn ShPepperSourceReadable Path="$pepper_source" Target="$pepper_target"
 fi
 if [ "$configured" = no ] && [ "$upgrade_only" = no ] && [ -z "$config_source" ] && [ "$silent" = no ]; then
     ask_configuration
@@ -663,7 +695,9 @@ report_dependencies() {
     fi
 }
 
-if [ -n "$installed_version" ]; then
+if [ -n "$installed_version" ] && [ "$installed_version" = "$package_version" ]; then
+    say ShReinstalling Version="$package_version"
+elif [ -n "$installed_version" ]; then
     say ShUpgrading From="$installed_version" To="$package_version"
 else
     say ShInstallingPackage Version="$package_version"
@@ -842,6 +876,25 @@ elif [ "$upgrade_only" = yes ]; then
 else
     create_configuration
 fi
+
+# Certificate files the service cannot read make it fail at start-up: under /root or /home (ProtectHome), under /tmp
+# or /var/tmp (PrivateTmp), or without read access for the service user. Warnings only.
+mapfile -t certificate_paths < <({
+    grep -o '"\(CertificatePath\|CertificateKeyPath\)"[[:space:]]*:[[:space:]]*"[^"]*"' "$config_file" | sed 's/.*"\([^"]*\)"$/\1/'
+    tr -d '\n' < "$config_file" | grep -o '"TrustedClientCaPaths"[[:space:]]*:[[:space:]]*\[[^]]*\]' | grep -o '"[^"]*"' | sed -n '2,$p' | tr -d '"'
+} | sort -u)
+for certificate in "${certificate_paths[@]}"; do
+    [ -n "$certificate" ] || continue
+    case "$certificate" in
+        /root/* | /home/* | /tmp/* | /var/tmp/*)
+            warn ShCertificateHidden Path="$certificate"
+            continue
+            ;;
+    esac
+    if [[ $certificate == /* ]] && ! runuser -u keysgateway -- test -r "$certificate" 2> /dev/null; then
+        warn ShCertificateNotReadable Path="$certificate"
+    fi
+done
 
 log "$server config validate --contentRoot $config_dir (with the pepper file $pepper_target)"
 if ! run validate_server; then

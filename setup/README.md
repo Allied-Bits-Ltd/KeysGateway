@@ -175,8 +175,13 @@ when no pepper is named; `pepper create`, `config init` and `config help` are pa
 #### install.sh and uninstall.sh
 
 `keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz` holds `install.sh`, `uninstall.sh`, `lib/messages.sh`,
-`messages/<lang>.msg`, the `.deb` and the `.rpm` of the architecture (with their `.asc` signatures when signed) and
-`SHA256SUMS` over the two packages. Unpack it and run the scripts as root (bash 4 or later, systemd):
+`lib/log.sh`, `messages/<lang>.msg`, the `.deb` and the `.rpm` of the architecture (with their `.asc` signatures
+when signed) and `SHA256SUMS` over the two packages. The bundle's own `SHA256SUMS` only protects the packages
+against a damaged download of the bundle, not the scripts: first check the tarball against the release `SHA256SUMS`
+(and that file against its signature `SHA256SUMS.asc` with the release key), then unpack it in a directory that only
+root can write to (for example `sudo install -d -m 0700 /root/keysgateway-installer` and `sudo tar -xzf ... -C
+/root/keysgateway-installer`), because root runs the scripts from there. Then run the scripts as root (bash 4 or
+later, systemd):
 
 ```
 sudo ./install.sh [--silent] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
@@ -187,7 +192,8 @@ sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
 supported: use the XCOPY package) and a machine type that matches the bundle; it checks the package against
 `SHA256SUMS` and installs it with the package manager (`apt-get install ./<deb>` or `dnf install ./<rpm>`, so
 missing dependencies come from the configured repositories; `--no-deps` uses `dpkg -i` or `rpm -U` and names the
-missing packages when that fails; the same version again is a reinstallation). What happens next depends on
+missing packages when that fails; the same version again is a reinstallation; an older version than the installed
+one is refused, as downgrades are not supported). What happens next depends on
 `/etc/keysgateway/appsettings.json`:
 
 - It does not exist (a first installation): without `--silent` the script asks the questions of the Windows
@@ -199,11 +205,16 @@ missing packages when that fails; the same version again is a reinstallation). W
   directory other than `/var/lib/keysgateway` (`--data-dir` or the answer) must be an absolute path outside the
   system directories, `/home`, `/root` and `/tmp`, every existing parent must belong to root and be writable by no one
   else, and an existing directory must be empty or hold only KeysGateway databases; it is created as keysgateway 0700
-  and the drop-in `/etc/systemd/system/keysgateway.service.d/data-dir.conf` (`ReadWritePaths=`) is written. For the
+  and the drop-in `/etc/systemd/system/keysgateway.service.d/data-dir.conf` (`ReadWritePaths=`) is written (a
+  `data-dir.conf` left from an earlier installation is replaced, or removed when the default directory is chosen).
+  Trailing slashes are removed first. For the
   Development (evaluation) backend a random development key is written to `/etc/keysgateway/secrets/development.env`
   (root 0600, never on a command line or in the log) and the drop-in `development-key.conf`
   (`EnvironmentFile=-/etc/keysgateway/secrets/development.env`) gives it to the service, with a warning that this
-  backend is not for production keys. The configuration is then checked offline (`config validate` as root with the
+  backend is not for production keys. A `--pepper-file` that other users can read gets a warning to delete it after
+  the installation; certificate files under `/root`, `/home`, `/tmp` or `/var/tmp` (hidden from the service by
+  `ProtectHome=` and `PrivateTmp=`) or not readable by the user keysgateway get a warning (the service would not
+  start). The configuration is then checked offline (`config validate` as root with the
   pepper file; the problems also go to the journal as `keysgateway-install`) and the service is enabled and started
   unless `--no-start` was given or the answer was no. `--silent` without `--config` installs the package and the
   pepper and leaves the service stopped (exit code 10).
@@ -215,15 +226,19 @@ missing packages when that fails; the same version again is a reinstallation). W
 
 The messages are in the language of `--lang`, otherwise of `LC_ALL`, `LC_MESSAGES` or `LANG` (`de_DE.UTF-8` is tried
 as `de_DE`, then `de`); a key or a language without a translation is shown in English. Commands and outcomes (no
-secret values) are appended to `/var/log/keysgateway-install.log` (root 0600; a link or a file of another owner is
-refused). If the package cannot be installed, a service that was running before is started again.
+secret values) are appended to `/var/log/keysgateway-install.log` (root 0600). The log is opened once and written
+through that descriptor; a link, a file of another owner or with more than one link, or a file that was replaced
+while it was opened is refused. If the package cannot be installed, a service that was running before is started
+again.
 
 `uninstall.sh` stops and disables the service and removes the package (`dpkg -r` or `rpm -e`; with `--purge-config`
 `dpkg --purge`). `--purge-config` also deletes `/etc/keysgateway` (configuration, certificates, token pepper; refused
 if it is a link or contains the data directory). Without `--silent` it asks before removing and whether to delete the
 configuration. The data directory (`/var/lib/keysgateway` and the one of `data-dir.conf`) is never deleted; the script
-prints where it is. The drop-ins in `/etc/systemd/system/keysgateway.service.d/` are kept (they still name a custom
-data directory).
+prints where it is. Without `--purge-config` the drop-ins in `/etc/systemd/system/keysgateway.service.d/` are kept
+(a reinstallation over the kept configuration needs them); `--purge-config` deletes the two that `install.sh` wrote
+(`data-dir.conf` and `development-key.conf`, recognized by their first line) after the data directory was printed,
+and leaves other drop-ins alone. The data directories themselves are never touched.
 
 | Exit code | `install.sh` | `uninstall.sh` |
 | --- | --- | --- |
@@ -288,7 +303,7 @@ pwsh setup/test/run-linux-tests.ps1 -ArtifactsDir <dir N> -NextArtifactsDir <dir
 Run two builds with `-Packages linux` first, the second with a higher `-VersionOverride` (for the upgrade tests),
 into separate artifacts directories. For each distribution the test builds an image with systemd, starts a
 privileged container with systemd as PID 1 on the Docker engine of `-DockerContext` (or `-DockerHost <uri>`; the
-engine's architecture must match `-Arch`) and runs `setup/test/linux-package-test.sh` in it as root: argument,
+engine's architecture must match `-Arch`) and runs `setup/test/linux-package-test.sh` in it as root with `KG_TEST_DESTRUCTIVE=1` (the script is destructive and refuses to run outside a container or without that variable): argument,
 language and pre-check errors; a silent installation without a configuration (exit 10); a silent installation with a
 Development configuration and a pepper file (service active, `/health/live` 200, the hardening settings in
 `systemctl show` and in the running process, the service user, name resolution under the address-family restriction,
@@ -296,7 +311,7 @@ neither the pepper nor the development key in the journal, in a process command 
 upgrade of a stopped and disabled service (kept so) and of a running one (restarted, configuration, pepper and data
 kept); a reinstallation of the same version in German and with a language that has no translation; uninstall with and
 without `--purge-config` and `dpkg --purge` / `rpm -e` (data kept); an invalid configuration (exit 10, errors in the
-journal); a custom data directory; an interactive installation through a terminal; and a missing libssl with
+journal); data-directory refusals (a space or `;`, a trailing slash, a link, a non-empty directory, another owner) and a custom data directory; a stale data-directory drop-in; a refused downgrade; an interactive installation through a terminal; and a missing libssl with
 `--no-deps` (the missing package is named). Docker containers create no credentials directory for `LoadCredential=`,
 so the test adds a drop-in that gives the service a copy of the pepper in a runtime directory instead; the checks that
 depend on it are marked `[container substitute]`, and `LoadCredential=` itself (and `keysgateway config validate` run

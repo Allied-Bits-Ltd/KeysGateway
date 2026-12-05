@@ -20,6 +20,8 @@ umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/messages.sh
 . "$here/lib/messages.sh"
+# shellcheck source=lib/log.sh
+. "$here/lib/log.sh"
 
 readonly config_dir=/etc/keysgateway
 readonly default_data_dir=/var/lib/keysgateway
@@ -30,11 +32,8 @@ readonly unit=keysgateway.service
 messages_dir=$here/messages
 [ -f "$messages_dir/en.msg" ] || messages_dir=/usr/share/keysgateway/messages
 
-log_ready=no
 log() {
-    if [ "$log_ready" = yes ]; then
-        printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$log_file"
-    fi
+    kg_log "$@"
 }
 say() {
     local text
@@ -51,9 +50,9 @@ warn() {
 run() {
     local rc=0 output
     log "> $(printf '%q ' "$@")"
-    output=$("$@" 2>&1) || rc=$?
+    output=$(kg_run_closed "$@" 2>&1) || rc=$?
     if [ -n "$output" ]; then
-        printf '%s\n' "$output" >> "$log_file"
+        kg_log_raw "$output"
         if [ "$silent" = no ] || [ "$rc" -ne 0 ]; then
             printf '%s\n' "$output"
         fi
@@ -110,13 +109,10 @@ if [ "$(id -u)" -ne 0 ]; then
     warn ShRunAsRoot
     exit 1
 fi
-if [ -L "$log_file" ] || { [ -e "$log_file" ] && { [ ! -f "$log_file" ] || [ "$(stat -c %u "$log_file")" != 0 ]; }; }; then
+if ! kg_open_log "$log_file"; then
     warn ShLogFileRefused Path="$log_file"
     exit 1
 fi
-: >> "$log_file"
-chmod 0600 "$log_file"
-log_ready=yes
 log "=== uninstall.sh $(printf '%q ' "${original_args[@]}")(language $KG_LANGUAGE)"
 if [ -n "$KG_LANGUAGE_MISSING" ]; then
     say ShLanguageFallback Language="$KG_LANGUAGE_MISSING"
@@ -199,6 +195,18 @@ if [ "$purge" = yes ] && [ -e "$config_dir" ]; then
     fi
     run rm -rf --one-file-system -- "$config_dir" || { warn ShRemoveFailed LogFile="$log_file"; exit 1; }
     say ShConfigPurged Path="$config_dir"
+fi
+if [ "$purge" = yes ] && [ ! -L "$dropin_dir" ]; then
+    # The drop-ins install.sh wrote belong to the configuration: the development key file is gone, and a data
+    # directory drop-in would give a later installation write access to the old directory (which is kept and named
+    # below). Drop-ins of the administrator are left alone.
+    for name in data-dir.conf development-key.conf; do
+        if [ -f "$dropin_dir/$name" ] && grep -q '^# Written by install.sh' "$dropin_dir/$name"; then
+            run rm -f -- "$dropin_dir/$name" || { warn ShRemoveFailed LogFile="$log_file"; exit 1; }
+            say ShDropInRemoved Path="$dropin_dir/$name"
+        fi
+    done
+    rmdir -- "$dropin_dir" 2> /dev/null || true
 elif [ -d "$config_dir" ]; then
     say ShConfigKeptAt Path="$config_dir"
 fi

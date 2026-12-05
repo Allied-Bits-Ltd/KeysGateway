@@ -276,5 +276,19 @@
   "ShPurgeRefused": "{Path} is a link or contains the data directory and was not deleted. Delete it yourself.",
   "@ShPurgeRefused": { "placeholders": { "Path": { "type": "String" } } },
   "ShDropInsKept": "The systemd drop-ins in {Path} were kept.",
-  "@ShDropInsKept": { "placeholders": { "Path": { "type": "String" } } }
+  "@ShDropInsKept": { "placeholders": { "Path": { "type": "String" } } },
+  "ShReinstalling": "Reinstalling KeysGateway {Version}...",
+  "@ShReinstalling": { "placeholders": { "Version": { "type": "String" } } },
+  "ShDowngradeRefused": "KeysGateway {Installed} is installed, which is newer than {Version} in this installer. Downgrading is not supported; use the installer of {Installed} or a newer one.",
+  "@ShDowngradeRefused": { "placeholders": { "Installed": { "type": "String" }, "Version": { "type": "String" } } },
+  "ShPepperSourceReadable": "The token pepper file {Path} can be read by other users. Delete it after the installation; the installed copy is {Target}.",
+  "@ShPepperSourceReadable": { "placeholders": { "Path": { "type": "String" }, "Target": { "type": "String" } } },
+  "ShCertificateHidden": "Warning: the service cannot read {Path}: /root, /home, /tmp and /var/tmp are hidden from it. Copy the file to /etc/keysgateway/certs (root:keysgateway 0640) and change the configuration.",
+  "@ShCertificateHidden": { "placeholders": { "Path": { "type": "String" } } },
+  "ShCertificateNotReadable": "Warning: the service user keysgateway cannot read {Path}; the service will not start until it can.",
+  "@ShCertificateNotReadable": { "placeholders": { "Path": { "type": "String" } } },
+  "ShStaleDropInRemoved": "The drop-in {Path} of an earlier installation with another data directory was removed.",
+  "@ShStaleDropInRemoved": { "placeholders": { "Path": { "type": "String" } } },
+  "ShDropInRemoved": "{Path} was deleted.",
+  "@ShDropInRemoved": { "placeholders": { "Path": { "type": "String" } } }
 }

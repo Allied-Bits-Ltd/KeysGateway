@@ -126,10 +126,10 @@ foreach ($distribution in $Distributions) {
         Invoke-Docker @('cp', $installerN, "${name}:/root/kgtest-in/")
         Invoke-Docker @('cp', $installerN1, "${name}:/root/kgtest-in/")
         Invoke-Docker @('cp', (Join-Path $PSScriptRoot 'linux-package-test.sh'), "${name}:/root/kgtest-in/")
-        $testArguments = @('exec', $name, 'bash', '/root/kgtest-in/linux-package-test.sh',
+        $testArguments = @('exec', '-e', 'KG_TEST_DESTRUCTIVE=1', $name, 'bash', '/root/kgtest-in/linux-package-test.sh',
             "/root/kgtest-in/$(Split-Path -Leaf $installerN)", "/root/kgtest-in/$(Split-Path -Leaf $installerN1)")
         if ($ScriptsFromSource) {
-            foreach ($file in 'install.sh', 'uninstall.sh', 'lib/messages.sh') {
+            foreach ($file in 'install.sh', 'uninstall.sh', 'lib/messages.sh', 'lib/log.sh') {
                 Invoke-Docker @('cp', (Join-Path $repo 'setup' 'Linux' $file), "${name}:/root/kgtest-in/scripts/$file")
             }
             $testArguments += @('--scripts', '/root/kgtest-in/scripts')

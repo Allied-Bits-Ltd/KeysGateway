@@ -151,10 +151,10 @@ function New-Bundle {
 
 # The installer scripts are checked on the builder next to the packages: bash -n, and shellcheck when installed.
 $script:InstallerCheck = @'
-for f in kgpack/installer/install.sh kgpack/installer/uninstall.sh kgpack/installer/lib/messages.sh; do bash -n "$f"; done
+for f in kgpack/installer/install.sh kgpack/installer/uninstall.sh kgpack/installer/lib/messages.sh kgpack/installer/lib/log.sh; do bash -n "$f"; done
 if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -x -P SCRIPTDIR -s bash kgpack/installer/install.sh kgpack/installer/uninstall.sh kgpack/installer/lib/messages.sh
-    echo "ok   shellcheck: install.sh, uninstall.sh, lib/messages.sh"
+    shellcheck -x -P SCRIPTDIR -s bash kgpack/installer/install.sh kgpack/installer/uninstall.sh kgpack/installer/lib/messages.sh kgpack/installer/lib/log.sh
+    echo "ok   shellcheck: install.sh, uninstall.sh, lib/"
 else
     echo "SKIPPED: shellcheck is not installed (install.sh, uninstall.sh)"
 fi
@@ -163,7 +163,7 @@ fi
 function Copy-InstallerScripts([string] $Destination) {
     # install.sh, uninstall.sh and lib/ into Destination; they must have LF line endings.
     New-Item -ItemType Directory -Path (Join-Path $Destination 'lib') -Force | Out-Null
-    foreach ($name in 'install.sh', 'uninstall.sh', 'lib/messages.sh') {
+    foreach ($name in 'install.sh', 'uninstall.sh', 'lib/messages.sh', 'lib/log.sh') {
         $source = Join-Path $PSScriptRoot $name
         if ([System.IO.File]::ReadAllText($source).Contains("`r")) { throw "$source has CR line endings (setup/Linux needs LF)." }
         Copy-Item -LiteralPath $source -Destination (Join-Path $Destination $name)

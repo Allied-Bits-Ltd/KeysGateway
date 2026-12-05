@@ -26,6 +26,16 @@ tar_n1=$2
 scripts=
 if [ "${3-}" = --scripts ]; then scripts=${4-}; fi
 [ "$(id -u)" -eq 0 ] || { echo "linux-package-test.sh must run as root" >&2; exit 2; }
+# The test deletes /etc/keysgateway, /var/lib/keysgateway and /srv/kg*, and removes libssl or openssl-libs from the
+# package database: it refuses to run outside a container and without KG_TEST_DESTRUCTIVE=1 (run-linux-tests.ps1).
+in_container=no
+if systemd-detect-virt --container --quiet 2> /dev/null || [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+    in_container=yes
+fi
+if [ "$in_container" != yes ] || [ "${KG_TEST_DESTRUCTIVE-}" != 1 ]; then
+    echo "linux-package-test.sh is destructive: it runs only in a throw-away container with KG_TEST_DESTRUCTIVE=1" >&2
+    exit 2
+fi
 
 work=/opt/kgtest
 fixtures=/opt/kgtest-fixtures
@@ -128,7 +138,7 @@ if [ -z "$n" ] || [ "$n" = "$n1" ]; then echo "two installer bundles with differ
 if [ -n "$scripts" ]; then
     for b in "$n" "$n1"; do
         cp "$scripts/install.sh" "$scripts/uninstall.sh" "$b/"
-        cp "$scripts/lib/messages.sh" "$b/lib/"
+        cp "$scripts/lib/messages.sh" "$scripts/lib/log.sh" "$b/lib/"
     done
     echo "scripts replaced from $scripts"
 fi
@@ -224,6 +234,28 @@ run_script bash "$n/install.sh" --silent --data-dir /srv/kgopen/data
 expect_rc "a --data-dir below a directory others can write to is refused" 1
 expect_output "the unsafe parent is named" "/srv/kgopen"
 rmdir /srv/kgopen
+run_script bash "$n/install.sh" --silent --data-dir '/srv/kg data'
+expect_rc "a --data-dir with a space is refused" 1
+run_script bash "$n/install.sh" --silent --data-dir '/srv/kg;data'
+expect_rc "a --data-dir with a semicolon is refused" 1
+run_script bash "$n/install.sh" --silent --data-dir /srv/
+expect_rc "--data-dir /srv/ (trailing slash) is refused" 1
+run_script bash "$n/install.sh" --silent --data-dir /mnt//
+expect_rc "--data-dir /mnt// (trailing slashes) is refused" 1
+install -d -m 0700 /srv/kgreal
+ln -s /srv/kgreal /srv/kglink
+run_script bash "$n/install.sh" --silent --data-dir /srv/kglink
+expect_rc "a symlinked --data-dir is refused" 1
+install -d -m 0700 /srv/kgfull
+touch /srv/kgfull/notes.txt
+run_script bash "$n/install.sh" --silent --data-dir /srv/kgfull
+expect_rc "a non-empty --data-dir without KeysGateway data is refused" 1
+expect_output "the non-empty directory is reported" "is not empty"
+install -d -m 0700 -o nobody /srv/kgother
+run_script bash "$n/install.sh" --silent --data-dir /srv/kgother
+expect_rc "a --data-dir owned by another user is refused" 1
+expect_output "the owner problem is reported" "belongs neither to root nor to keysgateway"
+rm -rf /srv/kgreal /srv/kglink /srv/kgfull /srv/kgother
 run_script bash "$n/install.sh" --silent --config /nonexistent.json
 expect_rc "a missing --config file" 1
 bad=$work/bad-checksum
@@ -383,10 +415,18 @@ expect_output "German output with umlauts (UTF-8)" "Der KeysGateway-Dienst läuf
 check "the service is active [container substitute]" test "$(state)" = active
 run_script env LANG=fr_FR.UTF-8 LC_ALL= LC_MESSAGES= bash "$n1/install.sh" --silent
 expect_output "LANG=fr_FR.UTF-8: English output" "The KeysGateway service is running."
+expect_output "a reinstallation says so (not an upgrade from X to X)" "Reinstalling KeysGateway $v1-1..."
 run_script bash "$n1/install.sh" --silent --lang fr
 expect_output "--lang fr: the missing translation is reported" "There is no translation for 'fr'"
 secret_absent "the pepper (after the upgrades)" "$pepper"
 secret_absent "the development key (after the upgrades)" "$devkey"
+
+section "downgrade N+1 -> N is refused"
+run_script bash "$n/install.sh" --silent
+expect_rc "the older installer refuses" 1
+expect_output "the downgrade message" "Downgrading is not supported"
+check "N+1 is still installed" test "$(installed_version)" = "$v1-1"
+check "the service is still active [container substitute]" test "$(state)" = active
 
 section "uninstall --purge-config"
 run_script bash "$n1/uninstall.sh" --silent --purge-config
@@ -409,6 +449,7 @@ expect_output "the message points to the log" "the configuration is invalid"
 check "the service is not running" test "$(state)" != active
 check "the configuration errors are in the journal" bash -c "journalctl -b --no-pager -t keysgateway-install | grep -q kgtest-server"
 check "the configuration errors are in the install log" grep -q kgtest-server "$log"
+expect_output "unreadable certificate paths get a warning" "cannot read /nonexistent/kgtest-server.pem"
 clean_slate
 
 # ------------------------------------------------------------------------------------------------ data directory
@@ -437,6 +478,23 @@ run_script bash "$n/uninstall.sh" --silent --purge-config
 expect_rc "uninstall.sh --purge-config after the package is gone" 0
 check "/etc/keysgateway is deleted" test ! -e /etc/keysgateway
 check "/srv/kgdata is still kept" bash -c "ls /srv/kgdata/*.db"
+check "--purge-config removed the drop-in data-dir.conf written by install.sh" test ! -e "$dropins/data-dir.conf"
+check "--purge-config removed the drop-in development-key.conf written by install.sh" test ! -e "$dropins/development-key.conf"
+check "--purge-config left the other drop-ins alone" test -f "$substitute"
+clean_slate
+
+section "a stale data-directory drop-in from an earlier installation"
+printf '%s\n[Service]\n%s\n' "# Written by install.sh: the KeysGateway data directory /srv/kgold." "ReadWritePaths=/srv/kgold" > "$dropins/data-dir.conf"
+systemctl daemon-reload
+install -m 0644 "$fixtures/pepper" "$fixtures/pepper-readable"
+run_script bash "$n/install.sh" --silent --config "$fixtures/dev.json" --pepper-file "$fixtures/pepper-readable"
+expect_rc "installed and started with the default data directory [container substitute]" 0
+expect_output "the stale drop-in is reported as removed" "of an earlier installation with another data directory was removed"
+expect_output "a readable --pepper-file source gets a warning" "can be read by other users"
+check "the stale drop-in is gone" test ! -e "$dropins/data-dir.conf"
+check "systemctl show: ReadWritePaths no longer has /srv/kgold" bash -c "! systemctl show -p ReadWritePaths keysgateway | grep -q /srv/kgold"
+check "the service is active [container substitute]" test "$(state)" = active
+rm -f "$fixtures/pepper-readable"
 clean_slate
 
 # ------------------------------------------------------------------------------------------------ interactive
