@@ -30,12 +30,30 @@ internal static class CredentialCommands
     /// <returns>The exit code, or <see langword="null"/> if <paramref name="args"/> is not a credential command.</returns>
     public static int? TryRun(string[] args, Func<string, string?> environment, TextWriter output, TextWriter error)
     {
-        if (args.Length >= 2 && args[0] == "pepper" && args[1] == "create")
+        if (args.Length == 0 || args[0] is not ("pepper" or "token" or "kmip-credential"))
+        {
+            return null;
+        }
+
+        // A credential command without its subcommand prints the usage instead of starting the gateway.
+        if (args.Length < 2 || args[1] != "create")
+        {
+            string usage = args[0] switch
+            {
+                "pepper" => CommandLines.PepperCreateUsage,
+                "token" => CommandLines.TokenCreateUsage,
+                _ => CommandLines.KmipCredentialCreate,
+            };
+            error.WriteLine(ServerMessages.CredentialUsage.Filled(usage));
+            return Usage;
+        }
+
+        if (args[0] == "pepper")
         {
             return CreatePepper(args[2..], output, error);
         }
 
-        if (args.Length >= 3 && args[0] == "kmip-credential" && args[1] == "create")
+        if (args[0] == "kmip-credential")
         {
             if (!TryTakeOption(args[2..], PepperFileOption, error, out string? pepperFile, out string[] rest))
             {
@@ -62,31 +80,32 @@ internal static class CredentialCommands
             return Ok;
         }
 
-        if (args.Length >= 2 && args[0] == "token" && args[1] == "create")
+        return CreateToken(args[2..], environment, output, error);
+    }
+
+    // token create [variable] [--pepper-file file]: prints a new token and its configuration hash.
+    private static int CreateToken(string[] args, Func<string, string?> environment, TextWriter output, TextWriter error)
+    {
+        if (!TryTakeOption(args, PepperFileOption, error, out string? pepperFile, out string[] rest))
         {
-            if (!TryTakeOption(args[2..], PepperFileOption, error, out string? pepperFile, out string[] rest))
-            {
-                return Usage;
-            }
-
-            string variable = rest.Length >= 1 ? rest[0] : DefaultPepperVariable;
-            if (!TryReadPepper(pepperFile, variable, environment, error, out byte[] pepper))
-            {
-                return Usage;
-            }
-
-            string token = VaultTokens.Create();
-            // The values start in the same column, whatever the length of the labels.
-            string tokenLabel = ServerMessages.CredentialTokenLabel.CurrentValue;
-            string hashLabel = ServerMessages.CredentialTokenHashLabel.Filled(nameof(TokenConfiguration.TokenHash));
-            int width = Math.Max(tokenLabel.Length, hashLabel.Length) + 1;
-            output.WriteLine(tokenLabel.PadRight(width) + token);
-            output.WriteLine(hashLabel.PadRight(width) + VaultTokens.Hash(pepper, token));
-            CryptographicOperations.ZeroMemory(pepper);
-            return Ok;
+            return Usage;
         }
 
-        return null;
+        string variable = rest.Length >= 1 ? rest[0] : DefaultPepperVariable;
+        if (!TryReadPepper(pepperFile, variable, environment, error, out byte[] pepper))
+        {
+            return Usage;
+        }
+
+        string token = VaultTokens.Create();
+        // The values start in the same column, whatever the length of the labels.
+        string tokenLabel = ServerMessages.CredentialTokenLabel.CurrentValue;
+        string hashLabel = ServerMessages.CredentialTokenHashLabel.Filled(nameof(TokenConfiguration.TokenHash));
+        int width = Math.Max(tokenLabel.Length, hashLabel.Length) + 1;
+        output.WriteLine(tokenLabel.PadRight(width) + token);
+        output.WriteLine(hashLabel.PadRight(width) + VaultTokens.Hash(pepper, token));
+        CryptographicOperations.ZeroMemory(pepper);
+        return Ok;
     }
 
     // pepper create [--out file]: without a file the pepper is printed; with one it goes only into a new file.

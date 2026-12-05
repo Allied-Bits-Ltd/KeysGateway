@@ -161,6 +161,23 @@ public sealed class CredentialCommandsTests : IDisposable
         Assert.Contains("kmip-credential create <username>", error, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("kmip-credential create <username>", "kmip-credential", "create")]
+    [InlineData("kmip-credential create <username>", "kmip-credential")]
+    [InlineData("kmip-credential create <username>", "kmip-credential", "delete", "user1")]
+    [InlineData("token create [<pepper-variable>]", "token")]
+    [InlineData("token create [<pepper-variable>]", "token", "list")]
+    [InlineData("pepper create [--out <file>]", "pepper")]
+    [InlineData("pepper create [--out <file>]", "pepper", "--out", "x")]
+    public void A_credential_command_with_missing_arguments_prints_the_usage_and_does_not_start_the_gateway(string usage, params string[] args)
+    {
+        (int? exit, string output, string error) = Run([], args);
+
+        Assert.Equal(CredentialCommands.Usage, exit);
+        Assert.Empty(output);
+        Assert.Contains(usage, error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_missing_pepper_file_is_a_usage_error_naming_the_file()
     {
