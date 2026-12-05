@@ -74,6 +74,25 @@ To add, for example, German:
 
 The translation files are embedded in the assemblies; nothing else needs to be deployed.
 
+## Installer translations
+
+The Windows installer and the Linux scripts (`install.sh`, `uninstall.sh`) have their own message set, separate from the
+gateway's. It is in `setup/Localization/`: `SetupMessages.arb` (English, the reference) and `SetupMessages_<lang>.arb`
+for each language. The installers ship in English and German. The German texts have not been reviewed by a native
+speaker yet.
+
+- **Windows installer:** it uses the language of Windows when it has a translation and asks otherwise; `/LANG=<code>` sets it, for example for a silent installation.
+- **Linux scripts:** `--lang <ll[_CC]>`, otherwise `LC_ALL`, `LC_MESSAGES` or `LANG` (`de_DE.UTF-8` is tried as `de_DE`,
+  then `de`).
+- **Fallback:** a language without a translation, or a key it lacks, is shown in English, key by key.
+- The installers' choice of language does not set `Localization:Culture` of the gateway; that stays English unless you
+  configure it.
+
+To add a language, copy `SetupMessages_de.arb` to `SetupMessages_<lang>.arb`, set `@@locale`, translate the texts with
+the same `{Name}` placeholders and, for the Windows installer, add the language to the `InnoLanguageFiles` table
+in `SetupMessages.psm1` (the build fails for a language without an entry). The steps and the checks are described in
+[`setup/README.md`](../../setup/README.md#installer-translations).
+
 ## Writing messages (for contributors)
 
 `LocalizationTests.The_sources_have_no_hard_coded_messages` fails on message text in the C# sources. Every message goes into the `Translations/<Set>.arb` of its project:

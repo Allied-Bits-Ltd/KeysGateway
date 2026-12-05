@@ -1,0 +1,92 @@
+# Building the packages
+
+This page is for people who build the release packages themselves. Most users download them
+([Installation](installation.md)). The parameter tables, the layout of each package and the test scripts are in
+[`setup/README.md`](../../setup/README.md); this page gives the overview and does not repeat them.
+
+## What the build makes
+
+`setup/build.ps1` publishes the server for each target, stages the result, writes a build manifest, signs the Windows
+binaries and makes the packages:
+
+| Package | Made by | Needs |
+|---|---|---|
+| XCOPY (`.zip`, `.tar.gz`) | `-Packages xcopy` (the default) | the .NET SDK |
+| Windows installer (`setup.exe`) | `-Packages windows` | Inno Setup 6.3 or later |
+| Linux `.deb` and `.rpm`, and the installer bundle | `-Packages linux` | Docker, or SSH access to a Linux build host per architecture |
+
+Targets (runtime identifiers) are `win-x64`, `win-arm64`, `linux-x64` and `linux-arm64`. Every package is
+self-contained, not single-file and not trimmed, built with `-c Release`, and holds no `.pdb` files. The version comes
+from `<Version>` in `Directory.Build.props` only.
+
+## Prerequisites
+
+- PowerShell 7.3 or later (`pwsh`). The scripts run on Windows and on Linux.
+- The .NET SDK named in `global.json`.
+- For the Windows installer: Inno Setup 6.3 or later. The build looks for `ISCC.exe` in `-InnoSetupPath`,
+  `KEYSGATEWAY_ISCC`, `C:\Libs\Inno Setup 6`, the registered installation and Program Files, in that order.
+- For the Linux packages: Docker (the packages are made in a container image the build creates on first use; the
+  Docker context may be a remote engine), or OpenSSH with key authentication to a build host per architecture.
+- Optional: a signing command (see [Signing](#signing)).
+
+## Running the build
+
+```powershell
+pwsh setup/build.ps1 -Targets all -Packages all
+```
+
+The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. Without a signing command it ends with
+`BUILD SUCCEEDED (UNSIGNED)`. Add `-RequireSigning` for a release build, so that a missing signing command is an
+error. The parameters (`-Targets`, `-Packages`, `-SkipPublish`, `-LinuxBuild`, `-DockerContext`, ...) are in
+[`setup/README.md`](../../setup/README.md#running-the-build).
+
+Outputs are in `artifacts/` (not committed):
+
+| Directory | Contents |
+|---|---|
+| `artifacts/publish/<rid>/` | the raw publish output |
+| `artifacts/stage/<rid>/` | the cleaned and signed stage that every package is made from |
+| `artifacts/packages/` | the packages and `SHA256SUMS`, emptied at the start of every build |
+| `artifacts/logs/` | the build logs |
+
+Key material and configuration (`*.pem`, `*.pfx`, `*.key`, `*.env`, `appsettings.json`) must not be in a stage or a
+package; the build fails if one is.
+
+## Signing
+
+| What | How | Key |
+|---|---|---|
+| Windows programs, `setup.exe` and the uninstaller | Authenticode, through `setup/sign.ps1`, which calls a command you provide (`KEYSGATEWAY_SIGN_PE_CMD`, default `C:\Tools\sign_pe.cmd`) once per file | a code-signing certificate, usually on a hardware token |
+| Linux `.rpm` | signed in place | the OpenPGP release key |
+| Linux `.deb`, the installer bundle, `SHA256SUMS` | a detached `.asc` signature next to each file | the OpenPGP release key |
+
+The signing commands are not part of this repository, and the scripts never handle passwords. `sign.ps1` accepts a
+file only when its signature is valid, the signer is the expected organization and there is a timestamp. The Linux
+command is named by `KEYSGATEWAY_SIGN_LINUX_CMD`; the build verifies every signature on the builder against the public
+release key before the packages go to `artifacts/packages/`.
+
+The OpenPGP release key has not been generated yet. Its fingerprint will be published with the first release; see
+[Verifying a download](security.md#verifying-a-download).
+
+## Continuous integration
+
+`.github/workflows/ci.yml` builds and tests on every push and pull request, including the translation test, the
+signing self-test and the XCOPY packages.
+
+`.github/workflows/release.yml` runs for a release tag. It also builds the Windows installers and the Linux packages
+(x64 and arm64), and runs the installer script tests and the Linux package tests in systemd containers. These packages
+are **unsigned** and are kept only as workflow artifacts (`packages-windows`, `packages-linux-x64`,
+`packages-linux-arm64`); they are never attached to the release. The signing command needs a hardware token, so the
+signed packages come from the release machine (`setup/build.ps1 -RequireSigning`) and are uploaded to the release by
+hand, with `SHA256SUMS` and its signature.
+
+## Tests
+
+| Test | What it checks |
+|---|---|
+| `setup/test/xcopy-test.ps1` | the XCOPY packages (names, checksums, modes, excluded files) and a run of the host's package, including an upgrade |
+| `setup/test/windows-installer-test.ps1` | the helper script's unit tests; run elevated, also an install, upgrade, repair and uninstall of the real service |
+| `setup/test/run-linux-tests.ps1` | the Linux packages and scripts in systemd containers on several distributions |
+| `setup/test/localization-test.ps1` | the translation tooling for the installers |
+
+How to run them is described in [`setup/README.md`](../../setup/README.md#tests).

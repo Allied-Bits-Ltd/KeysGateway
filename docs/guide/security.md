@@ -212,6 +212,67 @@ file. On Windows, files inherit the ACL of their directory: put them in a direct
 
 The SQLite databases must be on a local disk. Known network file systems are refused where they can be detected.
 
+The installers set these permissions for you:
+
+| What | Windows installer | Linux packages |
+|---|---|---|
+| Programs | SYSTEM and Administrators full control; Users and the service read | `/opt/keysgateway`, owner root, read-only |
+| Configuration | `C:\ProgramData\KeysGateway\config`: SYSTEM, Administrators and the service only | `/etc/keysgateway`: `root:keysgateway` 0750 |
+| Token pepper | `config\secrets\token-pepper`, in a folder with the same restriction | `/etc/keysgateway/secrets/token-pepper`, root 0600; the service gets a private copy through `LoadCredential=` |
+| Certificates copied by the installer | `config\certs` | `/etc/keysgateway/certs`, `root:keysgateway` 0640 |
+| Data | the data folder: SYSTEM, Administrators and the service only | `/var/lib/keysgateway`, `keysgateway` 0700 |
+
+No installer puts a secret on a command line, in a log or in a temporary file; the installers pass only paths. They
+never delete the data directory, and they never overwrite an existing configuration or pepper. The Windows installer
+refuses folders that contain links or items owned by other users, and custom folders whose parents other users could
+change. The only secret an installer writes outside a file with these permissions is the development key of an
+evaluation installation on Windows, which is stored in the service's registry `Environment` value and readable by local
+users (on Linux it is in `/etc/keysgateway/secrets/development.env`, root 0600). Never keep production keys with the
+Development backend. See [Installation](installation.md).
+
+## Verifying a download
+
+Check a release before you install it. Release packages come with a `SHA256SUMS` file, and the signed ones with
+signatures.
+
+1. **Checksums.** Download `SHA256SUMS` from the release and compare:
+
+   ```sh
+   sha256sum --ignore-missing -c SHA256SUMS
+   ```
+
+   ```powershell
+   (Get-FileHash .\KeysGateway-<version>-win-x64-setup.exe -Algorithm SHA256).Hash   # compare with the line in SHA256SUMS
+   ```
+
+2. **Windows programs and installers** carry an Authenticode signature with a timestamp. Check it:
+
+   ```powershell
+   Get-AuthenticodeSignature .\KeysGateway-<version>-win-x64-setup.exe | Format-List Status, SignerCertificate
+   ```
+
+   `Status` must be `Valid` and the signer must be Allied Bits Ltd.
+3. **Linux packages and checksums** are signed with the OpenPGP release key: `SHA256SUMS.asc` signs `SHA256SUMS`, each
+   `.deb` has a detached `<file>.asc`, and the `.rpm` files are signed in place. After you have imported the release key
+   and checked its fingerprint:
+
+   ```sh
+   gpg --import keysgateway-release.asc
+   gpg --verify SHA256SUMS.asc SHA256SUMS
+   gpg --verify keysgateway_<version>-1_amd64.deb.asc keysgateway_<version>-1_amd64.deb
+   sudo rpm --import keysgateway-release.asc
+   rpm -K keysgateway-<version>-1.x86_64.rpm      # must report "digests signatures OK"
+   ```
+
+   The OpenPGP release key has not been generated yet. The key file and its fingerprint will be published with the
+   first release; until then there is nothing to check these signatures against. Compare the key's fingerprint with the
+   one published in more than one place before you trust it.
+
+The installer bundle of the Linux packages holds its own `SHA256SUMS`, which only catches a damaged download, not
+tampered scripts. Verify the bundle itself against the release `SHA256SUMS` (and that file against its signature) first,
+then unpack it in a directory that only root can write to, because root runs the scripts in it. CI builds are unsigned
+and exist only as workflow artifacts; they are not release packages.
+
 ## Rate limits
 
 `RateLimit:PermitsPerSecond` (default 50) and `RateLimit:Burst` (default 100) set a token bucket per KMIP client rule and
@@ -251,6 +312,7 @@ Each item names the setting or behaviour it relies on.
 | 23 | Back up the metadata store, and the SQLite material store if used, to another disk. Test a restore before going live. | `admin backup`; `Backends:<n>:Store:BackupDirectory`, `BackupInterval`, `BackupRetention` |
 | 24 | Run the consistency check regularly; `--deep` also decrypts every live record. | `admin check --deep` |
 | 25 | Alert on readiness failures, TLS rejections and rate-limit rejections. | `/health/ready`; `keysgateway.tls.rejected`, `keysgateway.ratelimit.rejected` |
+| 26 | Verify the checksum and signature of every package before you install it. Use the Development backend of an evaluation installation for throw-away data only. | [Verifying a download](#verifying-a-download) |
 
 Host recommendations that are not gateway settings: disable core dumps on gateway hosts, and use encrypted swap or no
 swap. Plaintext keys pass through process memory, more so with the plaintext cache on.

@@ -47,6 +47,10 @@ Version 1.0.0, not yet released.
 | AWS backend | Tested against real KMS and Secrets Manager, including pg_tde end to end with the documented minimum IAM permissions |
 | Azure backend | Tested against real Key Vault, including pg_tde end to end with a certificate service principal holding the narrow roles from the deployment guide |
 | Container image | Smoke-tested with pg_tde |
+| XCOPY packages | Built and tested for Windows and Linux (x64, arm64); run on Windows and in a Linux container |
+| Windows installer | Built; the helper script's unit tests pass. The test that installs the real service has not been run yet |
+| Linux packages (`.deb`, `.rpm`) and `install.sh` | Built; tested in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9. `LoadCredential=` on a real systemd host is not verified yet |
+| Package signing | Authenticode for Windows files; the OpenPGP release key for Linux packages and checksums is not generated yet |
 
 What is not supported is listed in [Limitations](docs/guide/limitations.md).
 
@@ -80,8 +84,10 @@ dotnet build -c Release
 
 4. Point pg_tde or a Vault client at it. See [Clients](docs/guide/clients.md).
 
-For production deployments (service, container, cloud permissions), see [Deployment](docs/guide/deployment.md) and
-the [security checklist](docs/guide/security.md).
+For production deployments, use a release package: the Windows installer, the Linux packages or the XCOPY package (see
+[Installation](docs/guide/installation.md)), or the container image. For the service, cloud permissions and the
+container, see [Deployment](docs/guide/deployment.md) and the [security checklist](docs/guide/security.md). To build
+the packages, see [Building the packages](docs/guide/building.md).
 
 ## Documentation
 
@@ -89,6 +95,8 @@ The [user guide](docs/guide/README.md):
 
 - [Concepts](docs/guide/concepts.md)
 - [Deployment](docs/guide/deployment.md)
+- [Installation](docs/guide/installation.md)
+- [Building the packages](docs/guide/building.md)
 - [Configuration reference](docs/guide/configuration.md)
 - [Security](docs/guide/security.md)
 - [Clients](docs/guide/clients.md)
@@ -108,6 +116,7 @@ The [user guide](docs/guide/README.md):
 | `src/KeysGateway.Storage.Sql`, `src/KeysGateway.Storage.Sqlite` | Metadata stores; SQLite material store |
 | `src/KeysGateway.Backends.Aws`, `src/KeysGateway.Backends.Azure` | Cloud material stores and key protectors |
 | `src/KeysGateway.Server` | The server: configuration, hosting, health, admin CLI, container image |
+| `setup/` | Build, signing and packaging scripts: XCOPY, Windows installer (Inno Setup), Linux packages and install scripts, installer translations and tests; see [`setup/README.md`](setup/README.md) |
 | `tests/` | Unit, contract and integration tests |
 | `interop/` | End-to-end and interop scripts (pg_tde, Vault clients, container smoke test) |
 | `tools/specgen` | Generator of the KMIP tables from the OASIS specifications |

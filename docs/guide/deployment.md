@@ -1,8 +1,23 @@
 # Deployment
 
-This page explains how to prepare, install and start KeysGateway: as a Windows service, under systemd, or as a
-container. Every setting mentioned here is described in the [Configuration reference](configuration.md). The
-commands are described in the [Command-line reference](cli.md).
+This page explains how to prepare, install and start KeysGateway: with an installer, as a Windows service, under
+systemd, or as a container. Every setting mentioned here is described in the [Configuration reference](configuration.md).
+The commands are described in the [Command-line reference](cli.md).
+
+## Deployment methods
+
+| Method | Platform | What you get | Read |
+|---|---|---|---|
+| Windows installer | Windows 10 1809 / Server 2019 or later, x64 and arm64 | the service, folders with restricted ACLs, a firewall rule, a starter configuration and a token pepper | [Installation](installation.md#windows-installer) |
+| Linux packages and `install.sh` | Debian 12+, Ubuntu 22.04+, RHEL, AlmaLinux and Rocky 9+, x64 and arm64 (systemd 248 or later) | the `keysgateway.service` unit, the `keysgateway` user, directories, a starter configuration and a token pepper | [Installation](installation.md#linux-packages) |
+| XCOPY package | Windows and Linux, x64 and arm64 | one self-contained folder; nothing is registered; run it from a console or make it a service yourself | [Installation](installation.md#xcopy-package) |
+| Container image | any Linux container engine | a read-only image you configure by mounting files | [Container image](#container-image) |
+| Manual | anywhere you can publish .NET | you build and place everything | the sections below |
+
+The installers and packages are self-contained: the .NET runtime is included. The installers perform the manual steps
+below for you (users, directories and permissions, the service, the pepper file, a starter configuration), but you
+still prepare the cloud permissions and the certificates, and you add the client rules and tokens to the configuration
+afterwards. To build them yourself, see [Building the packages](building.md).
 
 ## What you deploy
 
@@ -29,7 +44,8 @@ The server needs:
 | For | You need |
 |---|---|
 | Building | The .NET 10 SDK (see `global.json`). |
-| Running from a published build | The ASP.NET Core 10 runtime on Windows or Linux. |
+| Running from a release package (installer, `.deb`, `.rpm`, XCOPY) | Nothing: the runtime is included. |
+| Running from a framework-dependent publish | The ASP.NET Core 10 runtime on Windows or Linux. |
 | Running the container | A Linux container engine. The image is built from `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled`. |
 | Certificates | A CA for client certificates, server certificates for the KMIP and Vault endpoints. See [TLS certificates](#tls-certificates). |
 | AWS backend | A symmetric KMS key, Secrets Manager in the same account, and an IAM role. See [AWS](#aws). |
@@ -297,6 +313,9 @@ configuration directory.
 
 ## Run as a Windows service
 
+The [Windows installer](installation.md#windows-installer) does everything in this section. Follow these manual steps for
+an XCOPY package or a build of your own.
+
 The server integrates with the Windows service manager under the service name `KeysGateway`. Outside a service manager
 the integration does nothing, so the same binary also runs in a console.
 
@@ -340,13 +359,19 @@ in `appsettings.json`, and the same file for `"Kmip": { "CredentialPepperFile": 
 line. Start the service with `sc.exe start KeysGateway`. The `admin`, `token create` and `kmip-credential create`
 commands run in a console need the same settings (or `--pepper-file`). These Windows commands have not yet been verified on a running service.
 
-Other environment variables (for example cloud credentials) can still be given to the service through its
-`Environment` registry value, but do not put secrets there.
+Do not put secrets into the service's `Environment` registry value: every local user can read it. This applies to the
+token pepper, to client secrets and to the development key. Prefer the machine's own identity for cloud access (a
+managed identity, or an AWS role through an instance profile). The one exception is the Development backend of an
+evaluation installation, whose key the Windows installer stores there; see
+[Evaluation mode](installation.md#evaluation-mode). Never use that backend for production keys.
 
 If the configuration is invalid, the service stops at once. The list of errors goes to standard error, before the
 service integration starts, so run the same command line in a console (with the same environment variables) to see it.
 
 ## Run under systemd
+
+The [Linux packages](installation.md#linux-packages) install a unit like the one below, with more sandboxing, and create the
+user, the directories and the pepper. Follow these manual steps for an XCOPY package or a build of your own.
 
 The server supports `Type=notify`: it tells systemd that it is ready once the host has started, which is after the
 configuration has been validated and the backends have been checked. If the configuration is invalid, it exits with
@@ -545,8 +570,10 @@ Add the KMIP client rules and the Vault tokens to the file, and run `config vali
 configuration is valid and with 1 and a list of problems when it is not. See [config init](cli.md#config-init) and
 [config validate](cli.md#config-validate).
 
-1. **Validation.** The server checks the whole configuration and prints every problem at once, then exits with code
-   1. Nothing listens until the configuration is valid. See [Start-up errors](configuration.md#start-up-errors).
+1. **Validation.** The server checks the configuration and prints every problem it finds without opening a database
+   or a store, then exits with code 1. When those offline problems are fixed, the next start can report problems that
+   need the stores, for example a database that cannot be opened. Nothing listens until the configuration is valid.
+   `config validate` runs the offline part. See [Start-up errors](configuration.md#start-up-errors).
 2. **Databases.** It opens the SQLite databases and creates missing ones. In Production mode, creating a new, empty
    database logs a warning; on a restart this usually means a missing volume or a wrong path.
 3. **Backend checks.** It checks every material store and key protector (20 seconds each). In Production mode an Unsafe

@@ -1,0 +1,321 @@
+# Installation
+
+This page describes the three ways to install a KeysGateway release: the **XCOPY package** (a folder you copy), the
+**Windows installer** and the **Linux packages** (with an installer script). For the choice between them, the
+container image and the manual steps, see [Deployment](deployment.md). To build the packages yourself, see
+[Building the packages](building.md).
+
+Before you start, read [Verifying a download](security.md#verifying-a-download) and prepare what the gateway needs: the
+cloud permissions and the certificates ([Deployment](deployment.md)).
+
+## What was verified
+
+| Package | Verified | Not verified yet |
+|---|---|---|
+| XCOPY | Built and tested for all four runtime identifiers; run on Windows, and on Linux in a container (configuration, health, token, Vault API, upgrade over an earlier extraction). | |
+| Windows installer | Built. The helper script's unit tests pass in Windows PowerShell 5.1 and PowerShell 7. | The elevated test (install, upgrade, repair, uninstall of the real service) has not been run yet. |
+| Linux packages and `install.sh` | Built for x64 and arm64. Tested as root in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9: install, upgrade, reinstall, uninstall, purge, invalid configuration, data-directory refusals, hardening. | Containers have no credentials directory, so the test substitutes a copy of the pepper for `LoadCredential=`. `LoadCredential=` itself, and `keysgateway config validate` run by root through `systemd-run`, have not been checked on a real systemd host. |
+
+## Which package
+
+| You want | Use |
+|---|---|
+| A service on Windows, with questions and sensible defaults | the [Windows installer](#windows-installer) |
+| A service on Debian, Ubuntu, RHEL or a derivative | the [Linux packages](#linux-packages) |
+| Any other Linux (for example SUSE), a trial, or a layout you control | the [XCOPY package](#xcopy-package) and the manual steps in [Deployment](deployment.md) |
+| A container | the [container image](deployment.md#container-image) |
+
+Every release package is self-contained: the .NET runtime is included, and nothing else needs to be installed. There
+is one package per architecture (`x64` or `arm64`).
+
+| File | Contents |
+|---|---|
+| `keysgateway-<version>-<rid>.zip` or `.tar.gz` | the XCOPY package (`.zip` for Windows, `.tar.gz` for Linux) |
+| `KeysGateway-<version>-<rid>-setup.exe` | the Windows installer |
+| `keysgateway_<version>-1_<amd64\|arm64>.deb`, `keysgateway-<version>-1.<x86_64\|aarch64>.rpm` | the Linux packages |
+| `keysgateway-<version>-linux-<x64\|arm64>-installer.tar.gz` | `install.sh`, `uninstall.sh`, the packages of one architecture and their messages |
+| `SHA256SUMS` | the SHA-256 of every file above |
+
+`<rid>` is `win-x64`, `win-arm64`, `linux-x64` or `linux-arm64`.
+
+## XCOPY package
+
+The package is one folder, `keysgateway-<version>-<rid>/`. Nothing is registered anywhere: copy the folder where you
+want it, and delete it to remove the application.
+
+| Item | Contents |
+|---|---|
+| `KeysGateway.Server` (`.exe` on Windows) and its libraries | the application |
+| `config/appsettings.example.json` | every setting, as an example (the package has no `appsettings.json`) |
+| `run.cmd` (Windows) or `run.sh` (Linux) | starts the server with `--contentRoot <package folder>/config`, from any directory; the server's exit code is passed through |
+| `data/`, `logs/` | empty folders; the server does not create them |
+| `README.txt`, `build-manifest.json`, `LICENSE.md`, `THIRD-PARTY-NOTICES.md` | the short instructions, the build identity and the license terms |
+
+Steps:
+
+1. Unpack the package. On Linux, `tar -xzf` keeps the permissions (directories and programs 0755, other files 0644,
+   owner root). Restrict `data/` to the account that runs the server, because it holds key material (`chmod 700 data`).
+2. Create the token pepper, then the configuration. Relative paths in the configuration resolve against `config/`, so
+   `../data` is the package's data folder:
+
+   ```text
+   KeysGateway.Server pepper create --out config/secrets/token-pepper
+   KeysGateway.Server config init --out config/appsettings.json --backend development --data-dir ../data \
+     --acknowledge-single-copy --server-cert <server.pem> --server-key <server-key.pem> --client-ca <client-ca.pem> \
+     --pepper-file config/secrets/token-pepper
+   ```
+
+   `config help` lists the options and the other backends. See [config init](cli.md#config-init).
+3. Check it: `KeysGateway.Server config validate --contentRoot config` ([config validate](cli.md#config-validate)).
+4. Start it with `run.cmd` or `./run.sh`. Stop it with Ctrl+C. With the Development backend, set the environment
+   variable named in the configuration (`KEYSGATEWAY_DEVELOPMENT_KEY`) to a base64 key of exactly 32 bytes first. That
+   backend is for trials only.
+
+Run the administration commands (`pepper create`, `token create`, `config`, `admin`) with `KeysGateway.Server`
+directly, not through `run.cmd` or `run.sh`.
+
+**Upgrade.** Unpack the newer package over the folder. The package contains no `config/appsettings.json`, no pepper and
+no data, so they are kept; only `config/appsettings.example.json` and the program files are replaced. Stop the server
+first, because a running program cannot be replaced.
+
+To run it as a service, follow the manual steps in [Deployment](deployment.md) (the paths differ, the rest is the
+same).
+
+## Windows installer
+
+`KeysGateway-<version>-<rid>-setup.exe` needs Windows 10 version 1809 or Windows Server 2019 or later, and
+administrator rights. There is an installer for x64 and one for arm64.
+
+### What it installs
+
+| Item | Location |
+|---|---|
+| Programs | `C:\Program Files\KeysGateway` (you can choose another folder) |
+| Configuration | `C:\ProgramData\KeysGateway\config\appsettings.json`; `config\secrets\token-pepper`; `config\certs\` |
+| Data | `C:\ProgramData\KeysGateway\data` (you can choose another folder) |
+| Logs | `C:\ProgramData\KeysGateway\logs`; the installer's own log is `setup.log` there |
+| Service | `KeysGateway`, running as the virtual account `NT SERVICE\KeysGateway`, delayed automatic start, restart on failure |
+| Event Log source | `KeysGateway` (Application log) |
+| Firewall rule | `KeysGateway`, for the ports that listen beyond this computer |
+
+The configuration points `Logging:File:Path` at `C:\ProgramData\KeysGateway\logs\keysgateway.log`. The service writes
+its events to the Event Log source `KeysGateway`. The `Logging:File` settings are described in
+[Configuration](configuration.md) once the logging work is merged; this page does not describe them.
+
+### The pages
+
+On a first installation, the installer asks, after the usual folder page:
+
+| Page | What you choose |
+|---|---|
+| Data directory | where the databases are kept. Uninstalling never deletes it |
+| Endpoints | enable KMIP, the Vault API or both, and the port of each; the health endpoint (this computer only); whether to open the firewall |
+| Key backend | AWS, Azure, local database with an AWS key, local database with an Azure key, or Development (evaluation). The local choices ask you to confirm that the local database is the only copy of the keys |
+| AWS or Azure settings | region and KMS key, or key identifier and secrets vault, and how the service signs in to Azure |
+| Certificates | the server certificate and key, and the client CA files (PEM). You can leave them empty and add them later; the service then does not start yet. You can copy the files into `config\certs` |
+
+An upgrade or repair skips all these pages and keeps what is there.
+
+The installer writes the configuration with `config init`, creates the token pepper with `pepper create --out`, and
+runs `config validate`. It starts the service only when the configuration is valid (and you did not clear "Start the
+service after installation"). It never overwrites an existing `appsettings.json` or token pepper. After the
+installation, add the KMIP client rules and the Vault tokens to `appsettings.json`
+([Configuration](configuration.md)), then restart the service.
+
+### Evaluation mode
+
+With the Development backend, the installer generates a development key and gives it to the service through the
+`Environment` value of the service's registry key. Local users can read that key, so:
+
+- use this backend for trials with throw-away data only; the gateway refuses it in Production mode;
+- the installer page says so, and nobody should keep production keys in such an installation;
+- if the service is deleted by hand and a repair creates it again, the repair generates a new development key, so
+  data from the earlier evaluation no longer opens.
+
+The token pepper is never given this way: it is a file.
+
+### Silent installation
+
+```text
+KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=de /LOG=C:\Temp\setup-inno.log ^
+  /DIR="D:\Apps\KeysGateway" /DATADIR="D:\KeysGatewayData" /CONFIG=C:\Temp\appsettings.json /PEPPERFILE=C:\Temp\token-pepper
+```
+
+| Switch | Meaning |
+|---|---|
+| `/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART` | Inno Setup's: no windows, no message boxes, no restart |
+| `/LANG=<code>` | the language of the installer (`en` or `de`); see [Localization](localization.md#installer-translations) |
+| `/LOG=<file>` | Inno Setup's own log |
+| `/DIR=<folder>` | the program folder |
+| `/DATADIR=<folder>` | the data folder (default `C:\ProgramData\KeysGateway\data`) |
+| `/CONFIG=<file>` | an `appsettings.json` to install |
+| `/PEPPERFILE=<file>` | a token pepper file to install |
+| `/NOFIREWALL` | do not create the firewall rule |
+| `/NOSTART` | do not start the service |
+| `/PURGECONFIG` | at uninstall: also delete the configuration and logs |
+
+`/CONFIG` and `/PEPPERFILE` are copied only when the configuration folder has no `appsettings.json` or `token-pepper`
+yet. A silent first installation without `/CONFIG` installs the programs, the pepper and the empty folders, and does
+not start the service (exit code 10); `config\appsettings.example.json` shows the settings. Passing only paths keeps
+secrets off the command line: never put a pepper or key value in a switch.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success (with `/NOSTART` also when the service was not started on purpose) |
+| 1 to 8 | Inno Setup's own codes (see its documentation). 7 is also used when setup refuses a folder before it copies any file; see [Folder safety](#folder-safety) |
+| 10 | installed, but the service was not started: no or invalid configuration, or the service did not start. See `setup.log` |
+| 11 | the files were installed, but configuring failed (service, permissions, Event Log source or firewall rule). See `setup.log`, then run setup again |
+
+### Logs
+
+`C:\ProgramData\KeysGateway\logs\setup.log` records every step of the installer, without secret values. The installer
+writes it only into a log folder that is not a link and is owned by an administrator. If the service does not start,
+also read the Application event log.
+
+### Folder safety
+
+Any local user can create folders below `C:\ProgramData` or a drive root, so the installer protects its folders before
+it copies a file:
+
+- The program folder gets SYSTEM and Administrators full control, and Users and the service read access. The
+  configuration, log and data folders are restricted to SYSTEM, Administrators and the service account.
+- On a first installation it refuses (exit code 7) a folder that already exists and contains links (junctions,
+  symbolic links) or items owned by anyone other than SYSTEM, Administrators, TrustedInstaller or the service. It checks
+  again after it has locked the folders.
+- The data folder must not exist, be empty, or hold databases from an earlier installation. User profiles, the Windows
+  folder, Program Files and other ProgramData folders are refused.
+- For a custom program or data folder, every existing parent below the drive root must belong to SYSTEM, Administrators
+  or TrustedInstaller, and nobody else may be able to delete, rename, write into or re-permission it. A folder directly
+  below `C:\` that an administrator created usually fails this, because it inherits "Authenticated Users: modify". Use
+  the defaults, or remove that permission.
+
+### Upgrade, repair and uninstall
+
+| Action | What happens |
+|---|---|
+| Upgrade (run a newer setup) | stops the service, replaces the programs, keeps the configuration, pepper, data and start type, and starts the service again only if it was running |
+| Repair (run the same setup again) | the same, and re-creates a service that was deleted by hand (stopped) |
+| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent). It never deletes the data directory |
+
+An upgrade or repair **resets** the service account (`NT SERVICE\KeysGateway`), the service SID type, the failure
+actions and the folder ACLs to the values above. Changes an administrator made to those are lost; the configuration is
+not touched. A downgrade is not supported.
+
+## Linux packages
+
+The packages need systemd 248 or later (for `LoadCredential=`) and run on Ubuntu 22.04 or later, Debian 12 or later, and
+RHEL, AlmaLinux and Rocky Linux 9 or later. They depend on glibc, libstdc++, libgcc, OpenSSL and zlib, which the
+package manager installs. SUSE is not supported: use the XCOPY package.
+
+### What they install
+
+| Path | Contents |
+|---|---|
+| `/opt/keysgateway/` | the programs, owned by root |
+| `/usr/bin/keysgateway` | a wrapper for the command line (see below) |
+| `/usr/lib/systemd/system/keysgateway.service` | the unit |
+| `/usr/share/doc/keysgateway/` | license, notices, `appsettings.example.json` |
+| `/etc/keysgateway/` | the configuration (`root:keysgateway` 0750); `secrets/` (root 0700); `certs/` (`root:keysgateway` 0750) |
+| `/var/lib/keysgateway/` | the data (`keysgateway` 0700) |
+
+The package creates the system user and group `keysgateway`. The service runs as that user, with the pepper given
+through `LoadCredential=` (so the pepper file stays readable by root only) and with systemd's sandboxing (no new
+privileges, no capabilities, a private `/tmp`, a read-only file system except the data directory). It cannot listen on
+ports below 1024. The unit does not start while `/etc/keysgateway/appsettings.json` or
+`/etc/keysgateway/secrets/token-pepper` is missing. A configuration made only of environment variables (as in a
+container) is not possible with this unit.
+
+Nothing under `/etc/keysgateway` or `/var/lib/keysgateway` belongs to the package: upgrades never touch them, and
+removal and purge keep them and print where they are.
+
+### install.sh
+
+The installer bundle holds `install.sh`, `uninstall.sh`, the packages of one architecture and the messages.
+[Verify the download](security.md#verifying-a-download) first, then unpack it in a directory that only root can write
+to, because root runs the scripts from there:
+
+```sh
+sudo install -d -m 0700 /root/keysgateway-installer
+sudo tar -xzf keysgateway-<version>-linux-x64-installer.tar.gz -C /root/keysgateway-installer
+cd /root/keysgateway-installer
+sudo ./install.sh
+```
+
+```text
+./install.sh [--silent] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--silent` | ask no questions |
+| `--lang <ll[_CC]>` | the language of the messages (default: `LC_ALL`, `LC_MESSAGES` or `LANG`; a missing translation is shown in English) |
+| `--data-dir <dir>` | the data directory (first installation only) |
+| `--config <file>` | an `appsettings.json` to install instead of asking questions (first installation only) |
+| `--pepper-file <file>` | a token pepper file to copy (root 0600) instead of creating one |
+| `--no-start` | enable the service but do not start it |
+| `--no-deps` | do not let the package manager fetch dependencies; a missing one is named |
+| `--upgrade` | refuse to run when KeysGateway is not installed; never ask questions |
+
+The script needs apt with dpkg (Debian, Ubuntu) or dnf or yum with rpm (RHEL and derivatives). It checks the package
+against `SHA256SUMS`, installs it with the package manager, and then:
+
+- **First installation** (no `/etc/keysgateway/appsettings.json`): it asks the same questions as the Windows installer
+  (data directory, endpoints, backend, certificates, whether to start), writes the configuration with `config init`,
+  creates the pepper (or copies yours), validates the configuration, and enables and starts the service. With
+  `--silent` and no `--config` it installs the package and the pepper and leaves the service stopped (exit code 10).
+- **Upgrade or reinstallation** (the configuration exists): it keeps the configuration, pepper and data. `--config` and
+  `--data-dir` are ignored with a message. The service keeps its state: it is restarted only if it was running, so a
+  stopped or disabled service stays so. An older version than the installed one is refused.
+
+A data directory other than `/var/lib/keysgateway` must be an absolute path outside the system directories, `/home`,
+`/root` and `/tmp`. Every existing parent must belong to root and be writable by no one else, and an existing directory
+must be empty or hold only KeysGateway databases. The script creates it for the service user and writes the drop-in
+`/etc/systemd/system/keysgateway.service.d/data-dir.conf`, which gives the service write access to it.
+
+With the Development backend, `install.sh` writes a random development key to
+`/etc/keysgateway/secrets/development.env` (root 0600) and the drop-in `development-key.conf`, which gives it to the
+service. It is not for production keys. The key never appears on a command line or in a log.
+
+The script warns when a certificate file is under `/root`, `/home`, `/tmp` or `/var/tmp` (the service cannot see
+these) or when the service user cannot read it, and when a `--pepper-file` is readable by other users (delete it after
+the installation).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | installed, and the service started (or kept its state on an upgrade, or `--no-start`) |
+| 1 | failure: not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, ... |
+| 2 | usage error (also: questions without a terminal and without `--silent`) |
+| 10 | installed, but the service was not started: no or invalid configuration, or the service did not start or stopped again |
+
+Commands and outcomes (never secret values) are appended to `/var/log/keysgateway-install.log` (root 0600). Problems of
+the configuration also go to the journal as `keysgateway-install`.
+
+### The keysgateway command
+
+`/usr/bin/keysgateway` runs `KeysGateway.Server` with `--contentRoot /etc/keysgateway`. Run by root, the commands that
+open the data (`config validate`, `admin ...`) run as the service user through `systemd-run`, with the pepper given as
+a credential, so the files they create belong to the service. Without systemd they are refused for root: run them as the
+`keysgateway` user. `token create` and `kmip-credential create` run as root use `--pepper-file
+/etc/keysgateway/secrets/token-pepper` when you name no pepper. `pepper create`, `config init` and `config help` pass
+through unchanged.
+
+The `systemd-run` unit gets the development key of an evaluation configuration, but not the rest of the service's
+environment. Do not keep cloud credentials only in `Environment=` lines of a drop-in: use the machine's identity (an EC2
+instance profile, an Azure managed identity), or the AWS shared files in the service user's home directory
+(`/var/lib/keysgateway/.aws/`), or a certificate file named in the configuration.
+
+### Uninstall
+
+```sh
+sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
+```
+
+It stops and disables the service and removes the package. It keeps `/etc/keysgateway` (so a reinstallation finds its
+configuration), `/var/lib/keysgateway` and the system user. With `--purge-config` it also deletes `/etc/keysgateway`
+(configuration, certificates, token pepper) and the two drop-ins that `install.sh` wrote. **It never deletes the data
+directory**: the script prints where it is. Without `--silent` it asks first. You can also remove the package directly
+(`apt remove`, `dnf remove`); the effect on the configuration and data is the same.
+
+Exit codes: 0 removed (also when it was not installed), 1 failure, 2 usage error.

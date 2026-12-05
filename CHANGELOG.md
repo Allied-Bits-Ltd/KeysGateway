@@ -34,6 +34,20 @@ The first release will be 1.0.0.
   environment variable; `pepper create --out <file>` writes a new owner-only file, and `token create` and
   `kmip-credential create` accept `--pepper-file <file>`.
 
+- Release packages, built by `setup/build.ps1` for `win-x64`, `win-arm64`, `linux-x64` and `linux-arm64`: self-contained
+  XCOPY packages (`.zip`, `.tar.gz`) with `run.cmd` / `run.sh` launchers, and `SHA256SUMS`.
+- Windows installer (`setup.exe`, Inno Setup): installs the service `KeysGateway` under `NT SERVICE\KeysGateway`, restricts
+  the configuration, log and data folders, adds the firewall rule and the Event Log source, creates the token pepper
+  and a starter configuration, and supports silent installation (`/DIR`, `/DATADIR`, `/CONFIG`, `/PEPPERFILE`,
+  `/NOFIREWALL`, `/NOSTART`, `/PURGECONFIG`, `/LANG`). Upgrade and repair keep the configuration and data;
+  uninstalling never deletes the data directory.
+- Linux `.deb` and `.rpm` packages with a hardened systemd unit and a `keysgateway` command wrapper, and `install.sh` and
+  `uninstall.sh` for Debian, Ubuntu and RHEL-family distributions (systemd 248 or later).
+- Installer translations (English and German; the German texts await review by a native speaker).
+- Build documentation and the signing scripts: Authenticode for Windows files; detached OpenPGP signatures for the Linux
+  packages and checksums (the release key is not generated yet).
+- Guide pages on installation and on building the packages.
+
 ### Changed
 
 - Relative paths in the configuration resolve against the content root (`--contentRoot`), not the current directory.

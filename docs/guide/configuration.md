@@ -109,14 +109,20 @@ be a cloud store or, with its safeguards, `SqliteMaterial`.
 
 ## Start-up errors
 
-The server validates the whole configuration before it starts listening. It collects every problem and prints them
-together to standard error, then exits with code 1:
+The server validates the configuration before it starts listening. It runs the checks that need no database, store or
+network first, collects every problem they find and prints them together to standard error, then exits with code 1:
 
 ```text
 Invalid KeysGateway configuration:
   - Vault: the token pepper environment variable 'KEYSGATEWAY_TOKEN_PEPPER' is not set.
   - Namespaces:pg-a: unknown or invalid backend 'aws'.
 ```
+
+Problems that need a database or store (for example a SQLite database that cannot be opened) are reported only after
+the offline problems are fixed, so a second start can print new messages. `KeysGateway.Server config validate` runs the
+offline checks without starting anything (see [config validate](cli.md#config-validate)); it prints the errors, not the
+warnings, which appear in the log when the server starts. A directory that a setting needs and that does not exist
+(for example the data directory) is an error, because the server does not create it.
 
 The validation messages are quoted in the tables below. For their causes, see [Troubleshooting](troubleshooting.md).
 

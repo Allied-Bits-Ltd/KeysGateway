@@ -237,8 +237,8 @@ if it is a link or contains the data directory). Without `--silent` it asks befo
 configuration. The data directory (`/var/lib/keysgateway` and the one of `data-dir.conf`) is never deleted; the script
 prints where it is. Without `--purge-config` the drop-ins in `/etc/systemd/system/keysgateway.service.d/` are kept
 (a reinstallation over the kept configuration needs them); `--purge-config` deletes the two that `install.sh` wrote
-(`data-dir.conf` and `development-key.conf`, recognized by their first line) after the data directory was printed,
-and leaves other drop-ins alone. The data directories themselves are never touched.
+(`data-dir.conf` and `development-key.conf`, recognized by their first line) before it prints the paths at the end
+(the data directory and the kept files), and leaves other drop-ins alone. The data directories themselves are never touched.
 
 | Exit code | `install.sh` | `uninstall.sh` |
 | --- | --- | --- |

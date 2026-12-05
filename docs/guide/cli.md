@@ -185,8 +185,11 @@ overwritten unless you give `--force`, which replaces it atomically. Installers 
 | `--log-file <file>` | sets `Logging:File:Path` |
 | `--force` | replace an existing `--out` file |
 
-A setting that is left out (for example `--server-cert`) is simply missing from the file, and `config validate` reports
-it. The `development` backend needs the environment variable `KEYSGATEWAY_DEVELOPMENT_KEY` (a base64 key of 32 random
+Paths are written exactly as you give them. A relative path is not made absolute: the server resolves it against the
+content root when it reads the file (see [Configuration and environment](#configuration-and-environment)), so
+`--data-dir ../data` in `config/appsettings.json` means the `data` folder next to `config`. An absolute path, a UNC path
+or `~` is written unchanged. A setting that is left out (for example `--server-cert`) is simply missing from the file,
+and `config validate` reports it. The `development` backend needs the environment variable `KEYSGATEWAY_DEVELOPMENT_KEY` (a base64 key of 32 random
 bytes) when the gateway starts; the command says so, and `config validate` reports its absence as the server does.
 
 | Exit code | Meaning |
@@ -204,8 +207,11 @@ Reads the configuration as the server does (see [Configuration and environment](
 relative paths resolve against the content root) and runs every check of the server's start-up that needs no database,
 store or network: required settings, types, namespaces, mounts, rules, ports, the Production mode rules, and that the
 certificate, key, CA and pepper files (or variables) can be read. It prints every problem and nothing else is touched:
-no database or backup directory is created, and no cloud service is contacted. It does not check that the backends are
-reachable or safe; the server does that when it starts (see [Start-up checks](configuration.md#start-up-checks-of-the-backends)).
+no database or backup directory is created, and no cloud service is contacted. It reports a directory that a setting
+needs and that does not exist, for example the data directory. It does not check that the backends are reachable or
+safe; the server does that when it starts (see [Start-up checks](configuration.md#start-up-checks-of-the-backends)).
+It prints errors only: the warnings of the start-up (for example the plaintext cache being on, or a pepper set both as
+a file and as a variable) are not shown, and appear in the log when the server starts.
 The `Logging` section is not part of the gateway configuration and is ignored.
 
 | Exit code | Meaning |

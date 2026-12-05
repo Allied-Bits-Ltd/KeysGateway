@@ -211,8 +211,10 @@ A malformed value stops start-up with
 
 ## Start-up configuration errors
 
-The gateway exits with code 1 and prints `Invalid KeysGateway configuration:` followed by every problem. The `admin`
-commands print the same list and exit with 2.
+The gateway exits with code 1 and prints `Invalid KeysGateway configuration:` followed by every problem it finds without
+opening a database or a store. The `admin` commands print the same list and exit with 2. Fix those problems and start
+again: problems that need a database or store (for example `cannot open the SQLite database`) come after them.
+`KeysGateway.Server config validate` prints the same list without starting the server; it does not print warnings.
 
 | Message | Fix |
 |---|---|
@@ -236,6 +238,7 @@ commands print the same list and exit with 2.
 | `Backends:<name>:Store: BackupDirectory is required for SqliteMaterial in Production mode.` / `... must not be the database's own directory.` | set a separate backup directory |
 | `Backends:<name>: BackupDirectory is used by another SqliteMaterial backend; give each backend its own.` | give each backend its own directory |
 | `MetadataStores:<name>: cannot open the SQLite database: <reason>` | check the path and permissions; network file systems are refused |
+| `<Setting>: the directory '<dir>' does not exist. Create it before the gateway starts; the gateway does not create it.` | create the directory (the data directory, a backup directory) and give the service account write access |
 | `Backends:<name>: the Azure credential kind '<kind>' is for development only; use ManagedIdentity, WorkloadIdentity or ClientCertificate.` | use a production credential kind |
 | `Backends:<name>:Protector: AllowedKeyArns must contain full KMS key ARNs (arn:...:key/...), not aliases or key ids.` | use full key ARNs |
 | `Health: Url must use a different port from the Vault API.` | choose another port |
@@ -248,6 +251,52 @@ commands print the same list and exit with 2.
 
 `Backend currently unreachable: <component>: <problems>` is a warning, not an error: the gateway starts, and readiness
 reports the backend as Unhealthy until it is reachable.
+
+## Installers and packages
+
+The installers write a log of every step, without secret values. Read it first: `C:\ProgramData\KeysGateway\logs\setup.log`
+on Windows, `/var/log/keysgateway-install.log` on Linux. See [Installation](installation.md).
+
+### Windows installer
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| exit code 7, or a message that a folder "existed before the installation and was not created by an administrator" or is a link | a first installation refuses a folder that already exists and holds links or items owned by other users | check the folder, delete what is not yours, run setup again |
+| `The folder ... is not safe: other users may rename or change its parent folder` | a custom folder whose parent can be changed by other users (for example a folder an administrator created directly below `C:\`) | use the default location, or allow only administrators to change the parent |
+| "The data directory is not empty and holds no KeysGateway database" | the chosen data folder holds other files | choose an empty or new folder |
+| exit code 10: installed, but the service was not started | no configuration (a silent installation without `/CONFIG`), an invalid configuration, or the service stopped at once | read `setup.log`; run `KeysGateway.Server config validate --contentRoot C:\ProgramData\KeysGateway\config` from an elevated console; fix it; start the service |
+| exit code 11: the files were installed, but configuring failed | the service, a permission, the Event Log source or the firewall rule could not be set | read `setup.log`, fix the cause, run setup again (a repair) |
+| the service is stopped after an upgrade | it was stopped before the upgrade; an upgrade starts it only if it was running | start it |
+| a change to the service account, failure actions or folder permissions is gone after an upgrade | an upgrade or repair resets them to the installer's values | set them again, or accept the defaults |
+| the service does not start and `setup.log` has no reason | the cause is in the service's own output | run the service's command line in an elevated console, or read the Application event log (source `KeysGateway`) |
+| after a repair, evaluation data does not open | the service was deleted by hand and recreated, so a new development key was generated | use the Development backend for throw-away data only |
+
+### Linux packages and install.sh
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| exit code 1 with "systemd" or "machine type" in the message | `install.sh` needs systemd 248 or later and a bundle that matches the machine (`x64` or `arm64`) | use a supported distribution and the matching bundle, or the XCOPY package |
+| exit code 1, unsupported package manager | apt or dnf/yum is required (zypper is not supported) | use the XCOPY package |
+| exit code 1, checksum | the package does not match `SHA256SUMS` | download again, and [verify the download](security.md#verifying-a-download) |
+| exit code 1, a package is missing (with `--no-deps`) | the message names the missing package, for example OpenSSL 3 | install it, or run without `--no-deps` |
+| exit code 1, unusable data directory | the path is relative, a link, under `/home`, `/root`, `/tmp` or a system directory, not empty, owned by someone else, or has a parent another user can write to | choose another directory |
+| exit code 1, downgrade refused | the installed version is newer | downgrades are not supported; install the newer version, or remove the package first |
+| exit code 2 | a usage error, or questions without a terminal | give the flags, or `--silent`, or run it from a terminal |
+| exit code 10: installed, but the service was not started | `--silent` without `--config`, an invalid configuration, or the service stopped again | read the journal (`journalctl -u keysgateway`, `journalctl -t keysgateway-install`) and the install log; fix `/etc/keysgateway/appsettings.json`; `systemctl start keysgateway` |
+| the unit fails at once with no restart loop | `/etc/keysgateway/appsettings.json` or `/etc/keysgateway/secrets/token-pepper` is missing, or the credential could not be loaded (exit 243) | create the file; `keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper` as root |
+| the service starts but cannot read a certificate | the file is under `/home`, `/root`, `/tmp` or `/var/tmp`, which the service cannot see, or not readable by the user `keysgateway` | copy it into `/etc/keysgateway/certs` (`root:keysgateway`, 0640 for the key) |
+| the service cannot write to a custom data directory | the drop-in `data-dir.conf` is missing, or the directory is not owned by `keysgateway` | keep the drop-in; `chown keysgateway` the directory, mode 0700; `systemctl daemon-reload` |
+| `keysgateway admin ...` as root is refused | the command needs systemd to run as the service user | run it as the `keysgateway` user (`sudo -u keysgateway`) |
+| `keysgateway admin ...` cannot reach the cloud, but the service can | the service's cloud credentials are only in `Environment=` of a drop-in, which the command does not get | use the machine's identity, or the AWS shared files in `/var/lib/keysgateway/.aws/`; see [Installation](installation.md#the-keysgateway-command) |
+| a stopped service is still stopped after an upgrade | by design: it is restarted only if it was running | `systemctl start keysgateway` |
+
+### XCOPY package
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| a message that a directory does not exist | the server does not create the data folder | create `data/` (the package has an empty one) or the folder named in the configuration |
+| `Permission denied` for `run.sh` or `KeysGateway.Server` on Linux | the package was extracted without permissions (for example from a `.zip`) | extract the `.tar.gz` as root, or `chmod +x run.sh KeysGateway.Server` |
+| relative paths point to the wrong folder | they resolve against the content root (`config/` with the launchers), not the current directory | use paths relative to `config/`, or absolute paths |
 
 ## Cloud access denied or backend unavailable
 
