@@ -13,6 +13,8 @@ Release:        1
 Summary:        Key-management gateway with a KMIP server and a Vault API
 License:        LicenseRef-KeysGateway
 URL:            https://github.com/Allied-Bits-Ltd/KeysGateway
+Vendor:         Allied Bits Ltd.
+Packager:       Allied Bits Ltd. <info@alliedbits.com>
 AutoReqProv:    no
 Requires:       glibc, libgcc, libstdc++, openssl-libs, zlib
 # The user and group are created with groupadd/useradd.
