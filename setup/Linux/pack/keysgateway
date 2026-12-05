@@ -6,6 +6,8 @@
 # Commands that open the data (config validate, admin, the server itself), run by root, run as the service user
 # keysgateway through systemd-run, with the token pepper as a credential the way the service gets it, so that files
 # they create belong to the service; without systemd they are refused for root (run them as the keysgateway user).
+# They also get the development keys of an evaluation configuration (EnvironmentFile=, as the service gets them
+# through the drop-in that install.sh writes), but no other Environment= of the service's drop-ins.
 # Run by another user they run as that user, without the pepper. token create and kmip-credential create <user> get
 # the pepper file when root runs them and names no pepper; pepper create, config init and help are passed through.
 set -eu
@@ -13,6 +15,8 @@ set -eu
 server=/opt/keysgateway/KeysGateway.Server
 config=/etc/keysgateway
 pepper=/etc/keysgateway/secrets/token-pepper
+# The development keys of an evaluation configuration (written by install.sh; root only, read by systemd).
+development_env=/etc/keysgateway/secrets/development.env
 
 # run_data_command <arguments>: the commands are recognized by their first words, so the host options go after the
 # user's arguments (they also take precedence over host options the user gave).
@@ -33,12 +37,13 @@ run_data_command() {
         # shellcheck disable=SC2016 # expanded by the inner shell
         exec systemd-run --quiet --wait --collect "$io" --unit="$unit" \
             -p User=keysgateway -p Group=keysgateway -p UMask=0077 -p WorkingDirectory=/var/lib/keysgateway \
-            -p "LoadCredential=token-pepper:$pepper" \
+            -p "LoadCredential=token-pepper:$pepper" -p "EnvironmentFile=-$development_env" \
             /bin/sh -c 'exec "$0" "$@" --KeysGateway:Vault:TokenPepperFile "$CREDENTIALS_DIRECTORY/token-pepper" --KeysGateway:Kmip:CredentialPepperFile "$CREDENTIALS_DIRECTORY/token-pepper"' \
             "$server" "$@" --contentRoot "$config"
     fi
     exec systemd-run --quiet --wait --collect "$io" --unit="$unit" \
         -p User=keysgateway -p Group=keysgateway -p UMask=0077 -p WorkingDirectory=/var/lib/keysgateway \
+        -p "EnvironmentFile=-$development_env" \
         "$server" "$@" --contentRoot "$config"
 }
 

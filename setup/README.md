@@ -41,7 +41,7 @@ The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. A 
 artifacts/publish/<rid>/    raw publish output (self-contained, not single-file, not trimmed, no .pdb)
 artifacts/stage/<rid>/      cleaned and signed stage; every package is made from it
 artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), the installers
-                            (setup.exe, .deb, .rpm) requested, and SHA256SUMS; emptied at the start of every build, so it holds exactly the packages of the last run
+                            (setup.exe, .deb, .rpm, the Linux installer .tar.gz) requested, and SHA256SUMS; emptied at the start of every build, so it holds exactly the packages of the last run
 artifacts/logs/             build logs
 ```
 
@@ -146,10 +146,12 @@ them and removal or purge keeps them (and prints where they are), as well as the
 `/etc/systemd/system/keysgateway.service.d/data-dir.conf`.
 
 The unit does not start (an assertion failure, no restart loop) while `/etc/keysgateway/appsettings.json` or
-`/etc/keysgateway/secrets/token-pepper` is missing; exit codes 1 (invalid configuration) and 243 (the credential
-could not be loaded) are not restarted; `TimeoutStartSec=180` covers the backend checks at start-up. With the empty
-`CapabilityBoundingSet=` the service cannot listen on ports below 1024; `RestrictAddressFamilies=` allows only
-AF_INET, AF_INET6 and AF_UNIX.
+`/etc/keysgateway/secrets/token-pepper` is missing, so the packaged service always needs an `appsettings.json` (a
+configuration only from environment variables, as in a container, is not possible with this unit); exit codes 1
+(invalid configuration) and 243 (the credential could not be loaded) are not restarted; `TimeoutStartSec=180`
+covers the backend checks at start-up. With the empty `CapabilityBoundingSet=` the service cannot listen on ports
+below 1024; `RestrictAddressFamilies=` allows only AF_INET, AF_INET6 and AF_UNIX (name resolution works without
+AF_NETLINK; the package tests check it).
 
 `keysgateway` adds `--contentRoot /etc/keysgateway` (after the user's arguments, because the server recognizes a
 command by its first words). The commands that open the data (`config validate`, `admin ...` and the server itself),
@@ -157,10 +159,78 @@ run by root, run as the service user through `systemd-run --wait --collect` (`--
 otherwise; the exit code is passed through) with `User=keysgateway`, `UMask=0077`, working directory
 `/var/lib/keysgateway` and, when it exists, the token pepper as the credential `token-pepper` (both pepper settings
 point at it), so that files they create belong to the service. Without systemd they are refused for root (run them as
-the keysgateway user). The transient unit does not get the service's environment (for example an `Environment=` in
-a drop-in). Run by another user, these commands run as that user without the pepper. `token create` and
-`kmip-credential create <user>` run as root get `--pepper-file /etc/keysgateway/secrets/token-pepper` when no pepper
-is named; `pepper create`, `config init` and `config help` are passed through unchanged.
+the keysgateway user). The transient unit gets the development keys of an evaluation configuration
+(`EnvironmentFile=-/etc/keysgateway/secrets/development.env`, the file `install.sh` writes), but not the rest of the
+service's environment (for example an `Environment=` in a drop-in). Cloud credentials for `admin` commands therefore
+should not live only in `Environment=` lines: use the machine's own identity (an EC2 instance profile, an Azure
+managed identity), or the AWS shared files in the service user's home directory
+(`/var/lib/keysgateway/.aws/credentials` and `config`, owner keysgateway, 0600), which the service and the
+`systemd-run` units both read (systemd sets `HOME` from the user's entry), or a certificate file named in the
+configuration (Azure client certificate). Variables that exist only in a drop-in can be given to one command with
+`systemd-run --wait --pipe -p User=keysgateway -p EnvironmentFile=<file> /opt/keysgateway/KeysGateway.Server <command>
+--contentRoot /etc/keysgateway`. Run by another user, these commands run as that user without the pepper. `token
+create` and `kmip-credential create <user>` run as root get `--pepper-file /etc/keysgateway/secrets/token-pepper`
+when no pepper is named; `pepper create`, `config init` and `config help` are passed through unchanged.
+
+#### install.sh and uninstall.sh
+
+`keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz` holds `install.sh`, `uninstall.sh`, `lib/messages.sh`,
+`messages/<lang>.msg`, the `.deb` and the `.rpm` of the architecture (with their `.asc` signatures when signed) and
+`SHA256SUMS` over the two packages. Unpack it and run the scripts as root (bash 4 or later, systemd):
+
+```
+sudo ./install.sh [--silent] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
+```
+
+`install.sh` needs apt with dpkg (Debian, Ubuntu) or dnf/yum with rpm (RHEL and derivatives; SUSE and zypper are not
+supported: use the XCOPY package) and a machine type that matches the bundle; it checks the package against
+`SHA256SUMS` and installs it with the package manager (`apt-get install ./<deb>` or `dnf install ./<rpm>`, so
+missing dependencies come from the configured repositories; `--no-deps` uses `dpkg -i` or `rpm -U` and names the
+missing packages when that fails; the same version again is a reinstallation). What happens next depends on
+`/etc/keysgateway/appsettings.json`:
+
+- It does not exist (a first installation): without `--silent` the script asks the questions of the Windows
+  installer (data directory, endpoints and ports, key backend and its settings, the single-copy confirmation for the
+  local backends, certificates, whether to copy them into `/etc/keysgateway/certs` as root:keysgateway 0640, whether
+  to start the service) before it installs anything, and writes the configuration with `keysgateway config init`;
+  `--config <file>` copies a configuration instead. The token pepper is `--pepper-file` (copied, root 0600) or a new
+  one from `pepper create`; an existing pepper is kept. `appsettings.json` becomes root:keysgateway 0640. A data
+  directory other than `/var/lib/keysgateway` (`--data-dir` or the answer) must be an absolute path outside the
+  system directories, `/home`, `/root` and `/tmp`, every existing parent must belong to root and be writable by no one
+  else, and an existing directory must be empty or hold only KeysGateway databases; it is created as keysgateway 0700
+  and the drop-in `/etc/systemd/system/keysgateway.service.d/data-dir.conf` (`ReadWritePaths=`) is written. For the
+  Development (evaluation) backend a random development key is written to `/etc/keysgateway/secrets/development.env`
+  (root 0600, never on a command line or in the log) and the drop-in `development-key.conf`
+  (`EnvironmentFile=-/etc/keysgateway/secrets/development.env`) gives it to the service, with a warning that this
+  backend is not for production keys. The configuration is then checked offline (`config validate` as root with the
+  pepper file; the problems also go to the journal as `keysgateway-install`) and the service is enabled and started
+  unless `--no-start` was given or the answer was no. `--silent` without `--config` installs the package and the
+  pepper and leaves the service stopped (exit code 10).
+- It exists (an upgrade, a reinstallation, or a reinstallation after `uninstall.sh` without `--purge-config`):
+  `--config` and `--data-dir` are ignored with a message, the configuration, the pepper and the data are kept, and
+  the service keeps its state: the package restarts it only if it was running, so a stopped or disabled service stays
+  so. After a removal (the package was not installed) the kept configuration is validated and the service started as
+  after a first installation. `--upgrade` refuses to run when KeysGateway is not installed and never asks questions.
+
+The messages are in the language of `--lang`, otherwise of `LC_ALL`, `LC_MESSAGES` or `LANG` (`de_DE.UTF-8` is tried
+as `de_DE`, then `de`); a key or a language without a translation is shown in English. Commands and outcomes (no
+secret values) are appended to `/var/log/keysgateway-install.log` (root 0600; a link or a file of another owner is
+refused). If the package cannot be installed, a service that was running before is started again.
+
+`uninstall.sh` stops and disables the service and removes the package (`dpkg -r` or `rpm -e`; with `--purge-config`
+`dpkg --purge`). `--purge-config` also deletes `/etc/keysgateway` (configuration, certificates, token pepper; refused
+if it is a link or contains the data directory). Without `--silent` it asks before removing and whether to delete the
+configuration. The data directory (`/var/lib/keysgateway` and the one of `data-dir.conf`) is never deleted; the script
+prints where it is. The drop-ins in `/etc/systemd/system/keysgateway.service.d/` are kept (they still name a custom
+data directory).
+
+| Exit code | `install.sh` | `uninstall.sh` |
+| --- | --- | --- |
+| 0 | installed, and the service started (or kept its state on an upgrade, or `--no-start`) | removed (also when it was not installed) |
+| 1 | failure (not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, ...) | failure |
+| 2 | usage error (also: questions without a terminal and without `--silent`) | usage error (also: questions without a terminal) |
+| 10 | installed, but the service was not started: no configuration (`--silent` without `--config`), an invalid configuration, or the service did not start or stopped again | — |
 
 How the packages are made: for each architecture the stage, `setup/Linux/pack/` and the installer messages are bundled
 into a `.tar.gz` and unpacked on a builder, where `pack/pack.sh` makes both packages (`dpkg-deb --root-owner-group -Zxz`,

@@ -12,7 +12,10 @@
       remote     a build host per architecture over ssh -o BatchMode=yes (key authentication; scp). The host needs
                  bash, tar, dpkg-deb and rpmbuild, optionally lintian, systemd-analyze and shellcheck; no root. The
                  work directory (mktemp -d) is removed afterwards.
-    The packages are copied to -PackagesDir. Work files are in <ArtifactsDir>/work/linux.
+    The builder also checks install.sh, uninstall.sh and lib/messages.sh (bash -n, shellcheck when installed).
+    The packages are copied to -PackagesDir, followed by keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz per
+    architecture: install.sh, uninstall.sh, lib/, messages/, the .deb and the .rpm (with their .asc signatures when
+    signed) and SHA256SUMS over the two packages. Work files are in <ArtifactsDir>/work/linux.
 
     Signing: when KEYSGATEWAY_SIGN_LINUX_CMD is set, it is called with one directory holding the packages; it must
     sign every .rpm in place and write an ASCII-armored detached signature <file>.asc for every other file. The result
@@ -146,6 +149,59 @@ function New-Bundle {
     return $bundle
 }
 
+# The installer scripts are checked on the builder next to the packages: bash -n, and shellcheck when installed.
+$script:InstallerCheck = @'
+for f in kgpack/installer/install.sh kgpack/installer/uninstall.sh kgpack/installer/lib/messages.sh; do bash -n "$f"; done
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -x -P SCRIPTDIR -s bash kgpack/installer/install.sh kgpack/installer/uninstall.sh kgpack/installer/lib/messages.sh
+    echo "ok   shellcheck: install.sh, uninstall.sh, lib/messages.sh"
+else
+    echo "SKIPPED: shellcheck is not installed (install.sh, uninstall.sh)"
+fi
+'@
+
+function Copy-InstallerScripts([string] $Destination) {
+    # install.sh, uninstall.sh and lib/ into Destination; they must have LF line endings.
+    New-Item -ItemType Directory -Path (Join-Path $Destination 'lib') -Force | Out-Null
+    foreach ($name in 'install.sh', 'uninstall.sh', 'lib/messages.sh') {
+        $source = Join-Path $PSScriptRoot $name
+        if ([System.IO.File]::ReadAllText($source).Contains("`r")) { throw "$source has CR line endings (setup/Linux needs LF)." }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $Destination $name)
+    }
+}
+
+function New-InstallerBundle {
+    <#
+        Writes <PackagesDir>/keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz: install.sh, uninstall.sh, lib/,
+        messages/, the .deb and the .rpm of the architecture (with their signatures, if any) and SHA256SUMS over the
+        packages. Returns the path.
+    #>
+    param([string] $Rid, [string] $PackageVersion, [string] $PackagesDir)
+    $arch = $Rid.Split('-')[1]
+    $debArch = if ($arch -eq 'x64') { 'amd64' } else { 'arm64' }
+    $rpmArch = if ($arch -eq 'x64') { 'x86_64' } else { 'aarch64' }
+    $name = "keysgateway-$Version-linux-$arch-installer"
+    $parent = Join-Path $script:Work "installer-$Rid"
+    if (Test-Path -LiteralPath $parent) { Remove-Item -LiteralPath $parent -Recurse -Force }
+    $dir = Join-Path $parent $name
+    Copy-InstallerScripts -Destination $dir
+    [void] (Export-ShellMessages -OutDir $dir)
+    $sums = [System.Text.StringBuilder]::new()
+    foreach ($package in "keysgateway_$PackageVersion-1_$debArch.deb", "keysgateway-$PackageVersion-1.$rpmArch.rpm") {
+        $source = Join-Path $PackagesDir $package
+        if (-not (Test-Path -LiteralPath $source)) { throw "The installer bundle needs $source." }
+        Copy-Item -LiteralPath $source -Destination $dir
+        if (Test-Path -LiteralPath "$source.asc") { Copy-Item -LiteralPath "$source.asc" -Destination $dir }
+        $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+        [void] $sums.Append("$hash  $package`n")
+    }
+    [System.IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS'), $sums.ToString(), [System.Text.UTF8Encoding]::new($false))
+    $archive = Join-Path $PackagesDir "$name.tar.gz"
+    New-KgTarGz -Source $dir -Destination $archive -RootName $name -ExecutableNames @('install.sh', 'uninstall.sh')
+    Remove-Item -LiteralPath $parent -Recurse -Force
+    return $archive
+}
+
 function Get-SigningCommand {
     # The signing command, or $null when signing is skipped (with a message). Throws when -RequireSigning cannot be met.
     if ($SkipSigning) {
@@ -232,8 +288,10 @@ try {
         New-Item -ItemType Directory -Path $root -Force | Out-Null
         Copy-Item -LiteralPath $stage -Destination (Join-Path $root 'stage') -Recurse
         [void] (Export-ShellMessages -OutDir $root)
+        Copy-InstallerScripts -Destination (Join-Path $root 'installer')
         $bundle = New-Bundle -Directory $ridWork -RunScript (
-            "bash kgpack/pack/pack.sh kgpack/stage '$Version' '$arch' out kgpack/messages`nbash kgpack/pack/validate.sh out")
+            "bash kgpack/pack/pack.sh kgpack/stage '$Version' '$arch' out kgpack/messages`nbash kgpack/pack/validate.sh out`n" +
+            $script:InstallerCheck)
         $results = Join-Path $ridWork 'out'
         Invoke-Builder -Arch $arch -Bundle $bundle -FetchTo $results
         Remove-Item -LiteralPath $bundle, $root -Recurse -Force
@@ -258,6 +316,10 @@ try {
     foreach ($file in $made) {
         Copy-Item -LiteralPath $file -Destination $packagesFull -Force
         Write-Host "Package: $(Join-Path $packagesFull (Split-Path -Leaf $file))"
+    }
+    foreach ($rid in $Rids) {
+        $bundleFile = New-InstallerBundle -Rid $rid -PackageVersion $packageVersion -PackagesDir $packagesFull
+        Write-Host "Installer: $bundleFile"
     }
 }
 catch {

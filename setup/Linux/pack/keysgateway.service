@@ -30,7 +30,8 @@ TimeoutStartSec=180
 # (NoNewPrivileges, ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, CapabilityBoundingSet,
 # RestrictAddressFamilies, LockPersonality, ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs).
 # CapabilityBoundingSet is empty, so the service cannot listen on ports below 1024. AF_NETLINK is not allowed;
-# name resolution and the cloud SDKs are verified to work without it by the package tests.
+# name resolution (getaddrinfo) under these settings is verified by the package tests; the cloud SDKs are still to be
+# verified without it on a real host.
 # A data directory other than /var/lib/keysgateway is added by the drop-in
 # /etc/systemd/system/keysgateway.service.d/data-dir.conf (ReadWritePaths=<directory>).
 NoNewPrivileges=yes
