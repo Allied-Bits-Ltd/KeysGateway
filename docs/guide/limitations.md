@@ -35,7 +35,9 @@ a wrap succeeds even when the key is disabled or deleted. To avoid creating keys
 refuses wraps once a readiness check (`Health:Interval`, default 30 seconds) finds the KEK unusable: disabled, deleted,
 expired, not yet valid, without the wrapKey or unwrapKey operation, or of the wrong type. Wraps resume after a check
 finds it usable again. Between the change and the next check, wraps still succeed; a shorter `Health:Interval` makes
-that window smaller. Access denied, purge protection off and outages do not stop wraps.
+that window smaller. Access denied, purge protection off and outages do not stop wraps. The readiness checks run only
+while the health endpoints are served (`Health:Enabled`, plus the Vault API or `Health:Url`). With them off, the KEK is
+checked only at start-up, so this refusal and the rotation pickup below never happen.
 
 **Azure KEK rotation.** After you rotate the KEK, new wraps move to the new version at the next readiness check, if the
 configured `KeyId` has no version; until then they use the previous version. Unwrapping old and new records is not
