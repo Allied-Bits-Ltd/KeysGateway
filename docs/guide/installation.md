@@ -35,8 +35,15 @@ is one package per architecture (`x64` or `arm64`).
 | `keysgateway_<version>-1_<amd64\|arm64>.deb`, `keysgateway-<version>-1.<x86_64\|aarch64>.rpm` | the Linux packages |
 | `keysgateway-<version>-linux-<x64\|arm64>-installer.tar.gz` | `install.sh`, `uninstall.sh`, the packages of one architecture and their messages |
 | `SHA256SUMS` | the SHA-256 of every file above |
+| `SHA256SUMS.asc`, `<deb>.asc` | OpenPGP signatures of `SHA256SUMS` and of each `.deb` (the `.rpm` files are signed in place) |
 
 `<rid>` is `win-x64`, `win-arm64`, `linux-x64` or `linux-arm64`.
+
+The OpenPGP signatures are made with the KeysGateway release signing key, fingerprint
+`4E78F7F6E8E8E007EA759C5052DCEAAFB007635F`, which is certified by the Allied Bits master key, fingerprint
+`BF632A6C09720E18D8E009B567D0FEEFFDEB44E4`. The public keys are in `setup/keys/` of the repository.
+[Verifying a download](security.md#verifying-a-download) shows how to check the keys, `SHA256SUMS.asc`, the checksums
+and the packages.
 
 ## XCOPY package
 
@@ -262,6 +269,8 @@ The installer bundle holds `install.sh`, `uninstall.sh`, the packages of one arc
 to, because root runs the scripts from there:
 
 ```sh
+gpg --verify SHA256SUMS.asc SHA256SUMS      # after importing and checking the release key
+sha256sum --ignore-missing -c SHA256SUMS
 sudo install -d -m 0700 /root/keysgateway-installer
 sudo tar -xzf keysgateway-<version>-linux-x64-installer.tar.gz -C /root/keysgateway-installer
 cd /root/keysgateway-installer

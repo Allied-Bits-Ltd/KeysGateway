@@ -57,16 +57,23 @@ package; the build fails if one is.
 | What | How | Key |
 |---|---|---|
 | Windows programs, `setup.exe` and the uninstaller | Authenticode, through `setup/sign.ps1`, which calls a command you provide (`KEYSGATEWAY_SIGN_PE_CMD`, default `C:\Tools\sign_pe.cmd`; a variable that names a missing file is an error) once per file | a code-signing certificate, usually on a hardware token |
-| Linux `.rpm` | signed in place | the OpenPGP release key |
-| Linux `.deb`, the installer bundle, `SHA256SUMS` | a detached `.asc` signature next to each file | the OpenPGP release key |
+| Linux `.rpm` | signed in place (`rpmsign`) | the OpenPGP release key |
+| Linux `.deb` | a detached `<file>.asc` signature next to the file | the OpenPGP release key |
+| `SHA256SUMS` (over every package, including the Windows ones and the Linux installer bundles) | a detached `SHA256SUMS.asc`, made after all packages exist | the OpenPGP release key |
 
 The signing commands are not part of this repository, and the scripts never handle passwords. `sign.ps1` accepts a
 file only when its signature is valid, the signer is the expected organization and there is a timestamp. The Linux
 command is named by `KEYSGATEWAY_SIGN_LINUX_CMD`; the build verifies every signature on the builder against the public
-release key before the packages go to `artifacts/packages/`.
+release key `setup/keys/keysgateway-release.asc` before the files go to `artifacts/packages/`
+(`KEYSGATEWAY_SIGN_LINUX_KEY` names another public key, for a test with a throwaway key). The installer bundles are not
+signed one by one: `SHA256SUMS.asc` covers them.
 
-The OpenPGP release key has not been generated yet. Its fingerprint will be published with the first release; see
-[Verifying a download](security.md#verifying-a-download).
+| OpenPGP key | Fingerprint |
+|---|---|
+| KeysGateway release signing key, `Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>` (`setup/keys/keysgateway-release.asc`) | `4E78F7F6E8E8E007EA759C5052DCEAAFB007635F` |
+| Allied Bits master key, `Allied Bits Ltd. <info@alliedbits.com>`, certifies the release key (`setup/keys/allied-bits-master.asc`) | `BF632A6C09720E18D8E009B567D0FEEFFDEB44E4` |
+
+See [Verifying a download](security.md#verifying-a-download) for the checks a user makes.
 
 ## Continuous integration
 

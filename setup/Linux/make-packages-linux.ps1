@@ -20,7 +20,8 @@
     Signing: when KEYSGATEWAY_SIGN_LINUX_CMD is set, it is called with one directory holding the packages; it must
     sign every .rpm in place and write an ASCII-armored detached signature <file>.asc for every other file. The result
     is verified on the builder against setup/keys/keysgateway-release.asc (rpm -K must say "digests signatures OK";
-    gpg --verify for every .asc) before the files go to -PackagesDir. Without the variable signing is skipped with a
+    gpg --verify for every .asc; KEYSGATEWAY_SIGN_LINUX_KEY names another public key, for tests with a throwaway key)
+    before the files go to -PackagesDir. Without the variable signing is skipped with a
     message (an error with -RequireSigning). -SignChecksums signs and verifies <PackagesDir>/SHA256SUMS the same way
     (SHA256SUMS.asc); build.ps1 calls it after writing the checksums.
 #>
@@ -214,9 +215,19 @@ function Get-SigningCommand {
         Write-Host 'Linux packages are not signed: KEYSGATEWAY_SIGN_LINUX_CMD is not set.'
         return $null
     }
-    $key = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..' 'keys' 'keysgateway-release.asc'))
+    $key = Get-ReleaseKeyPath
     if (-not (Test-Path -LiteralPath $key -PathType Leaf)) { throw "The release public key $key is missing; signatures cannot be verified." }
     return $command
+}
+
+function Get-ReleaseKeyPath {
+    # The public key the signatures are verified against: KEYSGATEWAY_SIGN_LINUX_KEY (a test key, or the key of a
+    # fork), else setup/keys/keysgateway-release.asc.
+    if ($env:KEYSGATEWAY_SIGN_LINUX_KEY) {
+        Write-Host "Verifying the signatures against $($env:KEYSGATEWAY_SIGN_LINUX_KEY) (KEYSGATEWAY_SIGN_LINUX_KEY), not the release key."
+        return [System.IO.Path]::GetFullPath($env:KEYSGATEWAY_SIGN_LINUX_KEY)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..' 'keys' 'keysgateway-release.asc'))
 }
 
 function Invoke-Signing {
@@ -236,7 +247,7 @@ function Invoke-Signing {
     $signed = Join-Path $bundleDir 'kgpack' 'signed'
     New-Item -ItemType Directory -Path $signed -Force | Out-Null
     Copy-Item -Path (Join-Path $Directory '*') -Destination $signed
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..' 'keys' 'keysgateway-release.asc') -Destination (Join-Path $bundleDir 'kgpack' 'release-key.asc')
+    Copy-Item -LiteralPath (Get-ReleaseKeyPath) -Destination (Join-Path $bundleDir 'kgpack' 'release-key.asc')
     $bundle = New-Bundle -Directory $bundleDir -RunScript 'bash kgpack/pack/verify-signatures.sh kgpack/signed kgpack/release-key.asc'
     Invoke-Builder -Arch $Arch -Bundle $bundle
     Remove-Item -LiteralPath $bundleDir -Recurse -Force

@@ -289,6 +289,17 @@ the checksums (`SHA256SUMS.asc`). Each time the result is verified on the builde
 `setup/keys/keysgateway-release.asc` (`pack/verify-signatures.sh`: `rpm -K` must report `digests signatures OK`,
 `gpg --verify` for every `.asc`) before it goes to `artifacts/packages/`. Without the variable signing is skipped with
 a message and the build reports the Linux packages as UNSIGNED; with `-RequireSigning` it is an error.
+`KEYSGATEWAY_SIGN_LINUX_KEY` names another public key to verify against (a throwaway key in a test of a signing
+command, or the key of a fork); the build says so when it is set.
+
+`setup/keys/` holds the public OpenPGP keys:
+
+| File | Key | Fingerprint |
+|---|---|---|
+| `keysgateway-release.asc` | `Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>`, RSA 4096, sign only, expires 2029-12 | `4E78F7F6E8E8E007EA759C5052DCEAAFB007635F` |
+| `allied-bits-master.asc` | `Allied Bits Ltd. <info@alliedbits.com>`, RSA 4096, certify only; it has certified the release key | `BF632A6C09720E18D8E009B567D0FEEFFDEB44E4` |
+
+How users check them and the signatures: [Verifying a download](../docs/guide/security.md#verifying-a-download).
 
 ## Signing
 

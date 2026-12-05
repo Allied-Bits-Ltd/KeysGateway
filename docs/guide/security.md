@@ -232,41 +232,72 @@ Development backend. See [Installation](installation.md).
 
 ## Verifying a download
 
-Check a release before you install it. Release packages come with a `SHA256SUMS` file, and the signed ones with
-signatures.
+Check a release before you install it. Every release comes with a `SHA256SUMS` file over all of its packages and with
+`SHA256SUMS.asc`, an OpenPGP signature of that file. The Linux packages are signed as well (each `.deb` has a detached
+`<file>.asc`, each `.rpm` is signed in place), and the Windows programs and installers carry an Authenticode
+signature.
 
-1. **Checksums.** Download `SHA256SUMS` from the release and compare:
+### The OpenPGP keys
+
+| Key | User ID | Fingerprint | Use |
+| --- | --- | --- | --- |
+| Allied Bits master key | `Allied Bits Ltd. <info@alliedbits.com>` | `BF632A6C09720E18D8E009B567D0FEEFFDEB44E4` | certifies the release signing key; signs nothing else |
+| KeysGateway release signing key | `Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>` | `4E78F7F6E8E8E007EA759C5052DCEAAFB007635F` | signs `SHA256SUMS`, the `.deb` and the `.rpm` files |
+
+Both are RSA 4096 keys. The release signing key expires in December 2029; it is renewed or replaced (and certified
+again by the master key) before then. The public keys are in the repository: `setup/keys/allied-bits-master.asc` and
+`setup/keys/keysgateway-release.asc`. Compare the fingerprints with the ones on this page, which are published in more
+than one place, before you trust a key.
+
+1. **Import the keys and check them.**
 
    ```sh
+   gpg --import allied-bits-master.asc keysgateway-release.asc
+   gpg --fingerprint BF632A6C09720E18D8E009B567D0FEEFFDEB44E4 4E78F7F6E8E8E007EA759C5052DCEAAFB007635F
+   gpg --check-signatures 4E78F7F6E8E8E007EA759C5052DCEAAFB007635F
+   ```
+
+   `gpg --fingerprint` must show the two fingerprints from the table (gpg prints them in groups of four). The output
+   of `--check-signatures` must have a `sig!` line by `67D0FEEFFDEB44E4 Allied Bits Ltd. <info@alliedbits.com>`:
+   the master key has certified the release signing key, and `!` means gpg has checked that certification.
+
+2. **Check the signature of the checksums, then the checksums.** Download `SHA256SUMS` and `SHA256SUMS.asc` next to the
+   packages:
+
+   ```sh
+   gpg --verify SHA256SUMS.asc SHA256SUMS
    sha256sum --ignore-missing -c SHA256SUMS
    ```
+
+   gpg must report `Good signature from "Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>"` and
+   `Primary key fingerprint: 4E78 F7F6 E8E8 E007 EA75  9C50 52DC EAAF B007 635F`. The warning that the key is not
+   certified with a trusted signature only means that you have not certified the key yourself; the fingerprint check
+   above takes its place. Every file you downloaded must then be `OK` in the `sha256sum` output. On Windows, without
+   gpg, compare the hash yourself (and check the signature of `SHA256SUMS` on a machine that has gpg):
 
    ```powershell
    (Get-FileHash .\KeysGateway-<version>-win-x64-setup.exe -Algorithm SHA256).Hash   # compare with the line in SHA256SUMS
    ```
 
-2. **Windows programs and installers** carry an Authenticode signature with a timestamp. Check it:
+3. **Windows programs and installers** carry an Authenticode signature with a timestamp. Check it:
 
    ```powershell
    Get-AuthenticodeSignature .\KeysGateway-<version>-win-x64-setup.exe | Format-List Status, SignerCertificate
    ```
 
    `Status` must be `Valid` and the signer must be Allied Bits Ltd.
-3. **Linux packages and checksums** are signed with the OpenPGP release key: `SHA256SUMS.asc` signs `SHA256SUMS`, each
-   `.deb` has a detached `<file>.asc`, and the `.rpm` files are signed in place. After you have imported the release key
-   and checked its fingerprint:
+
+4. **Linux packages** can also be checked one by one, for example when they were copied without `SHA256SUMS`:
 
    ```sh
-   gpg --import keysgateway-release.asc
-   gpg --verify SHA256SUMS.asc SHA256SUMS
    gpg --verify keysgateway_<version>-1_amd64.deb.asc keysgateway_<version>-1_amd64.deb
    sudo rpm --import keysgateway-release.asc
    rpm -K keysgateway-<version>-1.x86_64.rpm      # must report "digests signatures OK"
    ```
 
-   The OpenPGP release key has not been generated yet. The key file and its fingerprint will be published with the
-   first release; until then there is nothing to check these signatures against. Compare the key's fingerprint with the
-   one published in more than one place before you trust it.
+   `rpm --import` adds the release key to the keys the system's rpm trusts, so `dnf` and `rpm -i` check the package
+   signature too. Any other `rpm -K` result than `digests signatures OK` means that the key is not imported or that
+   the package was not signed with it (or was changed after signing).
 
 The installer bundle of the Linux packages holds its own `SHA256SUMS`, which only catches a damaged download, not
 tampered scripts. Verify the bundle itself against the release `SHA256SUMS` (and that file against its signature) first,
