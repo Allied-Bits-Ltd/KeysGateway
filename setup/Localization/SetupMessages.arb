@@ -135,6 +135,8 @@
   "@WinHelperDataDirNotEmpty": { "placeholders": { "Path": { "type": "String" } } },
   "WinHelperPurgeRefused": "{Path} contains a link and was not deleted. Delete it yourself.",
   "@WinHelperPurgeRefused": { "placeholders": { "Path": { "type": "String" } } },
+  "WinHelperUnsafeParent": "The folder {Path} is not safe: other users may rename or change its parent folder {Parent} and so replace it. Use the default location, or allow only administrators to change {Parent}.",
+  "@WinHelperUnsafeParent": { "placeholders": { "Path": { "type": "String" }, "Parent": { "type": "String" } } },
   "WinHelperFailed": "Error: {Message}",
   "@WinHelperFailed": { "placeholders": { "Message": { "type": "String" } } },
   "ShRunAsRoot": "Run this script as root, for example with sudo.",

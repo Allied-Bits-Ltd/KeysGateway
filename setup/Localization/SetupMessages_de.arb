@@ -101,6 +101,7 @@
   "WinHelperLinkRefused": "{Path} ist eine Verknüpfung (Junction oder symbolischer Link). KeysGateway-Ordner dürfen keine Verknüpfungen enthalten. Entfernen Sie sie und starten Sie das Setup erneut.",
   "WinHelperDataDirNotEmpty": "Das Datenverzeichnis {Path} ist nicht leer und enthält keine KeysGateway-Datenbank. Wählen Sie einen leeren oder neuen Ordner.",
   "WinHelperPurgeRefused": "{Path} enthält eine Verknüpfung und wurde nicht gelöscht. Löschen Sie den Ordner selbst.",
+  "WinHelperUnsafeParent": "Der Ordner {Path} ist nicht sicher: Andere Benutzer können seinen übergeordneten Ordner {Parent} umbenennen oder ändern und ihn so ersetzen. Verwenden Sie den Standardort, oder erlauben Sie nur Administratoren, {Parent} zu ändern.",
   "WinHelperFailed": "Fehler: {Message}",
   "ShRunAsRoot": "Führen Sie dieses Skript als root aus, zum Beispiel mit sudo.",
   "ShUsage": "Aufruf: {Script} [--language <Code>]",

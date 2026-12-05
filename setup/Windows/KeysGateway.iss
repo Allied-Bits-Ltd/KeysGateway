@@ -598,9 +598,13 @@ begin
   if not DirExists(Path) then
     Exit;
   if FindFirst(AddBackslash(Path) + '*.db', FindRec) then
-  begin
+  try
+    repeat
+      if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        Exit;
+    until not FindNext(FindRec);
+  finally
     FindClose(FindRec);
-    Exit;
   end;
   if FindFirst(AddBackslash(Path) + '*', FindRec) then
   try

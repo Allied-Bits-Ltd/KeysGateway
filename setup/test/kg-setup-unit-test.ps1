@@ -133,10 +133,78 @@ try {
     $message = ''
     try { Set-KgDirectoryAcl -Path (Join-Path $planted 'junction') -Rules $rules } catch { $message = $_.Exception.Message }
     Check 'permissions are not applied to a link' ($message -match 'link')
+    # (The parent exists: unelevated, a missing parent would be created readable only, see Get-KgAncestorSpec.)
+    New-Item -ItemType Directory -Path (Join-Path $work 'new') | Out-Null
     $newFolder = Join-Path $work 'new\protected'
     Set-KgDirectoryAcl -Path $newFolder -Rules $rules
     $problems = @(Test-KgDirectoryAcl -Path $newFolder -Rules $rules)
     Check 'a new folder is created with its protected ACL' ((Test-Path -LiteralPath $newFolder) -and $problems.Count -eq 0) ($problems -join '; ')
+
+    $ancestorSpec = @(Get-KgAncestorSpec | ForEach-Object { "$($_.Sid)=$($_.Rights)" })
+    Check 'missing parents are created with SYSTEM, Administrators full and Users read' (($ancestorSpec -join ';') -eq 'S-1-5-18=FullControl;S-1-5-32-544=FullControl;S-1-5-32-545=ReadAndExecute')
+
+    # Dangling junction (target deleted): found from the item's own attributes.
+    $gone = Join-Path $work 'gone-target'
+    New-Item -ItemType Directory -Path $gone | Out-Null
+    $dangling = Join-Path $work 'dangling'
+    & cmd.exe /c mklink /J $dangling $gone | Out-Null
+    Remove-Item -LiteralPath $gone -Force
+    $items = @(Get-KgUntrustedItems $dangling $null)
+    Check 'a dangling junction is reported as a link' ($items.Count -eq 1 -and $items[0].Reason -eq 'link')
+    $message = ''
+    try { Set-KgDirectoryAcl -Path $dangling -Rules $rules } catch { $message = $_.Exception.Message }
+    Check 'permissions are not applied through a dangling junction (and its target is not created)' ($message -match 'link' -and -not (Test-Path -LiteralPath $gone))
+    & cmd.exe /c rmdir $dangling
+
+    # A folder that cannot be listed counts as untrusted.
+    $closed = Join-Path $work 'closed'
+    New-Item -ItemType Directory -Path (Join-Path $closed 'inner') -Force | Out-Null
+    Set-KgDirectoryAcl -Path $closed -Rules @([pscustomobject]@{ Sid = 'S-1-5-18'; Rights = 'FullControl' })
+    $items = @(Get-KgUntrustedItems $closed @('S-1-5-18', 'S-1-5-32-544', $me))
+    Check 'a folder that cannot be listed is reported as unreadable' ($items.Count -eq 1 -and $items[0].Reason -eq 'unreadable') (($items | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
+    & icacls.exe $closed /reset | Out-Null
+
+    # Parents of a custom installation or data folder.
+    $anc = Join-Path $work 'anc'
+    $mid = Join-Path $anc 'mid'
+    New-Item -ItemType Directory -Path $mid -Force | Out-Null
+    Set-KgDirectoryAcl -Path $anc -Rules $rules
+    $ancTarget = Join-Path $mid 'target'
+    $trustedMe = @('S-1-5-18', 'S-1-5-32-544', $me)
+    $problems = @(Get-KgAncestorProblems -Path $ancTarget -TrustedSids $trustedMe -Below $work)
+    Check 'parents owned by and writable only by trusted accounts pass' ($problems.Count -eq 0) (($problems | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
+    $problems = @(Get-KgAncestorProblems -Path (Join-Path $mid 'missing1\missing2\target') -TrustedSids $trustedMe -Below $work)
+    Check 'missing parents are not problems' ($problems.Count -eq 0)
+    $problems = @(Get-KgAncestorProblems -Path $ancTarget -TrustedSids @('S-1-5-18', 'S-1-5-32-544') -Below $work)
+    Check 'a parent owned by a non-administrator is refused' (@($problems | Where-Object { $_.Reason -like 'owner *' }).Count -ge 1)
+    Set-KgDirectoryAcl -Path $mid -Rules ($rules + @([pscustomobject]@{ Sid = 'S-1-5-32-545'; Rights = 'Modify' }))
+    $problems = @(Get-KgAncestorProblems -Path $ancTarget -TrustedSids $trustedMe -Below $work)
+    Check 'a parent that Users may modify (rename) is refused' (@($problems | Where-Object { $_.Path -eq $mid -and $_.Reason -like 'rights S-1-5-32-545*' }).Count -eq 1) (($problems | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
+    Set-KgDirectoryAcl -Path $mid -Rules ($rules + @([pscustomobject]@{ Sid = 'S-1-5-32-545'; Rights = 'ReadAndExecute' }))
+    $problems = @(Get-KgAncestorProblems -Path $ancTarget -TrustedSids $trustedMe -Below $work)
+    Check 'a parent that Users may only read passes' ($problems.Count -eq 0)
+    $standard = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $problems = @(Get-KgAncestorProblems -Path (Join-Path $env:ProgramFiles 'KeysGateway') -TrustedSids $standard)
+    Check 'the default installation folder passes (Program Files)' ($problems.Count -eq 0) (($problems | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
+    $problems = @(Get-KgAncestorProblems -Path (Join-Path $env:ProgramData 'KeysGateway') -TrustedSids $standard)
+    Check 'ProgramData lets Users create folders (why ProgramData\KeysGateway relies on the planted-folder checks instead)' ($problems.Count -ge 1)
+
+    # Overlap of the installation folder with the other folders.
+    $savedDirs = @($InstallDir, $ConfigDir, $DataDir, $LogDir)
+    $ConfigDir = Join-Path $env:ProgramData 'KeysGateway\config'; $LogDir = Join-Path $env:ProgramData 'KeysGateway\logs'
+    $InstallDir = 'D:\KG'; $DataDir = 'D:\KG\data'
+    Check 'a data folder inside the installation folder is refused' (-not (Test-KgFolders))
+    $InstallDir = 'D:\KG\app'; $DataDir = 'D:\KG'
+    Check 'an installation folder inside the data folder is refused' (-not (Test-KgFolders))
+    $InstallDir = Join-Path $env:ProgramData 'KeysGateway\config\app'; $DataDir = 'D:\KGdata'
+    Check 'an installation folder inside the configuration folder is refused' (-not (Test-KgFolders))
+
+    # setup.log: only into a log folder owned by an administrator.
+    $LogDir = Join-Path $work 'userlogs'
+    New-Item -ItemType Directory -Path $LogDir | Out-Null
+    Open-KgLogFile
+    Check 'setup.log is not opened in a folder owned by a non-administrator' ($null -eq $script:LogFile -and -not (Test-Path -LiteralPath (Join-Path $LogDir 'setup.log')))
+    $InstallDir, $ConfigDir, $DataDir, $LogDir = $savedDirs
 
     # Data folder of a fresh installation.
     $dataTest = Join-Path $work 'datatest'
@@ -214,7 +282,8 @@ try {
         $bytes = [System.IO.File]::ReadAllBytes($messages)
         Check 'Stop without a service: exit 0, ServiceNotInstalled' ($code -eq 0 -and ([System.IO.File]::ReadAllText($messages)).Trim() -eq 'ServiceNotInstalled')
         Check 'the message file is UTF-8 with a BOM' ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-        Check 'setup.log is written' ((Get-Content -LiteralPath (Join-Path $logDir 'setup.log') -Raw) -match 'kg-setup Stop finished with exit code 0')
+        # Unelevated, the folder is owned by the current user, not an administrator: setup.log must not be written there.
+        Check 'setup.log is not written into a log folder owned by a non-administrator' (-not (Test-Path -LiteralPath (Join-Path $logDir 'setup.log')))
         Check 'the init arguments file is deleted' (-not (Test-Path -LiteralPath $argsFile))
     }
     else {

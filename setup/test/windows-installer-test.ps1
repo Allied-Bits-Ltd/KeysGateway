@@ -339,6 +339,7 @@ try {
     $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
     Check 'planted junction: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
     Check 'planted junction: the ACL of the link target is unchanged' ((Get-Acl -LiteralPath $elsewhere).Sddl -eq $aclBefore)
+    Check 'planted junction: nothing was written into the link target (no setup.log)' (@(Get-ChildItem -LiteralPath $elsewhere -Force).Count -eq 0)
     Test-NothingInstalled 'planted junction'
     Remove-TestFolder $root
 
@@ -348,6 +349,15 @@ try {
     $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
     Check 'non-empty data directory: setup refuses (non-zero exit code)' ($code -ne 0) "exit $code"
     Test-NothingInstalled 'non-empty data directory'
+    Remove-TestFolder $root
+    Write-Host 'Scenario 0d: a custom data directory below a parent that other users may rename'
+    $weakParent = Join-Path $env:SystemDrive ('kg-weak-parent-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $weakParent | Out-Null   # inherits the drive root's ACL (Authenticated Users: modify)
+    $code = Invoke-Installer $setupN @("/DIR=`"$appDir`"", "/DATADIR=`"$weakParent\data`"", "/CONFIG=`"$validConfig`"")
+    Check 'weak parent: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Test-NothingInstalled 'weak parent'
+    Check 'weak parent: the data folder was not created' (-not (Test-Path -LiteralPath (Join-Path $weakParent 'data')))
+    Remove-TestFolder $weakParent
     Remove-TestFolder $root
     # Exit code 11 (configuring failed after the files were copied) has no reliable trigger in this test: the folder
     # checks that could fail already run (and refuse) before any file is copied.

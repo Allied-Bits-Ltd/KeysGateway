@@ -102,8 +102,15 @@ read) and the configuration, log and data folders. On a first installation it re
 already exist and contain links (junctions, symbolic links) or items owned by anyone other than SYSTEM, Administrators,
 TrustedInstaller or the service, because any local user can create folders below ProgramData or a drive root. The
 data folder must not exist, be empty, or hold a database kept from an earlier installation; user profiles, the
-Windows folder, Program Files and ProgramData folders other than `ProgramData\KeysGateway` are refused. Purging never
-follows a link.
+Windows folder, Program Files and ProgramData folders other than `ProgramData\KeysGateway` are refused. After locking
+the folders the helper checks them again, so nothing planted between check and lock survives. For a custom
+installation or data folder, every existing parent below the drive root must be owned by SYSTEM, Administrators or
+TrustedInstaller and must not let anybody else delete, rename, write into, re-permission or take it over (otherwise
+that user could rename the parent away and put their own folder in its place); missing parents are created with
+SYSTEM and Administrators full control and Users read. A folder directly below `C:\` that an administrator created
+usually fails this check (it inherits the drive root's "Authenticated Users: modify"); use the defaults or remove that
+permission. setup.log is written only into a log folder that is not a link and is owned by an administrator. Purging
+never follows a link.
 
 Upgrade and repair: they keep the configuration, the pepper, the data and the start type, but reset the service
 account (`NT SERVICE\KeysGateway`), the service SID type, the failure actions and the folder ACLs to the values above;
