@@ -56,7 +56,7 @@ package; the build fails if one is.
 
 | What | How | Key |
 |---|---|---|
-| Windows programs, `setup.exe` and the uninstaller | Authenticode, through `setup/sign.ps1`, which calls a command you provide (`KEYSGATEWAY_SIGN_PE_CMD`, default `C:\Tools\sign_pe.cmd`) once per file | a code-signing certificate, usually on a hardware token |
+| Windows programs, `setup.exe` and the uninstaller | Authenticode, through `setup/sign.ps1`, which calls a command you provide (`KEYSGATEWAY_SIGN_PE_CMD`, default `C:\Tools\sign_pe.cmd`; a variable that names a missing file is an error) once per file | a code-signing certificate, usually on a hardware token |
 | Linux `.rpm` | signed in place | the OpenPGP release key |
 | Linux `.deb`, the installer bundle, `SHA256SUMS` | a detached `.asc` signature next to each file | the OpenPGP release key |
 

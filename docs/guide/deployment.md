@@ -9,7 +9,7 @@ The commands are described in the [Command-line reference](cli.md).
 | Method | Platform | What you get | Read |
 |---|---|---|---|
 | Windows installer | Windows 10 1809 / Server 2019 or later, x64 and arm64 | the service, folders with restricted ACLs, a firewall rule, a starter configuration and a token pepper | [Installation](installation.md#windows-installer) |
-| Linux packages and `install.sh` | Debian 12+, Ubuntu 22.04+, RHEL, AlmaLinux and Rocky 9+, x64 and arm64 (systemd 248 or later) | the `keysgateway.service` unit, the `keysgateway` user, directories, a starter configuration and a token pepper | [Installation](installation.md#linux-packages) |
+| Linux packages and `install.sh` | Debian 12+, Ubuntu 22.04+, RHEL, AlmaLinux and Rocky 9+, x64 and arm64 (systemd 248 or later; `install.sh` checks it, the packages do not) | the `keysgateway.service` unit, the `keysgateway` user, directories, a starter configuration and a token pepper | [Installation](installation.md#linux-packages) |
 | XCOPY package | Windows and Linux, x64 and arm64 | one self-contained folder; nothing is registered; run it from a console or make it a service yourself | [Installation](installation.md#xcopy-package) |
 | Container image | any Linux container engine | a read-only image you configure by mounting files | [Container image](#container-image) |
 | Manual | anywhere you can publish .NET | you build and place everything | the sections below |
@@ -259,7 +259,7 @@ secrets once.
 
 ```sh
 KeysGateway.Server pepper create                          # prints it
-KeysGateway.Server pepper create --out <path-to-pepper>   # writes it to a new owner-only file, prints nothing secret
+KeysGateway.Server pepper create --out <path-to-pepper>   # writes a new file (owner-only on Linux), prints nothing secret
 ```
 
 Store the output in your secret store, and give it to the server as a file or an environment variable. A file is

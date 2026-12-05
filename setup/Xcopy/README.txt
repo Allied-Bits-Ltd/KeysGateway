@@ -8,19 +8,31 @@ neither (only config\appsettings.example.json is replaced); data and logs are em
 
 Get started
 -----------
-1. Create the configuration. The package has an empty data folder (SQLite databases and backups) and an empty logs
-   folder; the server does not create them. Restrict access to data to the account that runs the server, because it
-   holds key material (on Linux, chmod 700 data). Pick a folder for the certificates and the token pepper, for example
-   config/certs and config/secrets. For a first trial with throw-away data (the Development backend), run:
+1. Create the token pepper and the configuration. The package has an empty data folder (SQLite databases and
+   backups) and an empty logs folder; the server does not create them. Restrict access to data to the account that
+   runs the server, because it holds key material (on Linux, chmod 700 data). Put the certificates into config/certs
+   and the token pepper into config/secrets.
 
+   Two kinds of paths, two starting points:
+   - --out (of pepper create and config init) is a path for the command: relative to the current directory.
+   - The paths written into the configuration (--data-dir, --server-cert, --server-key, --client-ca, --pepper-file,
+     --log-file) are written as they are, and the server resolves them against the config folder (its content root).
+   So run the commands from the package folder, give --out with config/ in front, and the other paths relative to
+   config/ (or absolute). For a first trial with throw-away data (the Development backend):
+
+     KeysGateway.Server pepper create --out config/secrets/token-pepper
      KeysGateway.Server config init --out config/appsettings.json --backend development --data-dir ../data
-         --acknowledge-single-copy --server-cert <server.pem> --server-key <server-key.pem> --client-ca <client-ca.pem>
-         --pepper-file <token-pepper-file>
+         --acknowledge-single-copy --server-cert certs/server.pem --server-key certs/server-key.pem
+         --client-ca certs/client-ca.pem --pepper-file secrets/token-pepper
 
-   "KeysGateway.Server config help" lists all options and the other backends. Create the token pepper file first with
-   "KeysGateway.Server pepper create --out <file>". config\appsettings.example.json shows every setting.
-   Relative paths in the configuration are resolved against the config folder, so ../data is the data folder of the
-   package. Use absolute paths to keep the data outside the package folder.
+   ../data is the data folder of the package; use absolute paths to keep the data outside the package folder.
+   "KeysGateway.Server config help" lists all options and the other backends; config/appsettings.example.json shows
+   every setting.
+
+   The token pepper protects every token and KMIP credential. On Linux and other Unix systems, pepper create writes
+   it readable by its owner only. On Windows the file inherits the permissions of its folder: restrict config\secrets
+   to the account that runs the server and the administrators, for example (in cmd.exe):
+     icacls config\secrets /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
 
 2. Check it:    run config validate with the configuration folder as the content root:
                   KeysGateway.Server config validate --contentRoot config

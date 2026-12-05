@@ -49,7 +49,7 @@ Version 1.0.0, not yet released.
 | Container image | Smoke-tested with pg_tde |
 | XCOPY packages | Built and tested for Windows and Linux (x64, arm64); run on Windows and in a Linux container |
 | Windows installer | Built; the helper script's unit tests pass. The test that installs the real service has not been run yet |
-| Linux packages (`.deb`, `.rpm`) and `install.sh` | Built; tested in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9. `LoadCredential=` on a real systemd host is not verified yet |
+| Linux packages (`.deb`, `.rpm`) and `install.sh` | Built; tested in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9. They need systemd 248 or later: `install.sh` checks it, the packages installed directly do not. `LoadCredential=` on a real systemd host is not verified yet |
 | Package signing | Authenticode for Windows files; the OpenPGP release key for Linux packages and checksums is not generated yet |
 
 What is not supported is listed in [Limitations](docs/guide/limitations.md).

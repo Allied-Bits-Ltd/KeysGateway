@@ -55,17 +55,30 @@ Steps:
 
 1. Unpack the package. On Linux, `tar -xzf` keeps the permissions (directories and programs 0755, other files 0644,
    owner root). Restrict `data/` to the account that runs the server, because it holds key material (`chmod 700 data`).
-2. Create the token pepper, then the configuration. Relative paths in the configuration resolve against `config/`, so
-   `../data` is the package's data folder:
+2. Create the token pepper, then the configuration. Put the certificates into `config/certs`. Mind the two starting
+   points of relative paths:
+
+   - `--out` (of `pepper create` and `config init`) is a path for the command: relative to the **current directory**.
+   - The paths that `config init` writes into the configuration (`--data-dir`, `--server-cert`, `--server-key`,
+     `--client-ca`, `--pepper-file`, `--log-file`) are written as they are, and the server resolves them against its
+     content root, the **`config/` folder**. `config init` prints a note when one of them is relative.
+
+   So run the commands from the package folder, give `--out` with `config/` in front, and the other paths relative to
+   `config/` (or absolute). `../data` is the package's data folder:
 
    ```text
    KeysGateway.Server pepper create --out config/secrets/token-pepper
    KeysGateway.Server config init --out config/appsettings.json --backend development --data-dir ../data \
-     --acknowledge-single-copy --server-cert <server.pem> --server-key <server-key.pem> --client-ca <client-ca.pem> \
-     --pepper-file config/secrets/token-pepper
+     --acknowledge-single-copy --server-cert certs/server.pem --server-key certs/server-key.pem \
+     --client-ca certs/client-ca.pem --pepper-file secrets/token-pepper
    ```
 
    `config help` lists the options and the other backends. See [config init](cli.md#config-init).
+
+   On Linux and other Unix systems `pepper create` writes the pepper readable by its owner only. On Windows the file
+   inherits the permissions of its folder: restrict `config\secrets` to the account that runs the server and the
+   administrators, for example `icacls config\secrets /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+   (in `cmd.exe`).
 3. Check it: `KeysGateway.Server config validate --contentRoot config` ([config validate](cli.md#config-validate)).
 4. Start it with `run.cmd` or `./run.sh`. Stop it with Ctrl+C. With the Development backend, set the environment
    variable named in the configuration (`KEYSGATEWAY_DEVELOPMENT_KEY`) to a base64 key of exactly 32 bytes first. That
@@ -130,7 +143,10 @@ With the Development backend, the installer generates a development key and give
 - use this backend for trials with throw-away data only; the gateway refuses it in Production mode;
 - the installer page says so, and nobody should keep production keys in such an installation;
 - if the service is deleted by hand and a repair creates it again, the repair generates a new development key, so
-  data from the earlier evaluation no longer opens.
+  data from the earlier evaluation no longer opens;
+- uninstalling deletes the service, and the development key with it. The data directory is kept, but a later
+  installation generates a new key and cannot open that data. The uninstaller says so (and `setup.log` records it,
+  without the key).
 
 The token pepper is never given this way: it is a file.
 
@@ -146,7 +162,7 @@ KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /
 | `/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART` | Inno Setup's: no windows, no message boxes, no restart |
 | `/LANG=<code>` | the language of the installer (`en` or `de`); see [Localization](localization.md#installer-translations) |
 | `/LOG=<file>` | Inno Setup's own log |
-| `/DIR=<folder>` | the program folder |
+| `/DIR=<folder>` | the program folder. On a first installation it must not exist, be empty, or hold an earlier installation (`KeysGateway.Server.exe`); see [Folder safety](#folder-safety) |
 | `/DATADIR=<folder>` | the data folder (default `C:\ProgramData\KeysGateway\data`) |
 | `/CONFIG=<file>` | an `appsettings.json` to install |
 | `/PEPPERFILE=<file>` | a token pepper file to install |
@@ -184,6 +200,10 @@ it copies a file:
 - On a first installation it refuses (exit code 7) a folder that already exists and contains links (junctions,
   symbolic links) or items owned by anyone other than SYSTEM, Administrators, TrustedInstaller or the service. It checks
   again after it has locked the folders.
+- On a first installation the program folder must not exist, be empty, or hold `KeysGateway.Server.exe` from an earlier
+  installation; any other folder (for example `C:\Tools`) is refused (exit code 7), because setup would replace its
+  permissions. An upgrade or repair deletes the old program files (`*.dll`, `*.json`, `*.md`, the programs) only in a
+  folder that holds `KeysGateway.Server.exe`.
 - The data folder must not exist, be empty, or hold databases from an earlier installation. User profiles, the Windows
   folder, Program Files and other ProgramData folders are refused.
 - For a custom program or data folder, every existing parent below the drive root must belong to SYSTEM, Administrators
@@ -197,7 +217,7 @@ it copies a file:
 |---|---|
 | Upgrade (run a newer setup) | stops the service, replaces the programs, keeps the configuration, pepper, data and start type, and starts the service again only if it was running |
 | Repair (run the same setup again) | the same, and re-creates a service that was deleted by hand (stopped) |
-| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent). It never deletes the data directory |
+| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent). It never deletes the data directory. With an evaluation configuration (Development backend), the development key is deleted with the service, so a later installation cannot open the kept data; the uninstaller says so ([Evaluation mode](#evaluation-mode)) |
 
 An upgrade or repair **resets** the service account (`NT SERVICE\KeysGateway`), the service SID type, the failure
 actions and the folder ACLs to the values above. Changes an administrator made to those are lost; the configuration is
@@ -296,12 +316,29 @@ the configuration also go to the journal as `keysgateway-install`.
 
 ### The keysgateway command
 
-`/usr/bin/keysgateway` runs `KeysGateway.Server` with `--contentRoot /etc/keysgateway`. Run by root, the commands that
-open the data (`config validate`, `admin ...`) run as the service user through `systemd-run`, with the pepper given as
-a credential, so the files they create belong to the service. Without systemd they are refused for root: run them as the
-`keysgateway` user. `token create` and `kmip-credential create` run as root use `--pepper-file
-/etc/keysgateway/secrets/token-pepper` when you name no pepper. `pepper create`, `config init` and `config help` pass
-through unchanged.
+`/usr/bin/keysgateway` runs `KeysGateway.Server` with `--contentRoot /etc/keysgateway`. Run by root, `admin ...` (which
+opens the data) and `config validate` (offline, but it should check what the service user can read) run as the service
+user through `systemd-run`, with the pepper given as a credential, so the files they create belong to the service.
+Without systemd they are refused for root: run them as the `keysgateway` user. `token create` and `kmip-credential
+create` run as root use `--pepper-file /etc/keysgateway/secrets/token-pepper` when you name no pepper. `pepper create`,
+`config init` and `config help` pass through unchanged, except that a configuration root writes with `config init` into
+`/etc/keysgateway` (also with `--force`) is given to the service group (`root:keysgateway` 0640), as `install.sh` does.
+A pepper written by `pepper create` stays root 0600: systemd reads it for the service.
+
+### Installing the package without install.sh
+
+The recommended way is `install.sh`. When you install the package directly (`apt install ./keysgateway_*.deb`,
+`dnf install ./keysgateway-*.rpm`), the service is enabled but not started, and the package prints these steps:
+
+```sh
+sudo keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper
+sudo keysgateway config init --out /etc/keysgateway/appsettings.json ...   # options: keysgateway config help
+sudo keysgateway config validate
+sudo systemctl start keysgateway
+```
+
+The packages do not check the systemd version (`install.sh` does). With the Development backend, give the service its
+key yourself (`install.sh` writes `/etc/keysgateway/secrets/development.env` and a drop-in for it).
 
 The `systemd-run` unit gets the development key of an evaluation configuration, but not the rest of the service's
 environment. Do not keep cloud credentials only in `Environment=` lines of a drop-in: use the machine's identity (an EC2
@@ -321,4 +358,5 @@ directory**: the script prints where it is. Without `--silent` it asks first, an
 configuration. You can also remove the package directly
 (`apt remove`, `dnf remove`); the effect on the configuration and data is the same.
 
-Exit codes: 0 removed (also when it was not installed), 1 failure, 2 usage error.
+`uninstall.sh` needs bash 4 or later and root. Exit codes: 0 removed (also when it was not installed), 1 failure, 2
+usage error.

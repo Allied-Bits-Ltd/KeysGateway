@@ -6,7 +6,7 @@ entry point is `dotnet /app/KeysGateway.Server.dll`, so the same arguments follo
 | Command | Purpose |
 |---|---|
 | `KeysGateway.Server` | run the gateway |
-| `KeysGateway.Server pepper create [--out <file>]` | create a random token pepper, printed or written to a new owner-only file |
+| `KeysGateway.Server pepper create [--out <file>]` | create a random token pepper, printed or written to a new file (owner-only on Linux and Unix; on Windows it inherits the ACL of its folder) |
 | `KeysGateway.Server token create` | create a Vault token and its hash |
 | `KeysGateway.Server kmip-credential create <username>` | create a password and hash for a KMIP header credential |
 | `KeysGateway.Server config init --out <file> ...` | write a starter configuration from non-secret inputs |
@@ -94,6 +94,9 @@ credential hash depends on it: a new pepper means new hashes for every token and
 | 0 | pepper created |
 | 2 | with `--out`: the file exists, cannot be written, or the option has no value; nothing is written over an existing file |
 
+`pepper`, `token` and `kmip-credential` without `create` (or `kmip-credential create` without a username) print the
+usage of the command and exit with 2; they never start the gateway.
+
 ## token create
 
 ```text
@@ -146,8 +149,7 @@ and password. See [clients.md](clients.md#username-and-password-header-credentia
 | Exit code | Meaning |
 |---|---|
 | 0 | credential created |
-| 2 | the pepper variable is not set, not valid base64, or shorter than 32 bytes; nothing is printed on standard output |
-| 2 | the pepper variable is not set: `Set <variable> to the base64 pepper first (see 'pepper create').` |
+| 2 | no username; the pepper variable is not set (`Set <variable> to the base64 pepper first (see 'pepper create').`), not valid base64, or shorter than 32 bytes; nothing is printed on standard output |
 | 2 | with `--pepper-file`: the file cannot be read, is empty, is not valid base64, or holds fewer than 32 bytes |
 
 ## config init
@@ -188,7 +190,8 @@ overwritten unless you give `--force`, which replaces it atomically. Installers 
 Paths are written exactly as you give them. A relative path is not made absolute: the server resolves it against the
 content root when it reads the file (see [Configuration and environment](#configuration-and-environment)), so
 `--data-dir ../data` in `config/appsettings.json` means the `data` folder next to `config`. An absolute path, a UNC path
-or `~` is written unchanged. A setting that is left out (for example `--server-cert`) is simply missing from the file,
+or `~` is written unchanged. When one of the path options is relative, the command prints a note naming the options and
+the folder they resolve against, because `--out` itself is relative to the current directory. A setting that is left out (for example `--server-cert`) is simply missing from the file,
 and `config validate` reports it. The `development` backend needs the environment variable `KEYSGATEWAY_DEVELOPMENT_KEY` (a base64 key of 32 random
 bytes) when the gateway starts; the command says so, and `config validate` reports its absence as the server does.
 

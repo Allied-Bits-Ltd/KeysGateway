@@ -81,7 +81,10 @@ configuration and starts the service only when it is valid. Each step is logged 
 `C:\ProgramData\KeysGateway\logs\setup.log`. An upgrade or repair (same `AppId` installed) skips the configuration
 pages, keeps the configuration, the pepper and the start type, and starts the service again only if it was running.
 For the Development (evaluation) backend the installer generates the development key into the service's registry
-`Environment` value, which local users can read; the page warns that it is not for production keys.
+`Environment` value, which local users can read; the page warns that it is not for production keys. Uninstalling
+deletes the service and with it that key, while the data directory is kept: a later installation generates a new key
+and cannot open the evaluation data. `kg-setup.ps1 -Action Remove` logs this (never the key) and returns the message
+`DevelopmentKeyRemoved`, which the uninstaller shows.
 
 Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /DIR=<folder> /DATADIR=<folder>
 /CONFIG=<appsettings.json> /PEPPERFILE=<file> /NOFIREWALL /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
@@ -101,7 +104,11 @@ Folder safety: before any file is copied, the helper (a copy run from setup's te
 installation folder) protects the installation folder (SYSTEM and Administrators full control, Users and the service
 read) and the configuration, log and data folders. On a first installation it refuses (exit code 7) folders that
 already exist and contain links (junctions, symbolic links) or items owned by anyone other than SYSTEM, Administrators,
-TrustedInstaller or the service, because any local user can create folders below ProgramData or a drive root. The
+TrustedInstaller or the service, because any local user can create folders below ProgramData or a drive root. On a
+first installation the installation folder must not exist, be empty, or hold `KeysGateway.Server.exe` (an earlier
+installation); any other folder (for example `/DIR=C:\Tools`) is refused with the message `InstallDirNotEmpty` (exit
+code 7) before its ACL is touched. `[InstallDelete]` (the old `*.dll`, `*.json`, `*.md` and programs) runs only on an
+upgrade or repair, and only when the folder holds `KeysGateway.Server.exe`. The
 data folder must not exist, be empty, or hold a database kept from an earlier installation; user profiles, the
 Windows folder, Program Files and ProgramData folders other than `ProgramData\KeysGateway` are refused. After locking
 the folders the helper checks them again, so nothing planted between check and lock survives. For a custom
@@ -126,7 +133,8 @@ becomes a tilde: `1.2.0-rc.1` gives `1.2.0~rc.1`, so that a pre-release sorts be
 libstdc++, libgcc, OpenSSL 3 or 1.1 and zlib (deb `Depends: libc6, libgcc-s1, libstdc++6, libssl3t64 | libssl3 |
 libssl1.1, zlib1g`; rpm `Requires: glibc, libgcc, libstdc++, openssl-libs, zlib` and `Requires(pre): shadow-utils`, no
 automatic dependencies; RHEL-family names, SUSE is not supported) and systemd 248 or later (`LoadCredential=` with
-`%d`): for example Debian 12, Ubuntu 22.04, RHEL 9 or later.
+`%d`): for example Debian 12, Ubuntu 22.04, RHEL 9 or later. `install.sh` checks the systemd version (exit code 1 when
+it is older); the packages themselves do not, so installed directly on an older systemd the unit fails to start.
 
 | Path | Contents |
 | --- | --- |
@@ -139,7 +147,10 @@ automatic dependencies; RHEL-family names, SUSE is not supported) and systemd 24
 The maintainer scripts create the system user and group `keysgateway` and the directories `/etc/keysgateway`
 (root:keysgateway 0750), `/etc/keysgateway/secrets` (root 0700), `/etc/keysgateway/certs` (root:keysgateway 0750)
 and `/var/lib/keysgateway` (keysgateway 0700); on a first installation they also correct the owner and mode of
-existing ones. A first installation enables the service but does not start it (there is no configuration yet); an
+existing ones. A first installation enables the service but does not start it (there is no configuration yet) and
+prints the manual steps (`keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper`, `keysgateway config
+init --out /etc/keysgateway/appsettings.json ...`, `keysgateway config validate`, `systemctl start keysgateway`) with
+`install.sh` as the recommended way; an
 upgrade restarts it only if it is running (`try-restart`), so a stopped or disabled service stays so; removal stops and
 disables it. Nothing under `/etc/keysgateway` or `/var/lib/keysgateway` belongs to the package: upgrades never touch
 them and removal or purge keeps them (and prints where they are), as well as the user and the data-directory drop-in
@@ -154,8 +165,8 @@ below 1024; `RestrictAddressFamilies=` allows only AF_INET, AF_INET6 and AF_UNIX
 AF_NETLINK; the package tests check it).
 
 `keysgateway` adds `--contentRoot /etc/keysgateway` (after the user's arguments, because the server recognizes a
-command by its first words). The commands that open the data (`config validate`, `admin ...` and the server itself),
-run by root, run as the service user through `systemd-run --wait --collect` (`--pty` on a terminal, `--pipe`
+command by its first words). The server itself and `admin ...` (which open the data) and `config validate` (offline,
+but it must check what the service user can read), run by root, run as the service user through `systemd-run --wait --collect` (`--pty` on a terminal, `--pipe`
 otherwise; the exit code is passed through) with `User=keysgateway`, `UMask=0077`, working directory
 `/var/lib/keysgateway` and, when it exists, the token pepper as the credential `token-pepper` (both pepper settings
 point at it), so that files they create belong to the service. Without systemd they are refused for root (run them as
@@ -170,7 +181,10 @@ configuration (Azure client certificate). Variables that exist only in a drop-in
 `systemd-run --wait --pipe -p User=keysgateway -p EnvironmentFile=<file> /opt/keysgateway/KeysGateway.Server <command>
 --contentRoot /etc/keysgateway`. Run by another user, these commands run as that user without the pepper. `token
 create` and `kmip-credential create <user>` run as root get `--pepper-file /etc/keysgateway/secrets/token-pepper`
-when no pepper is named; `pepper create`, `config init` and `config help` are passed through unchanged.
+when no pepper is named; `pepper create`, `config init` and `config help` are passed through unchanged, except that
+a configuration that root writes with `config init` into `/etc/keysgateway` (`--out`, also with `--force`) gets
+`root:keysgateway` 0640 afterwards (as `install.sh` gives it), so that the service can read it; a pepper written by
+`pepper create --out` stays root 0600, which is right for `LoadCredential=`.
 
 #### install.sh and uninstall.sh
 
@@ -277,7 +291,8 @@ a message and the build reports the Linux packages as UNSIGNED; with `-RequireSi
 ## Signing
 
 `setup/sign.ps1 -Files <paths> [-Require]` signs with a command that is not part of this repository. The command is
-named by the environment variable `KEYSGATEWAY_SIGN_PE_CMD` (default `C:\Tools\sign_pe.cmd`) and is called once per
+named by the environment variable `KEYSGATEWAY_SIGN_PE_CMD` (default `C:\Tools\sign_pe.cmd`; a variable that names a
+missing file is an error, while a missing default means no signing command) and is called once per
 file with the file path as its only argument; its output is discarded and only its exit code counts. Each file gets
 five attempts and counts as signed only when the signature is valid, the signer has `O=Allied Bits Ltd.` and there is
 a timestamp. The script never handles passwords. `KeysGateway*.dll` and `KeysGateway.Server.exe` in the Windows
@@ -311,7 +326,7 @@ neither the pepper nor the development key in the journal, in a process command 
 upgrade of a stopped and disabled service (kept so) and of a running one (restarted, configuration, pepper and data
 kept); a reinstallation of the same version in German and with a language that has no translation; uninstall with and
 without `--purge-config` and `dpkg --purge` / `rpm -e` (data kept); an invalid configuration (exit 10, errors in the
-journal); data-directory refusals (a space or `;`, a trailing slash, a link, a non-empty directory, another owner) and a custom data directory; a stale data-directory drop-in; a refused downgrade; an interactive installation through a terminal; and a missing libssl with
+journal); data-directory refusals (a space or `;`, a trailing slash, a link, a non-empty directory, another owner) and a custom data directory; a stale data-directory drop-in; a direct package installation configured with the `keysgateway` command (pepper root 0600, configuration `root:keysgateway` 0640, also with `--force` and a relative `--out`); a refused downgrade; an interactive installation through a terminal; and a missing libssl with
 `--no-deps` (the missing package is named). Docker containers create no credentials directory for `LoadCredential=`,
 so the test adds a drop-in that gives the service a copy of the pepper in a runtime directory instead; the checks that
 depend on it are marked `[container substitute]`, and `LoadCredential=` itself (and `keysgateway config validate` run

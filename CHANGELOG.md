@@ -31,9 +31,8 @@ The first release will be 1.0.0.
   translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
   stay English unless `Localization:LocalizeProtocolMessages` is on.
 - The token pepper can be read from a file (`Vault:TokenPepperFile`, `Kmip:CredentialPepperFile`) instead of an
-  environment variable; `pepper create --out <file>` writes a new owner-only file, and `token create` and
-  `kmip-credential create` accept `--pepper-file <file>`.
-
+  environment variable; `pepper create --out <file>` writes a new file (owner-only on Linux and Unix; on Windows it
+  inherits the ACL of its folder), and `token create` and `kmip-credential create` accept `--pepper-file <file>`.
 - Release packages, built by `setup/build.ps1` for `win-x64`, `win-arm64`, `linux-x64` and `linux-arm64`: self-contained
   XCOPY packages (`.zip`, `.tar.gz`) with `run.cmd` / `run.sh` launchers, and `SHA256SUMS`.
 - Windows installer (`setup.exe`, Inno Setup): installs the service `KeysGateway` under `NT SERVICE\KeysGateway`, restricts
@@ -42,7 +41,8 @@ The first release will be 1.0.0.
   `/NOFIREWALL`, `/NOSTART`, `/PURGECONFIG`, `/LANG`). Upgrade and repair keep the configuration and data;
   uninstalling never deletes the data directory.
 - Linux `.deb` and `.rpm` packages with a hardened systemd unit and a `keysgateway` command wrapper, and `install.sh` and
-  `uninstall.sh` for Debian, Ubuntu and RHEL-family distributions (systemd 248 or later).
+  `uninstall.sh` for Debian, Ubuntu and RHEL-family distributions (systemd 248 or later; `install.sh` checks it, the
+  packages do not).
 - Installer translations (English and German; the German texts await review by a native speaker).
 - Build documentation and the signing scripts: Authenticode for Windows files; detached OpenPGP signatures for the Linux
   packages and checksums (the release key is not generated yet).
