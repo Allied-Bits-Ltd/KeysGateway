@@ -275,7 +275,8 @@ on Windows, `/var/log/keysgateway-install.log` on Linux. See [Installation](inst
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| exit code 1 with "systemd" or "machine type" in the message | `install.sh` needs systemd 248 or later and a bundle that matches the machine (`x64` or `arm64`) | use a supported distribution and the matching bundle, or the XCOPY package |
+| exit code 1 with "systemd" or "machine type" in the message | `install.sh` needs a running systemd of version 248 or later (for `LoadCredential=`) and a bundle that matches the machine (`x64` or `arm64`) | use a supported distribution and the matching bundle, or the XCOPY package |
+| the unit fails to start after `apt install` or `dnf install` of the package alone | the packages do not check the systemd version; before 248 `LoadCredential=` with `%d` does not work | use a distribution with systemd 248 or later (`systemctl --version`) |
 | exit code 1, unsupported package manager | apt or dnf/yum is required (zypper is not supported) | use the XCOPY package |
 | exit code 1, checksum | the package does not match `SHA256SUMS` | download again, and [verify the download](security.md#verifying-a-download) |
 | exit code 1, a package is missing (with `--no-deps`) | the message names the missing package, for example OpenSSL 3 | install it, or run without `--no-deps` |

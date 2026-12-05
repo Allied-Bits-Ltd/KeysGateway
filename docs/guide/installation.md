@@ -207,7 +207,9 @@ not touched. A downgrade is not supported.
 
 The packages need systemd 248 or later (for `LoadCredential=`) and run on Ubuntu 22.04 or later, Debian 12 or later, and
 RHEL, AlmaLinux and Rocky Linux 9 or later. They depend on glibc, libstdc++, libgcc, OpenSSL and zlib, which the
-package manager installs. SUSE is not supported: use the XCOPY package.
+package manager installs. SUSE is not supported: use the XCOPY package. `install.sh` checks the systemd version and
+stops with exit code 1 when it is older than 248; the packages themselves do not check it, so installed directly
+(`apt install`, `dnf install`) on an older systemd, the unit fails to start.
 
 ### What they install
 
@@ -258,7 +260,7 @@ sudo ./install.sh
 | `--no-deps` | do not let the package manager fetch dependencies; a missing one is named |
 | `--upgrade` | refuse to run when KeysGateway is not installed; never ask questions |
 
-The script needs apt with dpkg (Debian, Ubuntu) or dnf or yum with rpm (RHEL and derivatives). It checks the package
+The script needs bash 4 or later, root, apt with dpkg (Debian, Ubuntu) or dnf or yum with rpm (RHEL and derivatives). It checks the package
 against `SHA256SUMS`, installs it with the package manager, and then:
 
 - **First installation** (no `/etc/keysgateway/appsettings.json`): it asks the same questions as the Windows installer
@@ -315,7 +317,8 @@ sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
 It stops and disables the service and removes the package. It keeps `/etc/keysgateway` (so a reinstallation finds its
 configuration), `/var/lib/keysgateway` and the system user. With `--purge-config` it also deletes `/etc/keysgateway`
 (configuration, certificates, token pepper) and the two drop-ins that `install.sh` wrote. **It never deletes the data
-directory**: the script prints where it is. Without `--silent` it asks first. You can also remove the package directly
+directory**: the script prints where it is. Without `--silent` it asks first, and when you did not give `--purge-config` it also asks whether to delete the
+configuration. You can also remove the package directly
 (`apt remove`, `dnf remove`); the effect on the configuration and data is the same.
 
 Exit codes: 0 removed (also when it was not installed), 1 failure, 2 usage error.

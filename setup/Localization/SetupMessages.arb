@@ -159,6 +159,8 @@
   "ShLogFileRefused": "The log file {Path} is a link or does not belong to root. Remove it and run the script again.",
   "@ShLogFileRefused": { "placeholders": { "Path": { "type": "String" } } },
   "ShNeedsSystemd": "KeysGateway needs systemd, which is not running on this system.",
+  "ShSystemdTooOld": "systemd {Version} is too old: the service needs systemd 248 or later (LoadCredential= with %d). Use a newer distribution, or the XCOPY package.",
+  "@ShSystemdTooOld": { "placeholders": { "Version": { "type": "String" } } },
   "ShNeedsTerminal": "The questions need a terminal. Run the script in a terminal, or use --silent (with --config for a configuration).",
   "ShUnsupportedArchitecture": "The machine type {Machine} is not supported (only x86_64 and aarch64).",
   "@ShUnsupportedArchitecture": { "placeholders": { "Machine": { "type": "String" } } },

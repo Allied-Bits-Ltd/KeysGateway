@@ -115,6 +115,7 @@
   "ShOptionIgnored": "{Option} wird ignoriert: Die vorhandene Konfiguration {Path} bleibt erhalten.",
   "ShLogFileRefused": "Die Protokolldatei {Path} ist ein Link oder gehört nicht root. Entfernen Sie sie und führen Sie das Skript erneut aus.",
   "ShNeedsSystemd": "KeysGateway benötigt systemd, das auf diesem System nicht läuft.",
+  "ShSystemdTooOld": "systemd {Version} ist zu alt: Der Dienst benötigt systemd 248 oder neuer (LoadCredential= mit %d). Verwenden Sie eine neuere Distribution oder das XCOPY-Paket.",
   "ShNeedsTerminal": "Die Fragen benötigen ein Terminal. Führen Sie das Skript in einem Terminal aus oder verwenden Sie --silent (mit --config für eine Konfiguration).",
   "ShUnsupportedArchitecture": "Der Maschinentyp {Machine} wird nicht unterstützt (nur x86_64 und aarch64).",
   "ShZypperUnsupported": "SUSE (zypper) wird von den Paketen nicht unterstützt. Verwenden Sie stattdessen das tar.gz-Paket (XCOPY).",

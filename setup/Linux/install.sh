@@ -166,6 +166,12 @@ if [ ! -d /run/systemd/system ] || ! command -v systemctl > /dev/null 2>&1; then
     warn ShNeedsSystemd
     exit 1
 fi
+# LoadCredential= with %d in the unit needs systemd 248; the first line of the output is "systemd NNN (...)".
+systemd_version=$(systemctl --version 2> /dev/null | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')
+if [ -n "$systemd_version" ] && [ "$systemd_version" -lt 248 ]; then
+    warn ShSystemdTooOld Version="$systemd_version"
+    exit 1
+fi
 
 machine=$(uname -m)
 case "$machine" in

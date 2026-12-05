@@ -70,6 +70,8 @@ The OpenPGP release key has not been generated yet. Its fingerprint will be publ
 
 ## Continuous integration
 
+The workflows have not run on GitHub yet.
+
 `.github/workflows/ci.yml` builds and tests on every push and pull request, including the translation test, the
 signing self-test and the XCOPY packages.
 
