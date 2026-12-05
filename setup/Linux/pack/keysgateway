@@ -3,13 +3,17 @@
 # installed service (/etc/keysgateway). The service itself is started by systemd (systemctl start keysgateway).
 #   keysgateway config validate | admin ... | token create | kmip-credential create ... | pepper create --out <file> | config init ...
 #
-# Commands that open the data (config validate, admin, the server itself), run by root, run as the service user
-# keysgateway through systemd-run, with the token pepper as a credential the way the service gets it, so that files
-# they create belong to the service; without systemd they are refused for root (run them as the keysgateway user).
+# The server itself, admin (both open the data) and config validate (offline, but it must check that the service user
+# can read the configuration, certificates and pepper), run by root, run as the service user keysgateway through
+# systemd-run, with the token pepper as a credential the way the service gets it, so that files they create belong to
+# the service; without systemd they are refused for root (run them as the keysgateway user).
 # They also get the development keys of an evaluation configuration (EnvironmentFile=, as the service gets them
 # through the drop-in that install.sh writes), but no other Environment= of the service's drop-ins.
 # Run by another user they run as that user, without the pepper. token create and kmip-credential create <user> get
 # the pepper file when root runs them and names no pepper; pepper create, config init and help are passed through.
+# A configuration that root writes with config init into /etc/keysgateway gets the owner and mode that install.sh
+# gives it (root:keysgateway 0640), so that the service can read it; a pepper that root writes with pepper create
+# stays root 0600 (systemd reads it for the service through LoadCredential=).
 set -eu
 
 server=/opt/keysgateway/KeysGateway.Server
@@ -47,10 +51,54 @@ run_data_command() {
         "$server" "$@" --contentRoot "$config"
 }
 
+# config_init_as_root <options after "config init">: runs config init; a configuration it writes into /etc/keysgateway
+# (--out, also with --force) gets root:keysgateway 0640, so that the service can read it.
+config_init_as_root() {
+    out=
+    expect=
+    for arg in "$@"; do
+        if [ -n "$expect" ]; then
+            if [ "$expect" = out ]; then
+                out=$arg
+            fi
+            expect=
+            continue
+        fi
+        case "$arg" in
+            # The flags of config init; every other option takes a value (config init rejects unknown ones).
+            --force | --acknowledge-single-copy | --no-kmip | --no-vault | --no-health) ;;
+            --out) expect=out ;;
+            *) expect=value ;;
+        esac
+    done
+    status=0
+    "$server" config init "$@" || status=$?
+    if [ "$status" -eq 0 ] && [ -n "$out" ]; then
+        case "$out" in
+            /*) ;;
+            *) out="$(pwd -P)/$out" ;;
+        esac
+        dir=$(cd "$(dirname "$out")" 2>/dev/null && pwd -P) || dir=
+        if [ "$dir" = "$config" ] && [ -f "$out" ] && [ ! -L "$out" ]; then
+            if chown root:keysgateway "$out" && chmod 0640 "$out"; then
+                echo "keysgateway: $out is readable by the service (owner root, group keysgateway, mode 0640)."
+            else
+                echo "keysgateway: warning: could not give $out to the group keysgateway; the service cannot read it" >&2
+                status=1
+            fi
+        fi
+    fi
+    exit "$status"
+}
+
 case "${1-}" in
     config)
         if [ "${2-}" = validate ]; then
             run_data_command "$@"
+        fi
+        if [ "${2-}" = init ] && [ "$(id -u)" -eq 0 ]; then
+            shift 2
+            config_init_as_root "$@"
         fi
         # config init and help take no host options and touch no data.
         exec "$server" "$@"

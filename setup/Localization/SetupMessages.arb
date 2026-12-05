@@ -267,7 +267,7 @@
   "ShYesNoDefaultYes": "[Y/n]",
   "ShYesNoDefaultNo": "[y/N]",
   "ShConfirmUninstall": "Remove KeysGateway?",
-  "ShPurgeQuestion": "Also delete the configuration in {Path} (including the token pepper and the certificates)? The data directory is never deleted.",
+  "ShPurgeQuestion": "Also delete the configuration in {Path} (including the token pepper, the certificates and the development key file of an evaluation configuration, without which its data cannot be opened)? The data directory is never deleted.",
   "@ShPurgeQuestion": { "placeholders": { "Path": { "type": "String" } } },
   "ShRemoved": "KeysGateway was removed.",
   "ShRemoveFailed": "KeysGateway could not be removed completely. See {LogFile}.",

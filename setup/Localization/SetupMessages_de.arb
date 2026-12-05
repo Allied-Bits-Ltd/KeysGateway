@@ -190,7 +190,7 @@
   "ShYesNoDefaultYes": "[J/n]",
   "ShYesNoDefaultNo": "[j/N]",
   "ShConfirmUninstall": "KeysGateway entfernen?",
-  "ShPurgeQuestion": "Auch die Konfiguration in {Path} löschen (einschließlich Token-Pepper und Zertifikaten)? Das Datenverzeichnis wird nie gelöscht.",
+  "ShPurgeQuestion": "Auch die Konfiguration in {Path} löschen (einschließlich Token-Pepper, Zertifikaten und der Datei mit dem Entwicklungsschlüssel einer Evaluierungskonfiguration, ohne den deren Daten nicht mehr geöffnet werden können)? Das Datenverzeichnis wird nie gelöscht.",
   "ShRemoved": "KeysGateway wurde entfernt.",
   "ShRemoveFailed": "KeysGateway konnte nicht vollständig entfernt werden. Siehe {LogFile}.",
   "ShNotInstalled": "KeysGateway ist nicht installiert.",

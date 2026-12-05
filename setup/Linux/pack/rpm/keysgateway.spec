@@ -81,7 +81,12 @@ if [ "$first" = yes ]; then
         systemctl enable keysgateway.service || echo "keysgateway: warning: could not enable keysgateway.service" >&2
     fi
     echo "KeysGateway is installed; keysgateway.service is enabled but not started."
-    echo "Create the configuration in /etc/keysgateway (keysgateway config init), then: systemctl start keysgateway"
+    echo "The recommended way to configure it is install.sh from the installer bundle (see the installation guide)."
+    echo "To configure it by hand, create the token pepper and the configuration, then start the service:"
+    echo "  keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper"
+    echo "  keysgateway config init --out /etc/keysgateway/appsettings.json ...   (options: keysgateway config help)"
+    echo "  keysgateway config validate"
+    echo "  systemctl start keysgateway"
 fi
 
 %preun

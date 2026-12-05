@@ -497,6 +497,34 @@ check "the service is active [container substitute]" test "$(state)" = active
 rm -f "$fixtures/pepper-readable"
 clean_slate
 
+section "direct package installation: the keysgateway command makes files the service can read"
+if [ "$kind" = deb ]; then run_script dpkg -i "$n"/*.deb; else run_script rpm -U "$n"/*.rpm; fi
+expect_rc "the package installs without install.sh" 0
+expect_output "the package recommends install.sh" "recommended way to configure it is install.sh"
+expect_output "the package names the pepper command" "keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper"
+run_script keysgateway pepper create --out "$pepper_file"
+expect_rc "keysgateway pepper create --out, run by root" 0
+check "the pepper is root:root 0600 (systemd reads it for LoadCredential=)" test "$(mode_owner "$pepper_file")" = "600 root:root"
+init_options=(--backend development --acknowledge-single-copy --data-dir /var/lib/keysgateway --no-kmip --vault-port 8200
+    --health-port 8201 --server-cert "$fixtures/server.pem" --server-key "$fixtures/server.key" --pepper-file "$pepper_file")
+run_script keysgateway config init --out "$config" "${init_options[@]}"
+expect_rc "keysgateway config init --out /etc/keysgateway/appsettings.json, run by root" 0
+check "the configuration is root:keysgateway 0640" test "$(mode_owner "$config")" = "640 root:keysgateway"
+check "the service user can read the configuration" runuser -u keysgateway -- test -r "$config"
+config_sha=$(sha "$config")
+run_script keysgateway config init --out "$config" "${init_options[@]}"
+expect_rc "config init over an existing configuration without --force fails" 2
+check "the existing configuration is unchanged" test "$(sha "$config")" = "$config_sha"
+check "the existing configuration keeps root:keysgateway 0640" test "$(mode_owner "$config")" = "640 root:keysgateway"
+run_script bash -c "cd /etc/keysgateway && keysgateway config init --out appsettings.json --force $(printf '%q ' "${init_options[@]}")"
+expect_rc "config init --force with a relative --out in /etc/keysgateway" 0
+check "the replaced configuration is root:keysgateway 0640" test "$(mode_owner "$config")" = "640 root:keysgateway"
+run_script keysgateway config init --out "$fixtures/elsewhere.json" "${init_options[@]}"
+expect_rc "config init outside /etc/keysgateway" 0
+check "a configuration outside /etc/keysgateway stays root:root 0600" test "$(mode_owner "$fixtures/elsewhere.json")" = "600 root:root"
+rm -f "$fixtures/elsewhere.json"
+clean_slate
+
 # ------------------------------------------------------------------------------------------------ interactive
 
 section "interactive first installation (answers through a terminal)"
