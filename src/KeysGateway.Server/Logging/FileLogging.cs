@@ -57,8 +57,34 @@ internal static class FileLogging
     /// <returns>The provider, or <see langword="null"/> if the settings are invalid.</returns>
     internal static FileLoggerProvider? Create(FileLogOptions options, string contentRoot, Action<string> report, TimeProvider time, List<string> errors)
     {
-        const string Where = FileLogOptions.SectionName;
         int before = errors.Count;
+        string? path = Validate(options, contentRoot, errors);
+        return errors.Count == before ? new FileLoggerProvider(path!, options, report, time) : null;
+    }
+
+    /// <summary>
+    /// Checks <c>Logging:File</c> as the server does at start-up, without creating the file or its folder (used by
+    /// <c>config validate</c>).
+    /// </summary>
+    /// <param name="configuration">The configuration root.</param>
+    /// <param name="contentRoot">The directory a relative path is resolved against.</param>
+    /// <returns>The configuration problems.</returns>
+    internal static IReadOnlyList<string> Check(IConfiguration configuration, string contentRoot)
+    {
+        FileLogOptions options = new();
+        configuration.GetSection(FileLogOptions.SectionName).Bind(options);
+        List<string> errors = [];
+        if (!string.IsNullOrWhiteSpace(options.Path))
+        {
+            Validate(options, contentRoot, errors);
+        }
+
+        return errors;
+    }
+
+    private static string? Validate(FileLogOptions options, string contentRoot, List<string> errors)
+    {
+        const string Where = FileLogOptions.SectionName;
         string configured = options.Path ?? string.Empty;
         string? path = null;
         try
@@ -95,6 +121,6 @@ internal static class FileLogging
             errors.Add(ServerMessages.ConfigOutOfRange.Filled(Where + ":" + nameof(options.QueueCapacity), 1, 1_000_000, options.QueueCapacity));
         }
 
-        return errors.Count == before ? new FileLoggerProvider(path!, options, report, time) : null;
+        return path;
     }
 }

@@ -145,7 +145,7 @@ internal static class GatewayComposer
         IReadOnlyList<string> invalid = Validate(config, environment);
         if (invalid.Count > 0)
         {
-            logger.LogComposerRejected(Stopwatch.GetElapsedTime(started).TotalMilliseconds, invalid.Count);
+            logger.LogComposerInvalid(Stopwatch.GetElapsedTime(started).TotalMilliseconds, invalid.Count);
             throw new GatewayConfigurationException(invalid);
         }
 

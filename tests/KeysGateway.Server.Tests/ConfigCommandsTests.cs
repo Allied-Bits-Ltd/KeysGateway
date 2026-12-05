@@ -123,6 +123,45 @@ public sealed class ConfigCommandsTests : IDisposable
     }
 
     [Fact]
+    public void Validate_command_checks_the_log_file_and_syslog_sections_without_creating_anything()
+    {
+        (int exit, _, string initError) = Init("--backend", "aws", "--aws-region", "eu-west-1", "--aws-kms-key", "alias/kek", Common());
+        Assert.True(exit == 0, initError);
+        string logDirectory = Path.Combine(dir, "logs");
+        IConfiguration valid = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:File:Path"] = Path.Combine("logs", "gateway.log"),
+            ["Logging:Syslog:Enabled"] = "true",
+            ["Logging:Syslog:Transport"] = "Udp",
+            ["Logging:Syslog:Host"] = "127.0.0.1",
+        }).Build();
+        using StringWriter okOutput = new();
+        using StringWriter okError = new();
+        Assert.Equal(0, ConfigCommands.Validate(Load(OutFile), env.GetValueOrDefault, okOutput, okError, valid, dir));
+        Assert.Equal(string.Empty, okError.ToString());
+        Assert.False(Directory.Exists(logDirectory));
+
+        IConfiguration invalid = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:File:Path"] = dir,
+            ["Logging:File:RollSizeBytes"] = "1",
+            ["Logging:Syslog:Enabled"] = "true",
+            ["Logging:Syslog:Transport"] = "Tcp",
+            ["Logging:Syslog:CaFile"] = "ca.pem",
+        }).Build();
+        using StringWriter badOutput = new();
+        using StringWriter badError = new();
+        Assert.Equal(1, ConfigCommands.Validate(Load(OutFile), env.GetValueOrDefault, badOutput, badError, invalid, dir));
+        string text = badError.ToString();
+        Assert.Contains("Logging:File", text, StringComparison.Ordinal);
+        Assert.Contains("RollSizeBytes", text, StringComparison.Ordinal);
+        Assert.Contains("Logging:Syslog", text, StringComparison.Ordinal);
+        Assert.Contains("Host", text, StringComparison.Ordinal);
+        Assert.Contains("CaFile", text, StringComparison.Ordinal);
+        Assert.Equal(string.Empty, badOutput.ToString());
+    }
+
+    [Fact]
     public void Development_backend_reports_a_missing_development_key_like_the_server()
     {
         (int exit, _, _) = Init("--backend", "development", "--acknowledge-single-copy", Common());

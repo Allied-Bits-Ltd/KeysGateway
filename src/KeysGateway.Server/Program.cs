@@ -88,7 +88,7 @@ if (args.Length >= 1 && args[0] == "config")
     }
 
     ConfigurationPaths.Resolve(validateConfig, validateHost.Environment.ContentRootPath);
-    return ConfigCommands.Validate(validateConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error);
+    return ConfigCommands.Validate(validateConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error, validateHost.Configuration, validateHost.Environment.ContentRootPath);
 }
 
 if (args.Length >= 1 && args[0] == "admin")

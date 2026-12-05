@@ -421,13 +421,14 @@ file of each project.
 | 5311–5323 | Debug | `Metadata store ...`, `Backend ...`, `Namespace ...`, `KMIP ...`, `Vault ...`, `Health ...`, `Rate limit ...`, `Localization ...` | effective configuration, one event per item; names and identifiers only, never secrets |
 | 5324 | Debug | `Start-up health check of {Component}: {Status} in {ElapsedMs} ms` | start-up backend check |
 | 5325 | Trace | `Start-up health check of {Component} reported: {Problems}` | check detail |
-| 5326 | Debug | `The configuration was rejected after {ElapsedMs} ms with {Count} problems ...` | composer failed |
+| 5326 | Debug | `The configuration was rejected after {ElapsedMs} ms with {Count} problems; the components built so far were released` | composer failed while building |
+| 5331 | Debug | `The configuration was rejected after {ElapsedMs} ms with {Count} problems; no components were built` | the configuration check before building failed |
 | 5327 | Debug | `Gateway components built in {ElapsedMs} ms ...` | composer succeeded |
 | 5328 | Debug | `{Setting}: the database {Path} does not exist yet and is created` | new SQLite database |
 | 5329 | Trace | `Backend {Backend} built: store {StoreClass}, protector {ProtectorClass} ...` | component classes |
 | 5330 | Trace | `Reloadable settings built ...` | reload build |
 | 5380, 5381 | Debug | `Admin command {Command} started ...`, `... finished with exit code ...` | admin commands |
-| 6010, 6011 | Debug | `Configuration reload triggered: ...` | reload trigger (configuration, or certificate/CA file) |
+| 6010, 6011 | Debug | `Configuration reload triggered: ...` | reload trigger (configuration, or certificate/CA/pepper file) |
 | 6012–6014 | Trace | file poll, debounce, restart fingerprint (short hash prefixes) | reload internals |
 | 6015, 6016 | Debug | `Settings that need a restart differ ... in: {Sections}` | which sections need a restart |
 | 6017, 6018 | Debug | `KMIP client rules: ... added ... removed ...`, `Vault tokens: ...` | rule and token changes (names) |
@@ -499,7 +500,7 @@ These settings change without a restart:
 Triggers:
 
 - A configuration reload, for example saving an edited `appsettings.json`.
-- A certificate, key or CA file replaced in place. These files are polled every 30 seconds by their last-write time.
+- A certificate, key, CA or credential pepper file replaced in place. These files are polled every 30 seconds by their last-write time.
 
 The gateway waits one second for a burst of writes to settle, then builds the new settings and validates them exactly
 as at start-up. If anything is wrong, nothing is applied, the running settings stay, and event 6002 lists the problems.

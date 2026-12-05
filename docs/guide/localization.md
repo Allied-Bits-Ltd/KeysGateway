@@ -15,7 +15,7 @@ The gateway's messages come from translation files. These messages are logs, err
 - **`Culture`** is a culture name such as `en`, `de` or `de-AT`. Empty or missing means English.
   - If a regional culture has no translation of its own, its language is used (`de-AT` falls back to `de`), then English.
   - An invalid name, or a language with no translation, is reported as a warning (event 5301), and the messages stay in English.
-- **One language for the whole process.** It applies to the server and to the `admin`, `token`, `pepper` and `kmip-credential` commands, which read the same setting (the appsettings files in the current directory, `KeysGateway__Localization__Culture`, or `--KeysGateway:Localization:Culture`).
+- **One language for the whole process.** It applies to the server and to the `admin`, `token`, `pepper` and `kmip-credential` commands, which read the same setting (the appsettings files in the content root, which is the current directory unless `--contentRoot` or `ASPNETCORE_CONTENTROOT`/`DOTNET_CONTENTROOT` sets it, `KeysGateway__Localization__Culture`, or `--KeysGateway:Localization:Culture`).
 - **Restart to change it.** A configuration reload does not change the language.
 - **`LocalizeProtocolMessages`** (default `false`) controls the descriptive texts sent to clients: KMIP Result Messages
   and the gateway's own Vault error descriptions (for example "The name is already in use in this namespace.").

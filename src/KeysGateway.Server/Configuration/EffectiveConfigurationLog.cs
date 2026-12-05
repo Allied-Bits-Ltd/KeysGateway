@@ -76,7 +76,8 @@ internal static class EffectiveConfigurationLog
             kmip.RevocationMode,
             kmip.TrustedClientCaPaths.Count,
             kmip.ClientRules.Count,
-            List(kmip.ClientRules.Select(r => r.Name)));
+            List(kmip.ClientRules.Select(r => r.Name)),
+            Text(kmip.CredentialPepperFile));
         foreach (ClientRuleConfiguration rule in kmip.ClientRules)
         {
             logger.LogEffectiveKmipRule(rule.Name, rule.Namespace, Permissions(rule.Permissions), List(Criteria(rule)));

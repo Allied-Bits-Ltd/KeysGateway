@@ -86,6 +86,26 @@ internal static class SyslogLogging
         return new SyslogLoggerProvider(options, k, transport, report, time, clientCertificate);
     }
 
+    /// <summary>
+    /// Checks <c>Logging:Syslog</c> as the server does at start-up (the settings and, for TLS, the certificate files),
+    /// without opening a socket (used by <c>config validate</c>).
+    /// </summary>
+    /// <param name="configuration">The configuration root.</param>
+    /// <returns>The configuration problems.</returns>
+    internal static IReadOnlyList<string> Check(IConfiguration configuration)
+    {
+        SyslogOptions options = new();
+        configuration.GetSection(SyslogOptions.SectionName).Bind(options);
+        List<string> errors = [];
+        if (options.Enabled && Validate(options, errors) == SyslogTransportKind.Tls)
+        {
+            _ = LoadTrustAnchors(options, errors);
+            LoadClientCertificate(options, errors)?.Dispose();
+        }
+
+        return errors;
+    }
+
     private static SyslogTransportKind? Validate(SyslogOptions o, List<string> errors)
     {
         const string Where = SyslogOptions.SectionName;

@@ -178,6 +178,40 @@ public sealed partial class LocalizationTests
     }
 
     [Fact]
+    public void The_language_is_read_from_the_content_root_not_the_current_directory()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "kg-culture-" + Guid.NewGuid().ToString("N"));
+        string other = Path.Combine(root, "other");
+        Directory.CreateDirectory(other);
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "appsettings.json"), """{ "KeysGateway": { "Localization": { "Culture": "de" } } }""");
+            File.WriteAllText(Path.Combine(root, "appsettings.Staging.json"), """{ "KeysGateway": { "Localization": { "Culture": "fr" } } }""");
+            File.WriteAllText(Path.Combine(other, "appsettings.json"), """{ "KeysGateway": { "Localization": { "Culture": "it" } } }""");
+
+            static string? None(string name) => null;
+            string? Env(string name) => name == "ASPNETCORE_CONTENTROOT" ? root : null;
+            string? DotnetEnv(string name) => name == "DOTNET_CONTENTROOT" ? root : null;
+            string? Staging(string name) => name switch { "ASPNETCORE_CONTENTROOT" => root, "DOTNET_ENVIRONMENT" => "Staging", _ => null };
+
+            Assert.Equal("de", GatewayLocalization.ReadSettings(["--contentRoot", root], None).Culture);
+            Assert.Equal("de", GatewayLocalization.ReadSettings([$"--contentRoot={root}"], None).Culture);
+            Assert.Equal("de", GatewayLocalization.ReadSettings(["admin", "check", "--contentRoot", root], None).Culture);
+            Assert.Equal("de", GatewayLocalization.ReadSettings([], Env).Culture);
+            Assert.Equal("de", GatewayLocalization.ReadSettings([], DotnetEnv).Culture);
+            Assert.Equal("fr", GatewayLocalization.ReadSettings([], Staging).Culture);
+
+            // The command line wins over the environment; an unrelated folder has no setting.
+            Assert.Equal("it", GatewayLocalization.ReadSettings(["--contentRoot", other], Env).Culture);
+            Assert.Null(GatewayLocalization.ReadSettings(["--contentRoot", Path.Combine(root, "missing")], None).Culture);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Texts_for_clients_stay_English_unless_protocol_messages_are_localized()
     {
         LocalizedMessage message = new(c => c.Name);

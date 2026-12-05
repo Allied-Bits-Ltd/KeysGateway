@@ -45,21 +45,27 @@ internal static class GatewayLocalization
     ];
 
     /// <summary>
-    /// Reads the language settings from the sources the host reads them from (appsettings files in the current
-    /// directory, environment variables, command line), so that the commands that run before the host is built are
+    /// Reads the language settings from the sources the host reads them from (the appsettings files in the content
+    /// root, environment variables, command line), so that the commands that run before the host is built are
     /// localized too.
     /// </summary>
     /// <param name="args">The command line.</param>
     /// <returns>The settings; defaults if they cannot be read.</returns>
-    internal static LocalizationConfiguration ReadSettings(string[] args)
+    internal static LocalizationConfiguration ReadSettings(string[] args) => ReadSettings(args, Environment.GetEnvironmentVariable);
+
+    /// <summary>Reads the language settings with the given environment variable lookup.</summary>
+    /// <param name="args">The command line.</param>
+    /// <param name="getEnvironmentVariable">The environment variable lookup (the host's variables when running).</param>
+    /// <returns>The settings; defaults if they cannot be read.</returns>
+    internal static LocalizationConfiguration ReadSettings(string[] args, Func<string, string?> getEnvironmentVariable)
     {
-        string environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
-            ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT")
+        string environment = getEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
+            ?? getEnvironmentVariable("DOTNET_ENVIRONMENT")
             ?? Environments.Production;
         try
         {
             IConfiguration configuration = new ConfigurationBuilder()
-                .SetBasePath(Directory.GetCurrentDirectory())
+                .SetBasePath(ContentRoot(args, getEnvironmentVariable))
                 .AddJsonFile("appsettings.json", optional: true)
                 .AddJsonFile($"appsettings.{environment}.json", optional: true)
                 .AddEnvironmentVariables()
@@ -74,6 +80,38 @@ internal static class GatewayLocalization
             // A broken file or value is reported by the host itself when it reads the configuration.
             return new LocalizationConfiguration();
         }
+    }
+
+    /// <summary>
+    /// Gets the content root the host will use: <c>--contentRoot</c> (as <c>--contentRoot dir</c> or
+    /// <c>--contentRoot=dir</c>), else <c>ASPNETCORE_CONTENTROOT</c>, else <c>DOTNET_CONTENTROOT</c> (the host reads both
+    /// prefixes; the ASP.NET Core one wins), else the current directory.
+    /// </summary>
+    private static string ContentRoot(string[] args, Func<string, string?> getEnvironmentVariable)
+    {
+        string? root = null;
+        bool valueNext = false;
+        foreach (string arg in args)
+        {
+            if (valueNext)
+            {
+                root = arg;
+                valueNext = false;
+            }
+            else if (string.Equals(arg, "--contentRoot", StringComparison.OrdinalIgnoreCase))
+            {
+                valueNext = true;
+            }
+            else if (arg.StartsWith("--contentRoot=", StringComparison.OrdinalIgnoreCase))
+            {
+                root = arg["--contentRoot=".Length..];
+            }
+        }
+
+        root = string.IsNullOrWhiteSpace(root) ? null : root;
+        root ??= getEnvironmentVariable("ASPNETCORE_CONTENTROOT");
+        root = string.IsNullOrWhiteSpace(root) ? getEnvironmentVariable("DOTNET_CONTENTROOT") : root;
+        return string.IsNullOrWhiteSpace(root) ? Directory.GetCurrentDirectory() : Path.GetFullPath(root);
     }
 
     /// <summary>Sets the language of every translation set and of the texts sent to clients.</summary>

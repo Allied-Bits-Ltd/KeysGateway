@@ -44,10 +44,18 @@ internal static class ConfigCommands
     /// <param name="environment">Environment variable lookup.</param>
     /// <param name="output">Standard output.</param>
     /// <param name="error">Standard error.</param>
+    /// <param name="configuration">The configuration root, to check the logging outputs (<c>Logging:File</c>, <c>Logging:Syslog</c>) too; or <see langword="null"/>.</param>
+    /// <param name="contentRoot">The directory a relative log file path is resolved against.</param>
     /// <returns>0 if the configuration is valid, otherwise 1.</returns>
-    public static int Validate(GatewayConfiguration config, Func<string, string?> environment, TextWriter output, TextWriter error)
+    public static int Validate(GatewayConfiguration config, Func<string, string?> environment, TextWriter output, TextWriter error, IConfiguration? configuration = null, string contentRoot = "")
     {
-        IReadOnlyList<string> errors = GatewayComposer.Validate(config, environment);
+        List<string> errors = [.. GatewayComposer.Validate(config, environment)];
+        if (configuration is not null)
+        {
+            errors.AddRange(Logging.SyslogLogging.Check(configuration));
+            errors.AddRange(Logging.FileLogging.Check(configuration, contentRoot));
+        }
+
         if (errors.Count > 0)
         {
             error.WriteLine(new GatewayConfigurationException(errors).Message);
