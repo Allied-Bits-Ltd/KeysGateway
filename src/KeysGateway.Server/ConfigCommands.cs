@@ -33,6 +33,9 @@ internal static class ConfigCommands
         "--server-cert", "--server-key", ClientCaOption, "--pepper-file", "--log-file",
     };
 
+    // The options whose values are paths written into the configuration.
+    private static readonly string[] PathOptions = ["--data-dir", "--server-cert", "--server-key", ClientCaOption, "--pepper-file", "--log-file", "--azure-certificate"];
+
     /// <summary>Gets the usage text.</summary>
     public static string Help => ServerMessages.ConfigHelp.CurrentValue.ReplaceLineEndings();
 
@@ -175,7 +178,30 @@ internal static class ConfigCommands
             return Usage;
         }
 
-        return Write(options, file!, flags.Contains(ForceOption), output, error);
+        int written = Write(options, file!, flags.Contains(ForceOption), output, error);
+        if (written == Ok)
+        {
+            // Paths in the configuration resolve against the content root (the folder of the configuration), but the
+            // --out path against the current directory: say so when a path in the configuration is relative.
+            List<string> relative = [];
+            foreach (string option in PathOptions)
+            {
+                bool isRelative = option == ClientCaOption
+                    ? clientCas.Any(path => !Path.IsPathRooted(path))
+                    : values.TryGetValue(option, out string? path) && !string.IsNullOrEmpty(path) && !Path.IsPathRooted(path);
+                if (isRelative)
+                {
+                    relative.Add(option);
+                }
+            }
+
+            if (relative.Count > 0)
+            {
+                output.WriteLine(ServerMessages.ConfigInitRelativePaths.Filled(string.Join(", ", relative), Path.GetDirectoryName(Path.GetFullPath(file!)) ?? string.Empty));
+            }
+        }
+
+        return written;
     }
 
     private static int Write(StarterOptions options, string file, bool force, TextWriter output, TextWriter error)

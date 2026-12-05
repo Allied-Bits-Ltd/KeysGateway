@@ -252,6 +252,27 @@ public sealed class ConfigCommandsTests : IDisposable
     }
 
     [Fact]
+    public void Init_notes_relative_paths_that_resolve_against_the_content_root()
+    {
+        (int exit, string output, string error) = Init(
+            "--backend", "development", "--acknowledge-single-copy", "--out", OutFile, "--data-dir", "../data", "--server-cert", "certs/server.pem",
+            "--server-key", Path.Combine(dir, "server.key"), "--client-ca", Path.Combine(dir, "ca.pem"), "--client-ca", "certs/ca2.pem", "--pepper-file", "secrets/token-pepper");
+        Assert.True(exit == 0, error);
+        string note = output.Split('\n').Single(line => line.Contains("are relative", StringComparison.Ordinal));
+        Assert.Contains("--data-dir, --server-cert, --client-ca, --pepper-file", note, StringComparison.Ordinal);
+        Assert.DoesNotContain("--server-key", note, StringComparison.Ordinal);
+        Assert.Contains(Path.GetDirectoryName(Path.GetFullPath(OutFile))!, note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Init_prints_no_relative_path_note_for_absolute_paths()
+    {
+        (int exit, string output, string error) = Init("--backend", "development", "--acknowledge-single-copy", Common());
+        Assert.True(exit == 0, error);
+        Assert.DoesNotContain("are relative", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Endpoint_options_set_ports_and_switch_endpoints_off()
     {
         (int exit, _, string error) = Init(

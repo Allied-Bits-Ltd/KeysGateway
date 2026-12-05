@@ -286,6 +286,8 @@
   "@ConfigInitCheckNext": { "placeholders": { "Command": { "type": "String" } } },
   "ConfigInitDevelopmentKeyNext": "Before the gateway starts, set the environment variable {Variable} to a base64 key of 32 random bytes; the development protector reads its key from it.",
   "@ConfigInitDevelopmentKeyNext": { "placeholders": { "Variable": { "type": "String" } } },
+  "ConfigInitRelativePaths": "The paths of {Options} are relative: the server resolves them against its content root (the folder of the configuration, {Folder}), not against the current directory.",
+  "@ConfigInitRelativePaths": { "placeholders": { "Options": { "type": "String" }, "Folder": { "type": "String" } } },
   "StarterHeader": "KeysGateway starter configuration. It holds no secret. Every setting is described in the user guide (configuration.md);\n{ExampleFile} shows the optional ones.\nStill to do: add the client rules (Kmip:ClientRules) and the Vault tokens (Vault:Tokens; create them with '{TokenCommand}').\nSet RootKeyCheck of the namespace after its first request (the gateway logs the value; '{CheckCommand}' prints it).",
   "@StarterHeader": { "description": "The comment at the top of the configuration file written by 'config init'. Keep the file name and the command lines as they are.", "placeholders": { "ExampleFile": { "type": "String" }, "TokenCommand": { "type": "String" }, "CheckCommand": { "type": "String" } } },
   "StarterDevelopmentKey": "Development mode: set the environment variable {Variable} to a base64 key of 32 random bytes before the start.",
