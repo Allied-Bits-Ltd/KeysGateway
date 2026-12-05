@@ -78,7 +78,9 @@ restricts `C:\ProgramData\KeysGateway\config`, `...\logs` and the data directory
 `KeysGateway`, adds the firewall rule `KeysGateway` for the ports that listen beyond the loopback interface, creates the
 token pepper `config\secrets\token-pepper` and the configuration (never overwriting either), validates the
 configuration and starts the service only when it is valid. Each step is logged to
-`C:\ProgramData\KeysGateway\logs\setup.log`. An upgrade or repair (same `AppId` installed) skips the configuration
+`C:\ProgramData\KeysGateway\logs\setup.log`. The configuration it writes sends the service's log to
+`...\logs\keysgateway.log` (`Logging:File`) and its warnings to the Event Log source `KeysGateway` (`Logging:EventLog`);
+both are described in [configuration.md](../docs/guide/configuration.md#loggingfile). An upgrade or repair (same `AppId` installed) skips the configuration
 pages, keeps the configuration, the pepper and the start type, and starts the service again only if it was running.
 For the Development (evaluation) backend the installer generates the development key into the service's registry
 `Environment` value, which local users can read; the page warns that it is not for production keys. Uninstalling

@@ -48,7 +48,7 @@ want it, and delete it to remove the application.
 | `KeysGateway.Server` (`.exe` on Windows) and its libraries | the application |
 | `config/appsettings.example.json` | every setting, as an example (the package has no `appsettings.json`) |
 | `run.cmd` (Windows) or `run.sh` (Linux) | starts the server with `--contentRoot <package folder>/config`, from any directory; the server's exit code is passed through |
-| `data/`, `logs/` | empty folders; the server does not create them |
+| `data/`, `logs/` | empty folders. The server does not create the data folder; it creates a missing log folder ([`Logging:File`](configuration.md#loggingfile)) |
 | `README.txt`, `build-manifest.json`, `LICENSE.md`, `THIRD-PARTY-NOTICES.md` | the short instructions, the build identity and the license terms |
 
 Steps:
@@ -111,9 +111,11 @@ administrator rights. There is an installer for x64 and one for arm64.
 | Event Log source | `KeysGateway` (Application log) |
 | Firewall rule | `KeysGateway`, for the ports that listen beyond this computer |
 
-The configuration points `Logging:File:Path` at `C:\ProgramData\KeysGateway\logs\keysgateway.log`. The service writes
-its events to the Event Log source `KeysGateway`. The `Logging:File` settings are described in
-[Configuration](configuration.md) once the logging work is merged; this page does not describe them.
+The configuration points `Logging:File:Path` at `C:\ProgramData\KeysGateway\logs\keysgateway.log`. A service has no
+console, so that file is where its Information events, the audit trail included, go. Warnings and errors also go to the
+Application log under the Event Log source `KeysGateway`. The file's size limit, the number of old files kept and the
+format are set in [`Logging:File`](configuration.md#loggingfile); the source and its level filter in
+[`Logging:EventLog`](configuration.md#loggingeventlog).
 
 ### The pages
 
@@ -187,8 +189,9 @@ secrets off the command line: never put a pepper or key value in a switch.
 ### Logs
 
 `C:\ProgramData\KeysGateway\logs\setup.log` records every step of the installer, without secret values. The installer
-writes it only into a log folder that is not a link and is owned by an administrator. If the service does not start,
-also read the Application event log.
+writes it only into a log folder that is not a link and is owned by an administrator. The service writes
+`keysgateway.log` in the same folder ([`Logging:File`](configuration.md#loggingfile)). If the service does not start,
+also read the Application event log (source `KeysGateway`, [`Logging:EventLog`](configuration.md#loggingeventlog)).
 
 ### Folder safety
 
