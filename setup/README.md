@@ -75,7 +75,7 @@ creates the `KeysGateway` service (account `NT SERVICE\KeysGateway`, delayed aut
 restricts `C:\ProgramData\KeysGateway\config`, `...\logs` and the data directory (default
 `C:\ProgramData\KeysGateway\data`) to SYSTEM, Administrators and the service, registers the Event Log source
 `KeysGateway`, adds the firewall rule `KeysGateway` for the ports that listen beyond the loopback interface, creates the
-token pepper `config\secrets	oken-pepper` and the configuration (never overwriting either), validates the
+token pepper `config\secrets\token-pepper` and the configuration (never overwriting either), validates the
 configuration and starts the service only when it is valid. Each step is logged to
 `C:\ProgramData\KeysGateway\logs\setup.log`. An upgrade or repair (same `AppId` installed) skips the configuration
 pages, keeps the configuration, the pepper and the start type, and starts the service again only if it was running.
@@ -85,14 +85,31 @@ For the Development (evaluation) backend the installer generates the development
 Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /DIR=<folder> /DATADIR=<folder>
 /CONFIG=<appsettings.json> /PEPPERFILE=<file> /NOFIREWALL /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
 configuration folder only when it has no `appsettings.json` or `token-pepper` yet. A silent first installation without
-`/CONFIG` installs no configuration (`configppsettings.example.json` shows the settings) and does not start the
+`/CONFIG` installs no configuration (`config\appsettings.example.json` shows the settings) and does not start the
 service. Uninstall: `unins000.exe /VERYSILENT [/PURGECONFIG]` removes the service, the firewall rule, the Event Log
 source and the binaries; the configuration and logs are deleted only with `/PURGECONFIG` (interactively: a question,
 default No); the data directory is never deleted.
 
-Exit codes: Inno Setup's own (0 success, 1-8 errors, see its documentation), and **10: installed, but the service was
-not started** (no or an invalid configuration, or the service did not start; see `setup.log`). With `/NOSTART` a valid
+Exit codes: Inno Setup's own (0 success, 1-8 errors, see its documentation; 7 also when setup refuses a folder before
+copying any file, see below), **10: installed, but the service was not started** (no or an invalid configuration, or
+the service did not start; see `setup.log`), and **11: the files were installed, but configuring failed** (service,
+permissions, Event Log source or firewall rule; see `setup.log`, then run setup again). With `/NOSTART` a valid
 installation returns 0.
+
+Folder safety: before any file is copied, the helper (a copy run from setup's temporary folder, never the one in the
+installation folder) protects the installation folder (SYSTEM and Administrators full control, Users and the service
+read) and the configuration, log and data folders. On a first installation it refuses (exit code 7) folders that
+already exist and contain links (junctions, symbolic links) or items owned by anyone other than SYSTEM, Administrators,
+TrustedInstaller or the service, because any local user can create folders below ProgramData or a drive root. The
+data folder must not exist, be empty, or hold a database kept from an earlier installation; user profiles, the
+Windows folder, Program Files and ProgramData folders other than `ProgramData\KeysGateway` are refused. Purging never
+follows a link.
+
+Upgrade and repair: they keep the configuration, the pepper, the data and the start type, but reset the service
+account (`NT SERVICE\KeysGateway`), the service SID type, the failure actions and the folder ACLs to the values above;
+changes an administrator made to those are lost. A repair after the service was deleted by hand creates it again
+(stopped, because it was not running before) and, for an evaluation configuration, generates a new development key,
+so existing evaluation data does not open any more.
 
 ## Signing
 

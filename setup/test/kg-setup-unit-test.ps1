@@ -58,6 +58,11 @@ Check 'a plain argument is not quoted' ((ConvertTo-KgArgument 'config') -eq 'con
 $binary = Get-KgServiceBinaryPath 'C:\Program Files\KeysGateway\' 'C:\ProgramData\KeysGateway\config'
 Check 'service command line' ($binary -eq '"C:\Program Files\KeysGateway\KeysGateway.Server.exe" --contentRoot "C:\ProgramData\KeysGateway\config"') $binary
 
+# Service SID, computed before the service exists.
+Check 'service SID of TrustedInstaller computed' ((Get-KgServiceSidFor 'TrustedInstaller') -eq 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$shown = (& sc.exe showsid KeysGateway) -join ' '
+Check 'service SID of KeysGateway equals sc.exe showsid' ($shown -match [regex]::Escape((Get-KgServiceSidFor 'KeysGateway'))) $shown
+
 # Permission rules.
 $sid = 'S-1-5-80-1'
 $config = Get-KgAclSpec 'config' $sid
@@ -66,7 +71,10 @@ $logs = Get-KgAclSpec 'logs' $sid
 Check 'config: SYSTEM, Administrators full; service read' ((($config | ForEach-Object { "$($_.Sid)=$($_.Rights)" }) -join ';') -eq "S-1-5-18=FullControl;S-1-5-32-544=FullControl;$sid=ReadAndExecute")
 Check 'data: service modify' (@($data | Where-Object { $_.Sid -eq $sid -and $_.Rights -eq 'Modify' }).Count -eq 1)
 Check 'logs: service modify' (@($logs | Where-Object { $_.Sid -eq $sid -and $_.Rights -eq 'Modify' }).Count -eq 1)
-Check 'no rule for Users (S-1-5-32-545) on any folder' (@(($config + $data + $logs) | Where-Object { $_.Sid -eq 'S-1-5-32-545' }).Count -eq 0)
+Check 'no rule for Users (S-1-5-32-545) on config, data or logs' (@(($config + $data + $logs) | Where-Object { $_.Sid -eq 'S-1-5-32-545' }).Count -eq 0)
+$app = Get-KgAclSpec 'app' $sid
+Check 'installation folder: SYSTEM, Administrators full; Users and service read' ((($app | ForEach-Object { "$($_.Sid)=$($_.Rights)" }) -join ';') -eq "S-1-5-18=FullControl;S-1-5-32-544=FullControl;S-1-5-32-545=ReadAndExecute;$sid=ReadAndExecute")
+Check 'path inside: same folder, child, case, no prefix match' ((Test-KgPathInside 'C:\A\b' 'c:\a') -and (Test-KgPathInside 'C:\A' 'C:\A\') -and -not (Test-KgPathInside 'C:\AB' 'C:\A'))
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('kg-setup-unit-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -95,6 +103,50 @@ try {
     Check 'ProgramData itself is refused' ($null -ne (Test-KgSafeDirectory $env:ProgramData))
     Check 'ProgramData\KeysGateway\data is accepted' ($null -eq (Test-KgSafeDirectory (Join-Path $env:ProgramData 'KeysGateway\data')))
     Check 'D:\KeysGateway\data is accepted' ($null -eq (Test-KgSafeDirectory 'D:\KeysGateway\data'))
+    $profiles = Split-Path -Parent $env:PUBLIC
+    Check 'a user profile is refused' ($null -ne (Test-KgSafeDirectory (Join-Path $profiles 'bob')))
+    Check 'a folder inside a user profile is refused' ($null -ne (Test-KgSafeDirectory (Join-Path $profiles 'bob\kg')))
+    Check 'another ProgramData folder is refused' ($null -ne (Test-KgSafeDirectory (Join-Path $env:ProgramData 'Microsoft')))
+    Check 'ProgramData\KeysGateway itself is accepted' ($null -eq (Test-KgSafeDirectory (Join-Path $env:ProgramData 'KeysGateway')))
+    Check 'a Program Files folder is refused' ($null -ne (Test-KgSafeDirectory (Join-Path $env:ProgramFiles 'Other')))
+    Check 'the installation folder in Program Files is accepted when allowed' ($null -eq (Test-KgSafeDirectory (Join-Path $env:ProgramFiles 'KeysGateway') @((Join-Path $env:ProgramFiles 'KeysGateway'))))
+
+    # Planted items: owners and links.
+    $planted = Join-Path $work 'planted'
+    New-Item -ItemType Directory -Path (Join-Path $planted 'sub') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $planted 'sub\appsettings.json') -Value '{}'
+    $target = Join-Path $work 'link-target'
+    New-Item -ItemType Directory -Path $target | Out-Null
+    Set-Content -LiteralPath (Join-Path $target 'inside.txt') -Value 'x'
+    $items = @(Get-KgUntrustedItems $planted @('S-1-5-18', 'S-1-5-32-544'))
+    Check 'items owned by a non-administrator are reported' ($items.Count -ge 3 -and @($items | Where-Object { $_.Reason -like 'owner *' }).Count -eq $items.Count) (($items | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
+    $items = @(Get-KgUntrustedItems $planted @('S-1-5-18', 'S-1-5-32-544', $me))
+    Check 'items of a trusted owner are not reported' ($items.Count -eq 0)
+    & cmd.exe /c mklink /J (Join-Path $planted 'junction') $target | Out-Null
+    $items = @(Get-KgUntrustedItems $planted @('S-1-5-18', 'S-1-5-32-544', $me))
+    Check 'a junction is reported as a link and not followed' ($items.Count -eq 1 -and $items[0].Reason -eq 'link' -and $items[0].Path -like '*\junction') (($items | ForEach-Object { "$($_.Path) $($_.Reason)" }) -join '; ')
+    $items = @(Get-KgUntrustedItems $planted $null)
+    Check 'without owners only links are reported' ($items.Count -eq 1 -and $items[0].Reason -eq 'link')
+    $message = ''
+    try { Set-KgDirectoryAcl -Path $planted -Rules $rules } catch { $message = $_.Exception.Message }
+    Check 'permissions are not applied to a folder that contains a link' ($message -match 'link')
+    $message = ''
+    try { Set-KgDirectoryAcl -Path (Join-Path $planted 'junction') -Rules $rules } catch { $message = $_.Exception.Message }
+    Check 'permissions are not applied to a link' ($message -match 'link')
+    $newFolder = Join-Path $work 'new\protected'
+    Set-KgDirectoryAcl -Path $newFolder -Rules $rules
+    $problems = @(Test-KgDirectoryAcl -Path $newFolder -Rules $rules)
+    Check 'a new folder is created with its protected ACL' ((Test-Path -LiteralPath $newFolder) -and $problems.Count -eq 0) ($problems -join '; ')
+
+    # Data folder of a fresh installation.
+    $dataTest = Join-Path $work 'datatest'
+    Check 'data folder: missing is usable' (Test-KgDataDirectoryUsable $dataTest)
+    New-Item -ItemType Directory -Path $dataTest | Out-Null
+    Check 'data folder: empty is usable' (Test-KgDataDirectoryUsable $dataTest)
+    Set-Content -LiteralPath (Join-Path $dataTest 'notes.txt') -Value 'x'
+    Check 'data folder: other files are not usable' (-not (Test-KgDataDirectoryUsable $dataTest))
+    Set-Content -LiteralPath (Join-Path $dataTest 'meta.db') -Value 'x'
+    Check 'data folder: a kept database is usable' (Test-KgDataDirectoryUsable $dataTest)
 
     # config init arguments.
     $plan = Get-KgInitArguments -Choices @('--backend', 'development', '--acknowledge-single-copy', '--kmip-port', '5697', '--no-health', '') `
@@ -151,6 +203,9 @@ try {
     $engine = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Command pwsh).Source } else { Join-Path $PSHOME 'powershell.exe' }
     if (-not (Get-Service -Name 'KeysGateway' -ErrorAction SilentlyContinue)) {
         $logDir = Join-Path $work 'logs'
+        & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Stop -LogDir $logDir -MessageFile (Join-Path $work 'm0.txt') | Out-Null
+        Check 'a missing log folder is not created (no folder with an inherited ACL)' (-not (Test-Path -LiteralPath $logDir))
+        New-Item -ItemType Directory -Path $logDir | Out-Null
         $messages = Join-Path $work 'messages.txt'
         $argsFile = Join-Path $work 'init-args.txt'
         Set-Content -LiteralPath $argsFile -Value '--backend'
@@ -176,6 +231,15 @@ try {
     & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Purge -ConfigDir (Join-Path $purgeRoot 'config') -DataDir (Join-Path $purgeRoot 'config\data') `
         -MessageFile (Join-Path $work 'purge2.txt') | Out-Null
     Check 'Purge keeps a folder that contains the data folder' (Test-Path -LiteralPath (Join-Path $purgeRoot 'config\data'))
+    $purge3 = Join-Path $work 'purge3'
+    New-Item -ItemType Directory -Path (Join-Path $purge3 'config') -Force | Out-Null
+    & cmd.exe /c mklink /J (Join-Path $purge3 'config\link') $target | Out-Null
+    & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Purge -ConfigDir (Join-Path $purge3 'config') -DataDir (Join-Path $purge3 'data') `
+        -MessageFile (Join-Path $work 'purge3.txt') | Out-Null
+    Check 'Purge refuses a folder that contains a link; the link target is untouched' ((Test-Path -LiteralPath (Join-Path $purge3 'config')) -and
+        (Test-Path -LiteralPath (Join-Path $target 'inside.txt')) -and ([System.IO.File]::ReadAllText((Join-Path $work 'purge3.txt')) -match 'PurgeRefused'))
+    & cmd.exe /c rmdir (Join-Path $purge3 'config\link')
+    & cmd.exe /c rmdir (Join-Path $planted 'junction')
 }
 finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

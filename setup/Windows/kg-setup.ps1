@@ -2,7 +2,12 @@
 .SYNOPSIS
     Service, permission and configuration steps of the KeysGateway Windows installer (Windows PowerShell 5.1).
 .DESCRIPTION
-    The installer (KeysGateway.iss) calls this script; it is installed to <InstallDir>\setup. Actions:
+    The installer (KeysGateway.iss) calls this script; it is installed to <InstallDir>\setup, and the installer runs a
+    copy from its own temporary folder. Actions:
+      Prepare    before any file is copied: on a fresh installation (-Fresh) refuses folders that existed before and
+                 hold links (reparse points) or items not owned by SYSTEM, Administrators, TrustedInstaller or the
+                 service, and a non-empty data folder that holds no database; then creates or protects the
+                 installation, configuration, log and data folders and stops the service; exit 0, or 2 (refused/failed)
       Stop       stops the KeysGateway service (if it exists and runs); exit 0, or 2 when it cannot be stopped
       Configure  creates or updates the service, sets the folder permissions, registers the Event Log source, places
                  the token pepper and the configuration (never overwriting either), sets the development key of an
@@ -18,7 +23,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('', 'Stop', 'Configure', 'Start', 'Remove', 'Purge')]
+    [ValidateSet('', 'Prepare', 'Stop', 'Configure', 'Start', 'Remove', 'Purge')]
     [string] $Action = '',
     [string] $InstallDir,
     [string] $ConfigDir,
@@ -34,6 +39,8 @@ param(
     [string] $InitArgsFile,
     # Copy the certificate files named in the init arguments into <ConfigDir>\certs.
     [switch] $CopyCertificates,
+    # A fresh installation (no earlier installation registered): Prepare checks for planted folders.
+    [switch] $Fresh,
     [string] $MessageFile
 )
 Set-StrictMode -Version 2.0
@@ -47,8 +54,11 @@ $script:ServerExe = 'KeysGateway.Server.exe'
 $script:PepperName = 'token-pepper'
 $script:SidSystem = 'S-1-5-18'
 $script:SidAdministrators = 'S-1-5-32-544'
+$script:SidUsers = 'S-1-5-32-545'
+$script:SidTrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $script:Messages = New-Object System.Collections.Generic.List[string]
 $script:LogFile = $null
+$script:LogBuffer = New-Object System.Collections.Generic.List[string]
 
 # --------------------------------------------------------------------------------------------- pure helpers (tested)
 
@@ -85,29 +95,52 @@ function Get-KgServiceBinaryPath([string] $InstallDir, [string] $ConfigDir) {
     return '"' + $exe + '" --contentRoot "' + $ConfigDir.TrimEnd('\') + '"'
 }
 
-function Get-KgAclSpec([ValidateSet('root', 'config', 'data', 'logs')][string] $Kind, [string] $ServiceSid) {
+function Get-KgServiceSidFor([string] $Name) {
+    <# The service SID (NT SERVICE\<name>) as Windows derives it: S-1-5-80 and the SHA-1 of the upper-case name. It is
+       known before the service exists. #>
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::Unicode.GetBytes($Name.ToUpperInvariant())) } finally { $sha.Dispose() }
+    $parts = for ($i = 0; $i -lt 20; $i += 4) { [BitConverter]::ToUInt32($hash, $i) }
+    return 'S-1-5-80-' + ($parts -join '-')
+}
+
+function Get-KgAclSpec([ValidateSet('app', 'root', 'config', 'data', 'logs')][string] $Kind, [string] $ServiceSid) {
     <#
     The access rules of an installer folder (design: inheritance removed; SYSTEM and Administrators full control;
     the service account read on config, modify on data and logs; nobody else). The root folder
-    (ProgramData\KeysGateway) gets the same owners and read access for the service account.
+    (ProgramData\KeysGateway) gets the same owners and read access for the service account. The installation folder
+    (binaries and this script, which run elevated) is writable by SYSTEM and Administrators only, readable by Users
+    and the service.
     #>
     $serviceRights = switch ($Kind) {
+        'app' { 'ReadAndExecute' }
         'root' { 'ReadAndExecute' }
         'config' { 'ReadAndExecute' }
         'data' { 'Modify' }
         'logs' { 'Modify' }
     }
-    return @(
+    $rules = @(
         [pscustomobject]@{ Sid = $script:SidSystem; Rights = 'FullControl' },
-        [pscustomobject]@{ Sid = $script:SidAdministrators; Rights = 'FullControl' },
-        [pscustomobject]@{ Sid = $ServiceSid; Rights = $serviceRights }
-    )
+        [pscustomobject]@{ Sid = $script:SidAdministrators; Rights = 'FullControl' })
+    if ($Kind -eq 'app') { $rules += [pscustomobject]@{ Sid = $script:SidUsers; Rights = 'ReadAndExecute' } }
+    $rules += [pscustomobject]@{ Sid = $ServiceSid; Rights = $serviceRights }
+    return $rules
 }
 
-function Test-KgSafeDirectory([string] $Path) {
+function Test-KgPathInside([string] $Path, [string] $Folder) {
+    <# True when Path is Folder or inside it (full paths, case-insensitive). #>
+    if (-not $Path -or -not $Folder) { return $false }
+    $p = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
+    $f = [System.IO.Path]::GetFullPath($Folder).TrimEnd('\') + '\'
+    return $p.StartsWith($f, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-KgSafeDirectory([string] $Path, [string[]] $Allowed = @()) {
     <#
     Returns $null when the folder may get the installer's permissions, otherwise the reason. Refused: relative paths,
-    drive roots, UNC paths, the Windows folder, the Program Files and ProgramData roots, the users folder.
+    drive roots, UNC paths, the Windows folder, the Program Files and ProgramData roots, the users folder and every
+    user profile, ProgramData subfolders other than ProgramData\KeysGateway, and Program Files subfolders unless the
+    folder is (or is inside) one of the Allowed folders.
     #>
     if ([string]::IsNullOrWhiteSpace($Path)) { return 'the path is empty' }
     if ($Path.StartsWith('\\')) { return 'network (UNC) paths are not supported' }
@@ -125,10 +158,65 @@ function Test-KgSafeDirectory([string] $Path) {
         if ($full -ieq $d) { return "'$d' itself cannot be used" }
     }
     $windows = [Environment]::GetEnvironmentVariable('SystemRoot')
-    if ($windows -and ($full + '\').StartsWith($windows.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        return 'a folder inside the Windows folder cannot be used'
+    if ($windows -and (Test-KgPathInside $full $windows)) { return 'a folder inside the Windows folder cannot be used' }
+    if ($users -and (Test-KgPathInside $full (Split-Path -Parent $users.TrimEnd('\')))) { return 'a folder inside the users folder cannot be used' }
+    foreach ($a in $Allowed) { if ($a -and (Test-KgPathInside $full $a)) { return $null } }
+    $programData = [Environment]::GetEnvironmentVariable('ProgramData')
+    if ($programData -and (Test-KgPathInside $full $programData) -and -not (Test-KgPathInside $full (Join-Path $programData 'KeysGateway'))) {
+        return 'a ProgramData folder other than ProgramData\KeysGateway cannot be used'
+    }
+    foreach ($variable in 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432') {
+        $value = [Environment]::GetEnvironmentVariable($variable)
+        if ($value -and (Test-KgPathInside $full $value)) { return 'a folder inside Program Files cannot be used' }
     }
     return $null
+}
+
+function Get-KgOwnerSid([System.IO.FileSystemInfo] $Item) {
+    $sections = [System.Security.AccessControl.AccessControlSections]::Owner
+    if ($Item.PSObject.Methods['GetAccessControl']) { $security = $Item.GetAccessControl($sections) }
+    elseif ($Item -is [System.IO.DirectoryInfo]) { $security = [System.IO.FileSystemAclExtensions]::GetAccessControl([System.IO.DirectoryInfo] $Item, $sections) }
+    else { $security = [System.IO.FileSystemAclExtensions]::GetAccessControl([System.IO.FileInfo] $Item, $sections) }
+    return $security.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+function Get-KgUntrustedItems([string] $Path, [string[]] $TrustedOwners) {
+    <#
+    Walks a folder without following links and returns the items that are links (reparse points: junctions, symbolic
+    links, mount points) or, when TrustedOwners is given, owned by anybody else. Each result has Path and Reason
+    ('link', 'owner <sid>' or 'unreadable').
+    #>
+    $result = New-Object System.Collections.Generic.List[object]
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    $stack = New-Object System.Collections.Generic.Stack[System.IO.FileSystemInfo]
+    $stack.Push((Get-Item -LiteralPath $Path -Force))
+    while ($stack.Count -gt 0) {
+        $item = $stack.Pop()
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $result.Add([pscustomobject]@{ Path = $item.FullName; Reason = 'link' })
+            continue
+        }
+        if ($TrustedOwners) {
+            try {
+                $owner = Get-KgOwnerSid $item
+                if ($TrustedOwners -notcontains $owner) { $result.Add([pscustomobject]@{ Path = $item.FullName; Reason = "owner $owner" }) }
+            }
+            catch { $result.Add([pscustomobject]@{ Path = $item.FullName; Reason = 'unreadable' }) }
+        }
+        if ($item -is [System.IO.DirectoryInfo]) {
+            foreach ($child in $item.GetFileSystemInfos()) { $stack.Push($child) }
+        }
+    }
+    return $result.ToArray()
+}
+
+function Test-KgDataDirectoryUsable([string] $Path) {
+    <# A fresh installation may use a data folder that does not exist, is empty, or holds a KeysGateway database (a .db
+       file at its top, kept from an earlier installation). #>
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    $children = @(Get-ChildItem -LiteralPath $Path -Force)
+    if ($children.Count -eq 0) { return $true }
+    return (@($children | Where-Object { -not $_.PSIsContainer -and $_.Name -like '*.db' }).Count -gt 0)
 }
 
 # Options the installer may pass to 'config init'; the script adds --out, --data-dir, --pepper-file and --log-file.
@@ -283,7 +371,16 @@ function Write-KgLog([string] $Text) {
     if ($script:LogFile) {
         try { [System.IO.File]::AppendAllText($script:LogFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false))) } catch { }
     }
+    else { $script:LogBuffer.Add($line) }
     Write-Host $line
+}
+
+function Open-KgLogFile {
+    # Starts writing setup.log once the log folder exists; the lines logged before are written first.
+    if ($script:LogFile -or -not $LogDir -or -not (Test-Path -LiteralPath $LogDir -PathType Container)) { return }
+    $script:LogFile = Join-Path $LogDir 'setup.log'
+    try { [System.IO.File]::AppendAllText($script:LogFile, (($script:LogBuffer.ToArray() + '') -join "`r`n"), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    $script:LogBuffer.Clear()
 }
 
 function Add-KgMessage([string] $Id, [string[]] $Arguments = @()) {
@@ -346,15 +443,16 @@ function Wait-KgServiceState([string] $State, [int] $Seconds) {
 }
 
 function Get-KgServiceSid {
-    $account = New-Object System.Security.Principal.NTAccount('NT SERVICE', $script:ServiceName)
-    return $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    return Get-KgServiceSidFor $script:ServiceName
 }
 
 function Set-KgDirectoryAcl {
     <# Replaces the ACL of a folder: inheritance removed, exactly the given rules (inherited by files and subfolders),
        owner set when given. Existing children that inherit get the new rules. #>
     param([string] $Path, [object[]] $Rules, [string] $OwnerSid)
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+    # Links are refused: the new ACL would be applied to (or propagated into) the folder the link points to.
+    $links = @(Get-KgUntrustedItems $Path $null)
+    if ($links.Count -gt 0) { throw "'$($links[0].Path)' is a link (reparse point); the permissions of '$Path' are not changed." }
     $security = New-Object System.Security.AccessControl.DirectorySecurity
     $security.SetAccessRuleProtection($true, $false)
     if ($OwnerSid) { $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($OwnerSid))) }
@@ -367,8 +465,20 @@ function Set-KgDirectoryAcl {
             [System.Security.AccessControl.AccessControlType]::Allow)
         $security.AddAccessRule($ace)
     }
-    # Not Set-Acl: it may try to write the audit rules too, which needs SeSecurityPrivilege.
     $info = New-Object System.IO.DirectoryInfo($Path)
+    if (-not $info.Exists) {
+        # A new folder gets its ACL when it is created, so it never has an inherited one. Its parents must exist.
+        $parent = $info.Parent
+        if ($parent -and -not $parent.Exists) { $parent.Create() }
+        if ([System.IO.Directory].GetMethod('CreateDirectory', [type[]] @([string], [System.Security.AccessControl.DirectorySecurity]))) {
+            [void] [System.IO.Directory]::CreateDirectory($Path, $security)   # .NET Framework (Windows PowerShell 5.1)
+        }
+        else { [System.IO.FileSystemAclExtensions]::Create($info, $security) }
+        $info.Refresh()
+        # Fall through: if somebody created the folder in the meantime, setting the ACL and owner again either fails
+        # (refused) or replaces theirs.
+    }
+    # Not Set-Acl: it may try to write the audit rules too, which needs SeSecurityPrivilege.
     if ($info.PSObject.Methods['SetAccessControl']) { $info.SetAccessControl($security) }
     else { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $security) }
 }
@@ -407,10 +517,23 @@ function Copy-KgNewFile([string] $Source, [string] $Destination) {
 }
 
 function Get-KgServiceEnvironment {
-    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:ServiceName)"
-    $value = (Get-ItemProperty -LiteralPath $key -Name Environment -ErrorAction SilentlyContinue)
-    if ($null -eq $value) { return @() }
-    return @($value.Environment)
+    # .NET only (no cmdlet, no pipeline): PowerShell module logging records cmdlet parameters, and these values hold
+    # the development key.
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$($script:ServiceName)", $false)
+    if ($null -eq $key) { return , [string[]] @() }
+    try {
+        $value = $key.GetValue('Environment', $null)
+        if ($null -eq $value) { return , [string[]] @() }
+        return , [string[]] $value
+    }
+    finally { $key.Dispose() }
+}
+
+function Set-KgServiceEnvironment([string[]] $Entries) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$($script:ServiceName)", $true)
+    if ($null -eq $key) { throw 'The service registry key does not exist.' }
+    try { $key.SetValue('Environment', [string[]] $Entries, [Microsoft.Win32.RegistryValueKind]::MultiString) }
+    finally { $key.Dispose() }
 }
 
 # --------------------------------------------------------------------------------------------- actions
@@ -420,10 +543,35 @@ function Invoke-KgStop {
     if ($null -eq $service) { Add-KgMessage 'ServiceNotInstalled'; return 0 }
     if ($service.Status.ToString() -eq 'Stopped') { Add-KgMessage 'ServiceNotRunning'; return 0 }
     Write-KgLog "Stopping the service (state $($service.Status))."
+    $processId = 0
+    $cim = Get-KgService
+    if ($cim) { $processId = [int] $cim.ProcessId }
     try { Stop-Service -Name $script:ServiceName -Force -ErrorAction Stop } catch { Write-KgLog "Stop-Service: $($_.Exception.Message)" }
-    if (Wait-KgServiceState 'Stopped' 90) { Add-KgMessage 'ServiceStopped'; return 0 }
+    if (Wait-KgServiceState 'Stopped' 90) {
+        # The files of the service can be replaced only when its process has exited.
+        if ($processId -gt 0) {
+            $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+            if ($process -and -not $process.WaitForExit(30000)) {
+                Write-KgLog "The service process $processId is still running 30 seconds after the stop."
+                Add-KgMessage 'ServiceStopFailed' @($script:LogFile)
+                return 2
+            }
+        }
+        Add-KgMessage 'ServiceStopped'
+        return 0
+    }
     Add-KgMessage 'ServiceStopFailed' @($script:LogFile)
     return 2
+}
+
+function Invoke-KgPrepare {
+    foreach ($name in 'InstallDir', 'ConfigDir', 'DataDir', 'LogDir') {
+        if (-not (Get-Variable -Name $name -ValueOnly)) { throw "-$name is required." }
+    }
+    if (-not (Test-KgFolders)) { return 2 }
+    if ($Fresh -and -not (Test-KgPlantedFolders)) { return 2 }
+    Set-KgPermissions
+    return (Invoke-KgStop)
 }
 
 function Set-KgService {
@@ -446,21 +594,58 @@ function Set-KgService {
     [void] (Invoke-KgSc @('failureflag', $script:ServiceName, '1'))
 }
 
-function Set-KgPermissions {
-    $serviceSid = Get-KgServiceSid
+function Get-KgFolderTargets {
     $root = Split-Path -Parent $ConfigDir.TrimEnd('\')
-    $targets = @(
+    return @(
+        @{ Path = $InstallDir; Kind = 'app' },
         @{ Path = $root; Kind = 'root' },
         @{ Path = $ConfigDir; Kind = 'config' },
-        @{ Path = $DataDir; Kind = 'data' },
-        @{ Path = $LogDir; Kind = 'logs' })
-    foreach ($t in $targets) {
-        $problem = Test-KgSafeDirectory $t.Path
-        if ($problem) { throw "The folder '$($t.Path)' cannot be used: $problem." }
+        @{ Path = $LogDir; Kind = 'logs' },
+        @{ Path = $DataDir; Kind = 'data' })
+}
+
+function Test-KgFolders {
+    # Returns $false (with a message) when a folder is not acceptable.
+    foreach ($t in (Get-KgFolderTargets)) {
+        $allowed = if ($t.Kind -eq 'app') { @($InstallDir) } else { @() }
+        $problem = Test-KgSafeDirectory $t.Path $allowed
+        if (-not $problem -and $t.Kind -eq 'data' -and (Test-KgPathInside $t.Path $InstallDir)) { $problem = 'the data folder cannot be inside the installation folder' }
+        if ($problem) {
+            Write-KgLog "The folder '$($t.Path)' cannot be used: $problem."
+            Add-KgMessage 'UnsafeFolder' @($t.Path)
+            return $false
+        }
     }
-    foreach ($t in $targets) {
+    return $true
+}
+
+function Test-KgPlantedFolders {
+    # Fresh installation: folders that exist already must not hold links or items that a non-administrator created
+    # (any local user can create folders below ProgramData or a drive root before the installation).
+    $trusted = @($script:SidSystem, $script:SidAdministrators, $script:SidTrustedInstaller, (Get-KgServiceSid))
+    foreach ($t in (Get-KgFolderTargets)) {
+        $items = @(Get-KgUntrustedItems $t.Path $trusted)
+        if ($items.Count -gt 0) {
+            foreach ($i in $items) { Write-KgLog "Refused: '$($i.Path)' ($($i.Reason))." }
+            if ($items[0].Reason -eq 'link') { Add-KgMessage 'LinkRefused' @($items[0].Path) }
+            else { Add-KgMessage 'UntrustedItem' @($items[0].Path) }
+            return $false
+        }
+    }
+    if (-not (Test-KgDataDirectoryUsable $DataDir)) {
+        Add-KgMessage 'DataDirNotEmpty' @($DataDir)
+        return $false
+    }
+    return $true
+}
+
+function Set-KgPermissions {
+    $serviceSid = Get-KgServiceSid
+    if (-not (Test-KgFolders)) { throw 'A folder of the installation cannot be used (see the messages above).' }
+    foreach ($t in (Get-KgFolderTargets)) {
         Set-KgDirectoryAcl -Path $t.Path -Rules (Get-KgAclSpec $t.Kind $serviceSid) -OwnerSid $script:SidAdministrators
         Write-KgLog "Permissions set on $($t.Path) ($($t.Kind))."
+        if ($t.Kind -eq 'logs') { Open-KgLogFile }
     }
     foreach ($sub in 'secrets', 'certs') {
         $path = Join-Path $ConfigDir $sub
@@ -546,10 +731,13 @@ function Set-KgDevelopmentKeys([string[]] $Variables) {
     # service gets from its registry Environment value. The value is generated here and never written anywhere else.
     if ($Variables.Count -eq 0) { return }
     $environment = New-Object System.Collections.Generic.List[string]
-    foreach ($entry in (Get-KgServiceEnvironment)) { if ($entry) { $environment.Add($entry) } }
+    $current = Get-KgServiceEnvironment
+    foreach ($entry in $current) { if ($entry) { $environment.Add($entry) } }
     $changed = $false
     foreach ($name in $Variables) {
-        if (@($environment | Where-Object { $_.StartsWith("$name=", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) {
+        $present = $false
+        foreach ($entry in $environment) { if ($entry.StartsWith("$name=", [StringComparison]::OrdinalIgnoreCase)) { $present = $true } }
+        if ($present) {
             Write-KgLog "The development key variable $name is already set for the service; it is kept."
             continue
         }
@@ -561,15 +749,13 @@ function Set-KgDevelopmentKeys([string[]] $Variables) {
         $changed = $true
         Add-KgMessage 'DevelopmentKeyCreated' @($name)
     }
-    if ($changed) {
-        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:ServiceName)"
-        New-ItemProperty -LiteralPath $key -Name Environment -PropertyType MultiString -Value $environment.ToArray() -Force | Out-Null
-    }
+    if ($changed) { Set-KgServiceEnvironment $environment.ToArray() }
 }
 
 function Get-KgDevelopmentEnvironment([string[]] $Variables) {
     $result = @{}
-    foreach ($entry in (Get-KgServiceEnvironment)) {
+    $current = Get-KgServiceEnvironment
+    foreach ($entry in $current) {
         $index = $entry.IndexOf('=')
         if ($index -le 0) { continue }
         $name = $entry.Substring(0, $index)
@@ -647,13 +833,18 @@ function Invoke-KgRemove {
 }
 
 function Invoke-KgPurge {
-    # The data folder is never deleted, even when it is inside the configuration or log folder's parent.
-    $data = if ($DataDir) { [System.IO.Path]::GetFullPath($DataDir).TrimEnd('\') + '\' } else { $null }
+    # The data folder is never deleted: a folder that is or contains it is kept (full paths, case-insensitive; links
+    # are refused below, so the paths cannot lead elsewhere).
     foreach ($dir in @($ConfigDir, $LogDir)) {
         if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
-        $full = [System.IO.Path]::GetFullPath($dir).TrimEnd('\') + '\'
-        if ($data -and $data.StartsWith($full, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($DataDir -and (Test-KgPathInside $DataDir $dir)) {
             Write-KgLog "$dir contains the data folder; it is not deleted."
+            continue
+        }
+        $links = @(Get-KgUntrustedItems $dir $null)
+        if ($links.Count -gt 0) {
+            Write-KgLog "$dir contains the link '$($links[0].Path)'; it is not deleted."
+            Add-KgMessage 'PurgeRefused' @($dir)
             continue
         }
         Write-KgLog "Deleting $dir."
@@ -670,13 +861,12 @@ if (-not $Action) { return }
 
 $exitCode = 2
 try {
-    if ($LogDir) {
-        if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
-        $script:LogFile = Join-Path $LogDir 'setup.log'
-    }
-    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall))"
+    # setup.log is written once the log folder exists; Prepare and Configure create it with its protected ACL.
+    Open-KgLogFile
+    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall), fresh $([bool] $Fresh))"
     # The last output of an action is its exit code.
     $result = switch ($Action) {
+        'Prepare' { Invoke-KgPrepare }
         'Stop' { Invoke-KgStop }
         'Configure' { Invoke-KgConfigure }
         'Start' { Invoke-KgStart }

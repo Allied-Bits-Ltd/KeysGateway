@@ -1,7 +1,8 @@
 ﻿; KeysGateway Windows installer (Inno Setup 6.3 or later).
 ; Compiled by setup/Windows/make-setup-windows.ps1, which defines the values below; see setup/README.md.
 ; All user-visible texts are in setup/Localization/SetupMessages*.arb (Win* and Common* keys).
-; Service, permission and configuration steps are in kg-setup.ps1 (Windows PowerShell 5.1), installed to {app}\setup.
+; Service, permission and configuration steps are in kg-setup.ps1 (Windows PowerShell 5.1), installed to {app}\setup;
+; setup and the uninstaller always run a copy of it from their own temporary folder.
 
 #ifndef AppVersion
   #error Define AppVersion, NumericVersion, InnoArch, StageDir, OutputDir, OutputBaseFilename, LicenseFile and LanguagesFile (make-setup-windows.ps1 does).
@@ -58,6 +59,11 @@ Type: files; Name: "{app}\*.md"
 Type: files; Name: "{app}\KeysGateway.Server.exe"
 Type: files; Name: "{app}\createdump.exe"
 
+[UninstallDelete]
+; The helper protects {app} before Inno Setup copies files, so Inno Setup does not record the folder as its own.
+Type: dirifempty; Name: "{app}\setup"
+Type: dirifempty; Name: "{app}"
+
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "build-manifest.env"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "kg-setup.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
@@ -71,7 +77,8 @@ const
   BackendSqliteAws = 2;
   BackendSqliteAzure = 3;
   BackendDevelopment = 4;
-  NotStartedExitCode = 10;
+  NotStartedExitCode = 10;   { installed, service not started: no or invalid configuration, or the start failed }
+  ConfigureFailedExitCode = 11;   { files installed, but configuring failed (service, permissions, ...) }
 
 var
   IsUpdate: Boolean;
@@ -91,7 +98,7 @@ var
   CertificatePage: TInputFileWizardPage;
   CopyCertificatesCheck: TNewCheckBox;
   HelperMessages: TArrayOfString;
-  WasRunning, StoppedBySetup, FilesTouched, NotStarted: Boolean;
+  WasRunning, StoppedBySetup, FilesTouched, NotStarted, ConfigureFailed: Boolean;
   ResultText: String;
   UninstallDataDir: String;
 
@@ -576,16 +583,61 @@ begin
     MsgBox(Msg('WinValueRequired', [Caption]), mbError, MB_OK);
 end;
 
-function CheckDataDir(const Path: String): Boolean;
+{ True when Path is Folder or inside it }
+function IsInside(const Path, Folder: String): Boolean;
 begin
+  Result := (Folder <> '') and (Pos(Uppercase(AddBackslash(Folder)), Uppercase(AddBackslash(Path))) = 1);
+end;
+
+{ True when the folder does not exist, is empty, or holds a database (*.db) kept from an earlier installation }
+function DataDirUsable(const Path: String): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := True;
+  if not DirExists(Path) then
+    Exit;
+  if FindFirst(AddBackslash(Path) + '*.db', FindRec) then
+  begin
+    FindClose(FindRec);
+    Exit;
+  end;
+  if FindFirst(AddBackslash(Path) + '*', FindRec) then
+  try
+    repeat
+      if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+      begin
+        Result := False;
+        Exit;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+{ The page check; kg-setup.ps1 checks the same (and more) again before any file is copied. }
+function CheckDataDir(const Path: String): Boolean;
+var
+  ProgramData, Profiles: String;
+begin
+  ProgramData := RemoveBackslash(ExpandConstant('{commonappdata}'));
+  Profiles := ExtractFileDir(RemoveBackslash(GetEnv('PUBLIC')));
   Result := (Length(Path) > 3) and (Copy(Path, 2, 2) = ':\') and (Pos('"', Path) = 0) and
-    (CompareText(Path, RemoveBackslash(ExpandConstant('{commonappdata}'))) <> 0) and
-    (Pos(Uppercase(AddBackslash(ExpandConstant('{win}'))), Uppercase(AddBackslash(Path))) <> 1) and
-    (Pos(Uppercase(AddBackslash(ExpandConstant('{app}'))), Uppercase(AddBackslash(Path))) <> 1);
+    not IsInside(Path, ExpandConstant('{win}')) and not IsInside(Path, ExpandConstant('{app}')) and
+    not IsInside(Path, ExpandConstant('{commonpf}')) and not IsInside(Path, ExpandConstant('{commonpf32}')) and
+    not ((Profiles <> '') and IsInside(Path, Profiles)) and
+    not (IsInside(Path, ProgramData) and not IsInside(Path, ProgramData + '\KeysGateway'));
   if not Result then
   begin
     Log(Msg('WinDataDirectoryInvalid', [Path]));
     SuppressibleMsgBox(Msg('WinDataDirectoryInvalid', [Path]), mbError, MB_OK, IDOK);
+  end
+  else if not IsUpdate and not DataDirUsable(Path) then
+  begin
+    Result := False;
+    Log(Msg('WinHelperDataDirNotEmpty', [Path]));
+    SuppressibleMsgBox(Msg('WinHelperDataDirNotEmpty', [Path]), mbError, MB_OK, IDOK);
   end;
 end;
 
@@ -758,16 +810,24 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
+  Params: String;
 begin
   Result := '';
-  if not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\KeysGateway') then
-    Exit;
+  { Before any file is copied: refuse planted folders (fresh installation), create or protect the installation,
+    configuration, log and data folders, and stop the service. }
   ExtractTemporaryFile('kg-setup.ps1');
-  Code := RunHelper(ExpandConstant('{tmp}\kg-setup.ps1'), 'Stop', '');
+  Params := ' -DataDir ' + Q(DataDir);
+  if not IsUpdate then
+    Params := Params + ' -Fresh';
+  Code := RunHelper(ExpandConstant('{tmp}\kg-setup.ps1'), 'Prepare', Params);
   WasRunning := HasHelperMessage('ServiceStopped');
   StoppedBySetup := WasRunning;
   if Code <> 0 then
-    Result := HelperSummary + #13#10 + Msg('WinStopFailed', [SetupLogFile]);
+  begin
+    Result := HelperSummary;
+    if HasHelperMessage('ServiceStopFailed') then
+      Result := Result + #13#10 + Msg('WinStopFailed', [SetupLogFile]);
+  end;
 end;
 
 procedure ConfigureAndStart;
@@ -803,10 +863,12 @@ begin
     Params := Params + ' -Firewall';
 
   WizardForm.StatusLabel.Caption := CustomMessage('WinConfiguring');
-  Code := RunHelper(ExpandConstant('{app}\setup\kg-setup.ps1'), 'Configure', Params);
+  // The copy in the temporary folder (extracted by PrepareToInstall) runs, not the one in the installation folder.
+  Code := RunHelper(ExpandConstant('{tmp}\kg-setup.ps1'), 'Configure', Params);
   ConfigOk := Code = 0;
   if Code = 2 then
   begin
+    ConfigureFailed := True;
     ResultText := HelperSummary + #13#10 + Msg('WinConfigureFailed', [SetupLogFile]);
     SuppressibleMsgBox(ResultText, mbError, MB_OK, IDOK);
   end
@@ -824,7 +886,7 @@ begin
   else
   begin
     WizardForm.StatusLabel.Caption := CustomMessage('WinStartingService');
-    Code := RunHelper(ExpandConstant('{app}\setup\kg-setup.ps1'), 'Start', ' -DataDir ' + Q(DataDir));
+    Code := RunHelper(ExpandConstant('{tmp}\kg-setup.ps1'), 'Start', ' -DataDir ' + Q(DataDir));
     if Code = 0 then
       ResultText := CustomMessage('CommonServiceStarted')
     else
@@ -852,7 +914,9 @@ end;
 
 function GetCustomSetupExitCode: Integer;
 begin
-  if NotStarted then
+  if ConfigureFailed then
+    Result := ConfigureFailedExitCode
+  else if NotStarted then
     Result := NotStartedExitCode
   else
     Result := 0;
@@ -882,22 +946,28 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Purge: Boolean;
-  Helper, Text: String;
+  Installed, Helper, Text: String;
 begin
-  Helper := ExpandConstant('{app}\setup\kg-setup.ps1');
   if CurUninstallStep = usUninstall then
   begin
-    if FileExists(Helper) then
+    // A copy in the administrator's temporary folder runs, not the file in the installation folder.
+    Installed := ExpandConstant('{app}\setup\kg-setup.ps1');
+    Helper := AddBackslash(GetTempDir) + 'kg-setup-' + GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) + '.ps1';
+    if not (FileExists(Installed) and CopyFile(Installed, Helper, False)) then
+      Helper := '';
+    if Helper <> '' then
       RunHelper(Helper, 'Remove', ' -DataDir ' + Q(UninstallDataDir))
     else
       Log('kg-setup.ps1 is missing; the service is not removed.');
     Purge := HasSwitch('/PURGECONFIG');
     if not Purge and not UninstallSilent then
       Purge := MsgBox(Msg('WinUninstallPurgeQuestion', [ConfigDir, LogDir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-    if Purge and FileExists(Helper) then
+    if Purge and (Helper <> '') then
       RunHelper(Helper, 'Purge', ' -DataDir ' + Q(UninstallDataDir))
     else
       Log('The configuration and the logs are kept.');
+    if Helper <> '' then
+      DeleteFile(Helper);
   end
   else if CurUninstallStep = usPostUninstall then
   begin

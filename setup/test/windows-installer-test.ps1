@@ -9,11 +9,16 @@
     Part 2 (elevated only; the script refuses to run it otherwise) installs, upgrades and removes the real service on this
     computer, for the runtime identifier of this computer. It refuses to start when KeysGateway is already installed
     (service, uninstall entry, program or ProgramData folder). Scenarios, in order:
-      1. invalid configuration (/CONFIG without certificates): exit code 10, service installed but stopped, the
-         validation errors in setup.log; then uninstall with /PURGECONFIG: configuration and logs deleted, data kept
-      2. fresh silent install with /CONFIG (a Development configuration), /DATADIR and /DIR (with a space): exit 0,
-         service running as NT SERVICE\KeysGateway with delayed start and restart on failure, /health/live 200,
-         folder ACLs exact (Users absent), pepper file present, firewall rule for the network ports, Event Log
+      0. planted folders: a configuration file owned by Users, a junction in place of the log folder, a data folder
+         that is not empty: setup refuses before copying any file (exit code 7, or non-zero for the data folder,
+         which the data page already refuses), nothing is installed, the junction target's ACL is unchanged
+      1. invalid configuration (/CONFIG without certificates) with /PEPPERFILE and /NOFIREWALL: exit code 10, service
+         installed but stopped, the validation run and its result in setup.log, the given pepper installed, no
+         firewall rule; then uninstall with /PURGECONFIG: configuration and logs deleted, data kept
+      2. fresh silent install with /CONFIG (a Development configuration), /DATADIR, /DIR (with a space) and /NOSTART:
+         exit 0, service not started; then started: running as NT SERVICE\KeysGateway with delayed start and restart
+         on failure, /health/live 200, ACLs exact on the installation, root, config, data and log folders (Users read
+         on the installation folder only), pepper file present, firewall rule for the network ports, Event Log
          source, development key in the service environment; neither the pepper nor the development key in setup.log,
          the setup logs, %TEMP%, C:\Windows\Temp or any process command line seen during the installer runs
       3. upgrade to build N+1 while running: configuration, pepper and data kept, still running
@@ -104,13 +109,13 @@ $programData = $env:ProgramData
 $root = Join-Path $programData 'KeysGateway'
 $configDir = Join-Path $root 'config'
 $logDir = Join-Path $root 'logs'
-$dataDir = Join-Path $programData 'KeysGatewayTestData'
+$dataDir = Join-Path $root 'test-data'
 $appDir = Join-Path $env:ProgramFiles 'KeysGateway Test'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{417C87F4-638C-4458-B86E-992471C0FF15}_is1'
 $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\KeysGateway'
 $existing = @()
 if (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue) { $existing += 'the KeysGateway service' }
-foreach ($p in $uninstallKey, $root, $dataDir, $appDir, (Join-Path $env:ProgramFiles 'KeysGateway')) {
+foreach ($p in $uninstallKey, $root, $appDir, (Join-Path $env:ProgramFiles 'KeysGateway')) {
     if (Test-Path -LiteralPath $p) { $existing += $p }
 }
 if ($existing.Count -gt 0) {
@@ -120,7 +125,8 @@ if ($existing.Count -gt 0) {
 $setupN = Join-Path $ArtifactsDir 'packages' "KeysGateway-$version-$hostRid-setup.exe"
 if (-not (Test-Path -LiteralPath $setupN)) { Write-Host "Build the installer first: $setupN is missing."; exit 2 }
 
-$work = Join-Path $env:SystemDrive ('kg-installer-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+# In the administrator's own temporary folder (not readable by other users).
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ('kg-installer-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
 $started = Get-Date
 $commandLines = [System.Collections.Generic.HashSet[string]]::new()
@@ -231,6 +237,19 @@ function Wait-Health([int] $Port, [int] $Seconds = 60) {
 
 function Get-ServiceSid { return ([System.Security.Principal.NTAccount]::new('NT SERVICE', 'KeysGateway')).Translate([System.Security.Principal.SecurityIdentifier]).Value }
 
+function Test-NothingInstalled([string] $Name) {
+    Check "${Name}: no service" (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
+    Check "${Name}: no uninstall entry" (-not (Test-Path -LiteralPath $uninstallKey))
+    Check "${Name}: no binaries" (-not (Test-Path -LiteralPath (Join-Path $appDir 'KeysGateway.Server.exe')))
+}
+
+function Remove-TestFolder([string] $Path) {
+    # Removes links first (without following them), then the folder.
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    foreach ($d in @(Get-ChildItem -LiteralPath $Path -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue)) { & cmd.exe /c rmdir "$($d.FullName)" | Out-Null }
+    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Test-ExactAcl([string] $Path, [hashtable] $Expected) {
     # $Expected: SID -> FileSystemRights that must be granted, and nothing else. Returns the problems.
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -300,15 +319,53 @@ try {
     }
     $common = @("/DIR=`"$appDir`"", "/DATADIR=`"$dataDir`"")
 
-    # ------------------------------------------------------------------ 1. invalid configuration
-    Write-Host 'Scenario 1: invalid configuration'
-    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$invalidConfig`""))
+    # ------------------------------------------------------------------ 0. planted folders (any user can create them)
+    Write-Host 'Scenario 0a: a configuration file planted by a non-administrator'
+    New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    $plantedFile = Join-Path $configDir 'appsettings.json'
+    Copy-Item -LiteralPath $validConfig -Destination $plantedFile
+    & icacls.exe $plantedFile /setowner '*S-1-5-32-545' | Out-Null
+    Check 'planted file is owned by Users (test setup)' ((Get-Acl -LiteralPath $plantedFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545')
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
+    Check 'planted file: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Test-NothingInstalled 'planted file'
+    Remove-TestFolder $root
+
+    Write-Host 'Scenario 0b: a planted junction'
+    $elsewhere = Join-Path $work 'elsewhere'
+    New-Item -ItemType Directory -Path $elsewhere, $root -Force | Out-Null
+    $aclBefore = (Get-Acl -LiteralPath $elsewhere).Sddl
+    & cmd.exe /c mklink /J "$logDir" "$elsewhere" | Out-Null
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
+    Check 'planted junction: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'planted junction: the ACL of the link target is unchanged' ((Get-Acl -LiteralPath $elsewhere).Sddl -eq $aclBefore)
+    Test-NothingInstalled 'planted junction'
+    Remove-TestFolder $root
+
+    Write-Host 'Scenario 0c: a data directory that is not empty'
+    New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $dataDir 'notes.txt') -Value 'not a database'
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
+    Check 'non-empty data directory: setup refuses (non-zero exit code)' ($code -ne 0) "exit $code"
+    Test-NothingInstalled 'non-empty data directory'
+    Remove-TestFolder $root
+    # Exit code 11 (configuring failed after the files were copied) has no reliable trigger in this test: the folder
+    # checks that could fail already run (and refuse) before any file is copied.
+
+    # ------------------------------------------------------------------ 1. invalid configuration, /PEPPERFILE, /NOFIREWALL
+    Write-Host 'Scenario 1: invalid configuration with /PEPPERFILE and /NOFIREWALL'
+    $givenPepper = Join-Path $work 'given-pepper'
+    & $stageExe pepper create --out $givenPepper | Out-Null
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$invalidConfig`"", "/PEPPERFILE=`"$givenPepper`"", '/NOFIREWALL'))
     Check 'invalid configuration: exit code 10' ($code -eq 10) "exit $code"
     $facts = Get-ServiceFacts
     Check 'invalid configuration: service installed and stopped' ($facts -and $facts.State -eq 'Stopped') "$($facts | ConvertTo-Json -Compress)"
     $setupLog = Join-Path $logDir 'setup.log'
     $logText = if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Raw } else { '' }
-    Check 'invalid configuration: the validation errors are in setup.log' ($logText -match 'Invalid KeysGateway configuration' -and $logText -match 'CertificatePath')
+    # The helper's own log markers (not the server's translated text).
+    Check 'invalid configuration: setup.log has the validation run and its result' ($logText -match 'config validate' -and $logText -match 'message ConfigInvalid')
+    Check '/PEPPERFILE: the given pepper was installed' ((Get-FileHashOrNull (Join-Path $configDir 'secrets\token-pepper')) -eq (Get-FileHashOrNull $givenPepper))
+    Check '/NOFIREWALL: no firewall rule' (-not (Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue))
     $code = Invoke-Uninstaller @('/PURGECONFIG')
     Check 'uninstall /PURGECONFIG: service removed' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
     Check 'uninstall /PURGECONFIG: configuration deleted' (-not (Test-Path -LiteralPath $configDir))
@@ -317,11 +374,14 @@ try {
     Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------------------------ 2. fresh install
-    Write-Host 'Scenario 2: fresh silent install'
+    Write-Host 'Scenario 2: fresh silent install with /NOSTART'
     New-TestCertificates (Join-Path $configDir 'certs')
-    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`""))
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/NOSTART'))
     Check 'fresh install: exit code 0' ($code -eq 0) "exit $code"
     $serviceSid = Get-ServiceSid
+    $facts = Get-ServiceFacts
+    Check '/NOSTART: the service was not started' ($facts -and $facts.State -eq 'Stopped') "$($facts.State)"
+    Start-Service -Name KeysGateway
     $facts = Get-ServiceFacts
     Check 'service runs' ($facts -and $facts.State -eq 'Running') "$($facts | ConvertTo-Json -Compress)"
     Check 'service account NT SERVICE\KeysGateway' ($facts -and $facts.StartName -eq 'NT SERVICE\KeysGateway') "$($facts.StartName)"
@@ -339,9 +399,11 @@ try {
         $dataDir   = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; $serviceSid = 'Modify' }
         $logDir    = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; $serviceSid = 'Modify' }
     }
+    $aclSpec[$root] = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; $serviceSid = 'ReadAndExecute' }
+    $aclSpec[$appDir] = @{ 'S-1-5-18' = $full; 'S-1-5-32-544' = $full; 'S-1-5-32-545' = 'ReadAndExecute'; $serviceSid = 'ReadAndExecute' }
     foreach ($dir in $aclSpec.Keys) {
         $problems = Test-ExactAcl $dir $aclSpec[$dir]
-        Check "ACL of $dir exact (Users absent)" ($problems.Count -eq 0) ($problems -join '; ')
+        Check "ACL of $dir exact (Users read only on the installation folder, absent elsewhere)" ($problems.Count -eq 0) ($problems -join '; ')
         $owner = (Get-Acl -LiteralPath $dir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
         Check "owner of $dir is Administrators" ($owner -eq 'S-1-5-32-544') $owner
     }
@@ -417,7 +479,9 @@ try {
     # Secrets: never in the logs, %TEMP% or a command line.
     $secrets = @(([System.IO.File]::ReadAllText($pepper)).Trim()) + $devKey
     $tempFiles = @(foreach ($t in $env:TEMP, (Join-Path $env:SystemRoot 'Temp')) {
-            Get-ChildItem -LiteralPath $t -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $started -and $_.Length -lt 20MB } | ForEach-Object { $_.FullName }
+            Get-ChildItem -LiteralPath $t -Recurse -File -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LastWriteTime -ge $started -and $_.Length -lt 20MB -and -not $_.FullName.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) } |
+                    ForEach-Object { $_.FullName }
         })
     $hits = Find-Secret $secrets (@($setupLog) + $innoLogs.ToArray() + @(Get-ChildItem -LiteralPath $logDir -File | ForEach-Object { $_.FullName }))
     Check 'no secret in setup.log or the installer logs' ($hits.Count -eq 0) ($hits -join ', ')
@@ -459,13 +523,15 @@ catch {
 finally {
     Write-Host 'Cleanup'
     if (Test-Path -LiteralPath $uninstallKey) { try { [void] (Invoke-Uninstaller @('/PURGECONFIG')) } catch { Write-Host "    $($_.Exception.Message)" } }
+    # An uninstaller that failed leaves its entry; remove it so that the next run starts clean.
+    if (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue }
     if (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue) {
         Stop-Service -Name KeysGateway -Force -ErrorAction SilentlyContinue
         & sc.exe delete KeysGateway | Out-Null
     }
     Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     if ([System.Diagnostics.EventLog]::SourceExists('KeysGateway')) { [System.Diagnostics.EventLog]::DeleteEventSource('KeysGateway') }
-    foreach ($p in $root, $dataDir, $appDir) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
+    foreach ($p in $root, $appDir) { Remove-TestFolder $p }
     if ($KeepWork) { Write-Host "  work folder kept: $work" }
     else { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
