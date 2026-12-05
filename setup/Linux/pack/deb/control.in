@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: @MAINTAINER@
 Installed-Size: @INSTALLED_SIZE@
-Depends: libc6, libssl3t64 | libssl3 | libssl1.1, zlib1g
+Depends: libc6, libgcc-s1, libstdc++6, libssl3t64 | libssl3 | libssl1.1, zlib1g
 Section: net
 Priority: optional
 Homepage: https://github.com/Allied-Bits-Ltd/KeysGateway

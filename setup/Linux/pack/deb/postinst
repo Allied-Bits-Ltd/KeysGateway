@@ -20,8 +20,13 @@ setup_dir() {
 
 case "$1" in
     configure)
+        # A first installation, or a reinstallation after "dpkg -r" (marked by preinst).
         first=no
-        [ -z "${2-}" ] && first=yes
+        marker=/run/keysgateway-package-reinstall
+        if [ -z "${2-}" ] || [ -f "$marker" ]; then
+            first=yes
+        fi
+        rm -f "$marker"
         setup_dir /etc/keysgateway root keysgateway 0750 "$first"
         setup_dir /etc/keysgateway/secrets root root 0700 "$first"
         setup_dir /etc/keysgateway/certs root keysgateway 0750 "$first"

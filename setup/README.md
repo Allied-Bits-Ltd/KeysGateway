@@ -123,14 +123,15 @@ so existing evaluation data does not open any more.
 
 `keysgateway_<version>-1_<amd64|arm64>.deb` and `keysgateway-<version>-1.<x86_64|aarch64>.rpm` (a version suffix
 becomes a tilde: `1.2.0-rc.1` gives `1.2.0~rc.1`, so that a pre-release sorts before the release). They need glibc,
-OpenSSL 3 or 1.1 and zlib (deb `Depends: libc6, libssl3t64 | libssl3 | libssl1.1, zlib1g`; rpm `Requires: glibc,
-openssl-libs, zlib`, no automatic dependencies) and systemd 248 or later (`LoadCredential=` with `%d`): for example
-Debian 12, Ubuntu 22.04, RHEL 9 or later.
+libstdc++, libgcc, OpenSSL 3 or 1.1 and zlib (deb `Depends: libc6, libgcc-s1, libstdc++6, libssl3t64 | libssl3 |
+libssl1.1, zlib1g`; rpm `Requires: glibc, libgcc, libstdc++, openssl-libs, zlib` and `Requires(pre): shadow-utils`, no
+automatic dependencies; RHEL-family names, SUSE is not supported) and systemd 248 or later (`LoadCredential=` with
+`%d`): for example Debian 12, Ubuntu 22.04, RHEL 9 or later.
 
 | Path | Contents |
 | --- | --- |
 | `/opt/keysgateway/` | the stage (binaries and `build-manifest.json`), root 0755/0644 |
-| `/usr/bin/keysgateway` | wrapper: runs the command line with `--contentRoot /etc/keysgateway` after the command words (`config validate`, `admin`); run as root with `/etc/keysgateway/secrets/token-pepper` present it also passes that pepper file (to `config validate`, `admin`, `token create`, `kmip-credential create <user>`) |
+| `/usr/bin/keysgateway` | wrapper for the command line, see below |
 | `/usr/lib/systemd/system/keysgateway.service` | the unit (`Type=notify`, user `keysgateway`, pepper through `LoadCredential=`, hardening) |
 | `/usr/share/doc/keysgateway/` | `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, `copyright` (deb: `changelog.Debian.gz`) |
 | `/usr/share/keysgateway/messages/` | the installer messages (`<lang>.msg`) for `install.sh` |
@@ -143,6 +144,23 @@ upgrade restarts it only if it is running (`try-restart`), so a stopped or disab
 disables it. Nothing under `/etc/keysgateway` or `/var/lib/keysgateway` belongs to the package: upgrades never touch
 them and removal or purge keeps them (and prints where they are), as well as the user and the data-directory drop-in
 `/etc/systemd/system/keysgateway.service.d/data-dir.conf`.
+
+The unit does not start (an assertion failure, no restart loop) while `/etc/keysgateway/appsettings.json` or
+`/etc/keysgateway/secrets/token-pepper` is missing; exit codes 1 (invalid configuration) and 243 (the credential
+could not be loaded) are not restarted; `TimeoutStartSec=180` covers the backend checks at start-up. With the empty
+`CapabilityBoundingSet=` the service cannot listen on ports below 1024; `RestrictAddressFamilies=` allows only
+AF_INET, AF_INET6 and AF_UNIX.
+
+`keysgateway` adds `--contentRoot /etc/keysgateway` (after the user's arguments, because the server recognizes a
+command by its first words). The commands that open the data (`config validate`, `admin ...` and the server itself),
+run by root, run as the service user through `systemd-run --wait --collect` (`--pty` on a terminal, `--pipe`
+otherwise; the exit code is passed through) with `User=keysgateway`, `UMask=0077`, working directory
+`/var/lib/keysgateway` and, when it exists, the token pepper as the credential `token-pepper` (both pepper settings
+point at it), so that files they create belong to the service. Without systemd they are refused for root (run them as
+the keysgateway user). The transient unit does not get the service's environment (for example an `Environment=` in
+a drop-in). Run by another user, these commands run as that user without the pepper. `token create` and
+`kmip-credential create <user>` run as root get `--pepper-file /etc/keysgateway/secrets/token-pepper` when no pepper
+is named; `pepper create`, `config init` and `config help` are passed through unchanged.
 
 How the packages are made: for each architecture the stage, `setup/Linux/pack/` and the installer messages are bundled
 into a `.tar.gz` and unpacked on a builder, where `pack/pack.sh` makes both packages (`dpkg-deb --root-owner-group -Zxz`,

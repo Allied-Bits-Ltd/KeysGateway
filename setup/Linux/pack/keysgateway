@@ -2,47 +2,63 @@
 # keysgateway: runs the KeysGateway command line (/opt/keysgateway/KeysGateway.Server) with the configuration of the
 # installed service (/etc/keysgateway). The service itself is started by systemd (systemctl start keysgateway).
 #   keysgateway config validate | admin ... | token create | kmip-credential create ... | pepper create --out <file> | config init ...
-# Run as root and with the token pepper in place, the commands that need the pepper get its file
-# (/etc/keysgateway/secrets/token-pepper) as the service does; other users must name it themselves.
+#
+# Commands that open the data (config validate, admin, the server itself), run by root, run as the service user
+# keysgateway through systemd-run, with the token pepper as a credential the way the service gets it, so that files
+# they create belong to the service; without systemd they are refused for root (run them as the keysgateway user).
+# Run by another user they run as that user, without the pepper. token create and kmip-credential create <user> get
+# the pepper file when root runs them and names no pepper; pepper create, config init and help are passed through.
 set -eu
 
 server=/opt/keysgateway/KeysGateway.Server
 config=/etc/keysgateway
 pepper=/etc/keysgateway/secrets/token-pepper
 
-use_pepper=no
-if [ "$(id -u)" -eq 0 ] && [ -f "$pepper" ]; then
-    use_pepper=yes
-fi
+# run_data_command <arguments>: the commands are recognized by their first words, so the host options go after the
+# user's arguments (they also take precedence over host options the user gave).
+run_data_command() {
+    if [ "$(id -u)" -ne 0 ]; then
+        exec "$server" "$@" --contentRoot "$config"
+    fi
+    if [ ! -d /run/systemd/system ] || ! command -v systemd-run >/dev/null 2>&1; then
+        echo "keysgateway: as root, this command runs only through systemd (systemd-run), so that the files it creates" >&2
+        echo "belong to the service user. Without systemd, run it as that user, for example:" >&2
+        echo "  runuser -u keysgateway -- $server <command> --contentRoot $config" >&2
+        exit 1
+    fi
+    unit="keysgateway-cli-$$"
+    if [ -t 0 ] && [ -t 1 ]; then io=--pty; else io=--pipe; fi
+    if [ -f "$pepper" ]; then
+        # The credentials directory is known only inside the unit ($CREDENTIALS_DIRECTORY).
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        exec systemd-run --quiet --wait --collect "$io" --unit="$unit" \
+            -p User=keysgateway -p Group=keysgateway -p UMask=0077 -p WorkingDirectory=/var/lib/keysgateway \
+            -p "LoadCredential=token-pepper:$pepper" \
+            /bin/sh -c 'exec "$0" "$@" --KeysGateway:Vault:TokenPepperFile "$CREDENTIALS_DIRECTORY/token-pepper" --KeysGateway:Kmip:CredentialPepperFile "$CREDENTIALS_DIRECTORY/token-pepper"' \
+            "$server" "$@" --contentRoot "$config"
+    fi
+    exec systemd-run --quiet --wait --collect "$io" --unit="$unit" \
+        -p User=keysgateway -p Group=keysgateway -p UMask=0077 -p WorkingDirectory=/var/lib/keysgateway \
+        "$server" "$@" --contentRoot "$config"
+}
 
-# The commands are recognized by their first words, so the host options go after them.
 case "${1-}" in
     config)
         if [ "${2-}" = validate ]; then
-            shift 2
-            if [ "$use_pepper" = yes ]; then
-                exec "$server" config validate --contentRoot "$config" \
-                    --KeysGateway:Vault:TokenPepperFile "$pepper" --KeysGateway:Kmip:CredentialPepperFile "$pepper" "$@"
-            fi
-            exec "$server" config validate --contentRoot "$config" "$@"
+            run_data_command "$@"
         fi
-        # config init and help take no host options.
+        # config init and help take no host options and touch no data.
         exec "$server" "$@"
         ;;
     admin)
-        shift
-        if [ "$use_pepper" = yes ]; then
-            exec "$server" admin --contentRoot "$config" \
-                --KeysGateway:Vault:TokenPepperFile "$pepper" --KeysGateway:Kmip:CredentialPepperFile "$pepper" "$@"
-        fi
-        exec "$server" admin --contentRoot "$config" "$@"
+        run_data_command "$@"
         ;;
     token | kmip-credential)
         # Only when the user named neither a pepper file nor a pepper variable:
         # "token create" and "kmip-credential create <user>".
         words=2
         [ "$1" = kmip-credential ] && words=3
-        if [ "${2-}" = create ] && [ $# -eq "$words" ] && [ "$use_pepper" = yes ]; then
+        if [ "${2-}" = create ] && [ $# -eq "$words" ] && [ "$(id -u)" -eq 0 ] && [ -f "$pepper" ]; then
             exec "$server" "$@" --pepper-file "$pepper"
         fi
         exec "$server" "$@"
@@ -52,10 +68,6 @@ case "${1-}" in
         ;;
     *)
         # The server itself (normally started by systemd), with any host options given.
-        if [ "$use_pepper" = yes ]; then
-            exec "$server" --contentRoot "$config" \
-                --KeysGateway:Vault:TokenPepperFile "$pepper" --KeysGateway:Kmip:CredentialPepperFile "$pepper" "$@"
-        fi
-        exec "$server" --contentRoot "$config" "$@"
+        run_data_command "$@"
         ;;
 esac

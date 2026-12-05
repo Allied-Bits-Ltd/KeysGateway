@@ -81,7 +81,9 @@ check_unit() { # <root of an extracted package>
         'ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=%d/token-pepper --KeysGateway:Kmip:CredentialPepperFile=%d/token-pepper' \
         'LoadCredential=token-pepper:/etc/keysgateway/secrets/token-pepper' 'WorkingDirectory=/var/lib/keysgateway' \
         'StateDirectory=keysgateway' 'StateDirectoryMode=0700' 'UMask=0077' 'Restart=on-failure' 'RestartSec=10' \
-        'RestartPreventExitStatus=1' 'ReadWritePaths=/var/lib/keysgateway' 'CapabilityBoundingSet=' 'NoNewPrivileges=yes' \
+        'RestartPreventExitStatus=1 243' 'TimeoutStartSec=180' \
+        'AssertPathExists=/etc/keysgateway/appsettings.json' 'AssertPathExists=/etc/keysgateway/secrets/token-pepper' \
+        'ReadWritePaths=/var/lib/keysgateway' 'CapabilityBoundingSet=' 'NoNewPrivileges=yes' \
         'ProtectSystem=strict'; do
         grep -qxF "$line" "$unit" || fail "unit lacks '$line'"
     done
@@ -121,7 +123,7 @@ for deb in $debs; do
     version=$(dpkg-deb -f "$deb" Version)
     [ "$name" = "keysgateway_${version}_${arch}.deb" ] && pass "file name matches control" || fail "file name does not match keysgateway_${version}_${arch}.deb"
     case "$arch" in amd64|arm64) pass "architecture $arch" ;; *) fail "architecture $arch" ;; esac
-    [ "$(dpkg-deb -f "$deb" Depends)" = 'libc6, libssl3t64 | libssl3 | libssl1.1, zlib1g' ] && pass "Depends" || fail "Depends is '$(dpkg-deb -f "$deb" Depends)'"
+    [ "$(dpkg-deb -f "$deb" Depends)" = 'libc6, libgcc-s1, libstdc++6, libssl3t64 | libssl3 | libssl1.1, zlib1g' ] && pass "Depends" || fail "Depends is '$(dpkg-deb -f "$deb" Depends)'"
 
     rm -rf "$work/ctl" "$work/root"
     dpkg-deb -e "$deb" "$work/ctl"
@@ -165,8 +167,8 @@ for rpm in $rpms; do
     [ "$name" = "$nvr.$arch.rpm" ] && pass "file name matches header" || fail "file name does not match $nvr.$arch.rpm"
     case "$arch" in x86_64|aarch64) pass "architecture $arch" ;; *) fail "architecture $arch" ;; esac
     # rpmlib() features and the scriptlets' /bin/sh are added by rpmbuild; everything else must be the declared list.
-    rpmq -qpR "$rpm" | grep -v '^rpmlib(' | sed 's/ *$//' | grep -vx '/bin/sh' | sort > "$work/requires"
-    if [ "$(tr '\n' ' ' < "$work/requires")" = 'glibc openssl-libs zlib ' ]; then pass "Requires (no automatic dependencies)"; else fail "Requires are: $(tr '\n' ' ' < "$work/requires")"; fi
+    rpmq -qpR "$rpm" | grep -v '^rpmlib(' | sed 's/ *$//' | grep -vx '/bin/sh' | LC_ALL=C sort > "$work/requires"
+    if [ "$(tr '\n' ' ' < "$work/requires")" = 'glibc libgcc libstdc++ openssl-libs shadow-utils zlib ' ]; then pass "Requires (no automatic dependencies)"; else fail "Requires are: $(tr '\n' ' ' < "$work/requires")"; fi
     rpmq -qp --qf '%{RELEASE}' "$rpm" | grep -qx 1 && pass "release 1" || fail "release is not 1"
 
     for tag in PREIN POSTIN PREUN POSTUN; do

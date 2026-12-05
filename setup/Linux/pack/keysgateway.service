@@ -3,6 +3,9 @@ Description=KeysGateway key-management gateway (KMIP and Vault API)
 Documentation=file:///usr/share/doc/keysgateway/
 After=network-online.target
 Wants=network-online.target
+# Without a configuration or a token pepper the service cannot start: fail at once (no restart loop) instead.
+AssertPathExists=/etc/keysgateway/appsettings.json
+AssertPathExists=/etc/keysgateway/secrets/token-pepper
 
 [Service]
 Type=notify
@@ -18,12 +21,16 @@ StateDirectoryMode=0700
 UMask=0077
 Restart=on-failure
 RestartSec=10
-# Exit code 1 is an invalid configuration: restarting does not help.
-RestartPreventExitStatus=1
+# Exit code 1 is an invalid configuration and 243 a credential that cannot be loaded: restarting does not help.
+RestartPreventExitStatus=1 243
+# The start-up checks each backend (up to 20 seconds per check) before it reports ready.
+TimeoutStartSec=180
 
 # Hardening. Each option is verified with the running service by the package tests
 # (NoNewPrivileges, ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, CapabilityBoundingSet,
 # RestrictAddressFamilies, LockPersonality, ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs).
+# CapabilityBoundingSet is empty, so the service cannot listen on ports below 1024. AF_NETLINK is not allowed;
+# name resolution and the cloud SDKs are verified to work without it by the package tests.
 # A data directory other than /var/lib/keysgateway is added by the drop-in
 # /etc/systemd/system/keysgateway.service.d/data-dir.conf (ReadWritePaths=<directory>).
 NoNewPrivileges=yes

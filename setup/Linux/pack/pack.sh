@@ -18,6 +18,11 @@ out=$(cd "$4" && pwd)
 messages=$(cd "$5" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 maintainer=${KEYSGATEWAY_PACKAGE_MAINTAINER:-Allied Bits Ltd. <support@alliedbits.com>}
+# "Name <address>" with characters that are safe in the control file and in the sed substitution below.
+if ! printf '%s' "$maintainer" | grep -Eq "^[A-Za-z0-9 .,'()-]+ <[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+>\$"; then
+    echo "pack.sh: KEYSGATEWAY_PACKAGE_MAINTAINER '$maintainer' is not of the form 'Name <user@domain>'" >&2
+    exit 2
+fi
 
 case "$arch" in
     x64) deb_arch=amd64; rpm_arch=x86_64 ;;

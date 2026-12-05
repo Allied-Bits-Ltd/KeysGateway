@@ -14,7 +14,9 @@ Summary:        Key-management gateway with a KMIP server and a Vault API
 License:        LicenseRef-KeysGateway
 URL:            https://github.com/Allied-Bits-Ltd/KeysGateway
 AutoReqProv:    no
-Requires:       glibc, openssl-libs, zlib
+Requires:       glibc, libgcc, libstdc++, openssl-libs, zlib
+# The user and group are created with groupadd/useradd.
+Requires(pre):  shadow-utils
 
 %description
 KeysGateway gives databases and applications a KMIP server and a
@@ -35,7 +37,9 @@ config init) before starting the service.
 cp -a %{kg_root}/. %{buildroot}/
 
 %pre
-# Creates the system group and user keysgateway (kept on removal: files may still belong to them).
+# Creates the system group and user keysgateway (kept on removal: files may still belong to them). A failure fails
+# the installation.
+set -e
 if ! getent group keysgateway >/dev/null; then
     groupadd --system keysgateway
 fi
@@ -43,14 +47,16 @@ if ! getent passwd keysgateway >/dev/null; then
     useradd --system --gid keysgateway --home-dir /var/lib/keysgateway --no-create-home \
         --shell /usr/sbin/nologin --comment "KeysGateway service" keysgateway
 fi
-exit 0
 
 %post
 # Creates the directories, reloads systemd and enables the service on the first installation (without starting it:
 # there is no configuration yet). On a first installation existing directories get their owner and mode; a symbolic
-# link is refused.
+# link is refused. A failure to create a directory fails the installation; systemctl problems only warn.
+set -e
 first=no
-[ "$1" -eq 1 ] && first=yes
+if [ "$1" -eq 1 ]; then
+    first=yes
+fi
 setup_dir() {
     if [ -L "$1" ]; then
         echo "keysgateway: $1 is a symbolic link; refusing to use it" >&2
@@ -77,7 +83,6 @@ if [ "$first" = yes ]; then
     echo "KeysGateway is installed; keysgateway.service is enabled but not started."
     echo "Create the configuration in /etc/keysgateway (keysgateway config init), then: systemctl start keysgateway"
 fi
-exit 0
 
 %preun
 # Stops and disables the service when the package is erased (not on an upgrade).

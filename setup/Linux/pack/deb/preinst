@@ -1,6 +1,10 @@
 #!/bin/sh
 # keysgateway preinst: creates the system group and user keysgateway (kept on removal: files may still belong to them).
+# A reinstallation after "dpkg -r" (install <version>: the package was in the config-files state, and its removal
+# disabled the service) is marked, so that postinst treats it as a first installation.
 set -eu
+
+marker=/run/keysgateway-package-reinstall
 
 case "$1" in
     install | upgrade)
@@ -10,6 +14,10 @@ case "$1" in
         if ! getent passwd keysgateway >/dev/null; then
             useradd --system --gid keysgateway --home-dir /var/lib/keysgateway --no-create-home \
                 --shell /usr/sbin/nologin --comment "KeysGateway service" keysgateway
+        fi
+        rm -f "$marker"
+        if [ "$1" = install ] && [ -n "${2-}" ]; then
+            touch "$marker" 2>/dev/null || true
         fi
         ;;
     abort-upgrade)
