@@ -121,6 +121,7 @@ dotnet test --solution KeysGateway.slnx
 
 ## License
 
+
 KeysGateway is source-available, **not** open source. It is licensed under the PolyForm Noncommercial License 1.0.0
 or the PolyForm Free Trial License 1.0.0, or under a commercial license from Allied Bits Ltd., which any commercial
 deployment needs. See [LICENSE.md](LICENSE.md). Third-party components are listed in
