@@ -48,7 +48,7 @@ generator turns them into `ILogger` extension methods. The full rules are in
 ```json
 "LogKmipHandshakeFailed": "KMIP TLS handshake from {Remote} failed: {Reason}",
 "@LogKmipHandshakeFailed": {
-  "x-log-level": "Debug",
+  "x-log-level": "Warning",
   "x-log-event-id": 3003,
   "x-log-event-name": "LogHandshakeFailed",
   "placeholders": { "Remote": { "type": "String" }, "Reason": { "type": "String" } }
@@ -56,10 +56,11 @@ generator turns them into `ILogger` extension methods. The full rules are in
 ```
 
 - Keys start with `Log`. The call is `logger.LogKmipHandshakeFailed(remote, reason)`.
-- Placeholder types: `String`, `int`, and `num` or `double` for durations and large numbers (there is no `long`).
+- Placeholder types: `String` (the default), `int` and `long` for counts, sizes and offsets, `double` or `num` for
+  durations, and `bool`.
 - Event IDs come from the project's range in [Operations](docs/guide/operations.md#logs-and-event-ids): Core
-  1000–1999, KMIP 2000–3999, Vault 4000–4999, Server 5000–6999, Storage.Sql 7100–7199, Storage.Sqlite 7200–7299, AWS
-  8000–8099, Azure 8100–8199, audit 9000–9099. `LocalizationTests` checks the range and that each ID is unique.
+  1000–1999, KMIP 2000–3999, Vault 4000–4999, Server 5000–6999, Abstractions 7000–7099, Storage.Sql 7100–7199,
+  Storage.Sqlite 7200–7299, AWS 8000–8099, Azure 8100–8199, audit (Core) 9000–9099. `LocalizationTests` checks the range and that each ID is unique.
 - Add every new event to [operations.md](docs/guide/operations.md): to the event table for Information and above,
   to the "Debug and Trace events" tables for the rest.
 - Configuration paths, codes and identifiers go into placeholders, never into the translated text.
@@ -69,12 +70,17 @@ generator turns them into `ILogger` extension methods. The full rules are in
 ### Getting a logger into a component
 
 - A class built from options gets `public ILogger Logger { get; init; } = NullLogger.Instance;`, on the class or on
-  its options type. A store may take an optional `ILogger` constructor parameter instead. Never make a logger
-  required: library users and tests must be able to leave it out.
+  its options type. A store may take an optional `ILogger` constructor parameter instead (`ILogger? logger = null`).
+  In these library components the logger is never required: library users and tests must be able to leave it out.
+- Services that the server creates for the host (`KvService`, `ManagedObjectService`, `KmipEngine`,
+  `KmipTlsListener`, `ReadinessMonitor` and the like) take an `ILogger<T>` constructor parameter instead. Tests pass
+  `NullLogger<T>.Instance` or a `CollectingLoggerFactory` logger.
 - The server sets these from its `ILoggerFactory` in `GatewayComposer` and `BackendFactory`. The category is the class
   name.
 - Components built at start-up, before the host exists, get their loggers from the `DeferredLoggerFactory`, which
-  holds their events and writes them once the logging outputs start.
+  holds their events and writes them once the logging outputs start. It holds a limited number; any beyond that are
+  counted and reported as one warning. A replayed event carries the time of the replay, so put a time in the message
+  if it matters.
 - Pass the logger on to the helpers a component uses, so that their events carry the component's category.
 
 ### Logging outputs (providers)
