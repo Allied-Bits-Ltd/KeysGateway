@@ -34,7 +34,8 @@
          logs deleted, data kept
     Everything the test created is removed at the end. Builds N+1 and N+2 are made with build.ps1 -VersionOverride.
 .PARAMETER ArtifactsDir
-    The artifacts directory of the build under test. Default: <repository>/artifacts.
+    The artifacts directory of the build under test. Default: <repository>/artifacts. A folder with only packages/
+    (a build made on another computer) works too: the stage is then taken from the XCOPY package of the same build.
 .PARAMETER UnitOnly
     Only part 1 (no elevation needed).
 .PARAMETER RequireAllArchitectures
@@ -69,6 +70,7 @@ function Check([string] $Name, [bool] $Condition, [string] $Detail = '') {
 function Get-HostRid { return 'win-' + [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant() }
 
 function Exit-WithResult {
+    if ($script:unpackRoot) { Remove-Item -LiteralPath $script:unpackRoot -Recurse -Force -ErrorAction SilentlyContinue }
     if ($script:failures.Count -gt 0) {
         Write-Host "Windows installer test FAILED: $($script:failures.Count) check(s): $($script:failures -join '; ')"
         exit 1
@@ -85,7 +87,30 @@ Check 'kg-setup.ps1 parses in Windows PowerShell 5.1' ($LASTEXITCODE -eq 0)
 $helperBytes = [System.IO.File]::ReadAllBytes($helper)
 Check 'kg-setup.ps1 is UTF-8 with a BOM' ($helperBytes[0] -eq 0xEF -and $helperBytes[1] -eq 0xBB -and $helperBytes[2] -eq 0xBF)
 $hostRid = Get-HostRid
-$stageExe = Join-Path $ArtifactsDir 'stage' $hostRid 'KeysGateway.Server.exe'
+
+# The stage of a runtime identifier: stage/<rid> of a local build, else the XCOPY package of the same build, unpacked
+# into a temporary folder (packages built on another computer, such as a signed release, come without the stage).
+$script:unpackRoot = $null
+function Get-StageDirectory([string] $Rid) {
+    $stage = Join-Path $ArtifactsDir 'stage' $Rid
+    if (Test-Path -LiteralPath (Join-Path $stage 'build-manifest.json')) { return $stage }
+    $zip = Join-Path $ArtifactsDir 'packages' "keysgateway-$version-$Rid.zip"
+    if (-not (Test-Path -LiteralPath $zip)) { return $null }
+    if (-not $script:unpackRoot) {
+        $script:unpackRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('kg-installer-test-stage-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    }
+    $target = Join-Path $script:unpackRoot $Rid
+    if (-not (Test-Path -LiteralPath $target)) {
+        Expand-Archive -LiteralPath $zip -DestinationPath $target
+        Write-Host "  note no stage folder for $Rid; using the XCOPY package $zip"
+    }
+    $inner = Join-Path $target "keysgateway-$version-$Rid"
+    if (Test-Path -LiteralPath (Join-Path $inner 'build-manifest.json')) { return $inner }
+    return $null
+}
+
+$hostStage = Get-StageDirectory $hostRid
+$stageExe = if ($hostStage) { Join-Path $hostStage 'KeysGateway.Server.exe' } else { Join-Path $ArtifactsDir 'stage' $hostRid 'KeysGateway.Server.exe' }
 $unit = Join-Path $PSScriptRoot 'kg-setup-unit-test.ps1'
 & $powershell -NoProfile -ExecutionPolicy Bypass -File $unit -ServerPath $stageExe | ForEach-Object { Write-Host "    $_" }
 Check 'kg-setup.ps1 unit tests (Windows PowerShell 5.1)' ($LASTEXITCODE -eq 0)
@@ -101,8 +126,13 @@ foreach ($rid in 'win-x64', 'win-arm64') {
     Check "$rid installer exists" $true
     $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
     Check "$rid installer version info is $version" ("$($info.ProductVersion)".Trim().TrimEnd([char] 0) -eq $version) "[$($info.ProductVersion)]"
-    $manifest = Get-Content -LiteralPath (Join-Path $ArtifactsDir 'stage' $rid 'build-manifest.json') -Raw | ConvertFrom-Json
     $signature = Get-AuthenticodeSignature -LiteralPath $setup
+    $stage = Get-StageDirectory $rid
+    if (-not $stage) {
+        Check "$rid build manifest found" $false "neither stage\$rid nor packages\keysgateway-$version-$rid.zip"
+        continue
+    }
+    $manifest = Get-Content -LiteralPath (Join-Path $stage 'build-manifest.json') -Raw | ConvertFrom-Json
     if ($manifest.signed) { Check "$rid installer is signed (stage signed)" ($signature.Status -eq 'Valid') "$($signature.Status)" }
     else { Write-Host "  note $rid stage unsigned; installer signature: $($signature.Status)" }
 }
@@ -136,6 +166,7 @@ if ($existing.Count -gt 0) {
 }
 $setupN = Join-Path $ArtifactsDir 'packages' "KeysGateway-$version-$hostRid-setup.exe"
 if (-not (Test-Path -LiteralPath $setupN)) { Write-Host "Build the installer first: $setupN is missing."; exit 2 }
+if (-not (Test-Path -LiteralPath $stageExe)) { Write-Host "No KeysGateway.Server.exe for $hostRid (stage or XCOPY package): $stageExe"; exit 2 }
 
 # In the administrator's own temporary folder (not readable by other users).
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('kg-installer-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))

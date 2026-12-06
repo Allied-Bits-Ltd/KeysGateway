@@ -323,7 +323,9 @@ Run the build with `-Packages windows` first. Without elevation (or with `-UnitO
 installer files: the installer of the host architecture must exist, and a missing one of the other architecture
 is a note unless `-RequireAllArchitectures` is given (the release workflow gives it). Run elevated, it also installs, upgrades (two more builds made with `-VersionOverride`), repairs and
 uninstalls the real service for the host architecture; it refuses to run when KeysGateway is already installed and
-removes everything it created at the end.
+removes everything it created at the end. `-ArtifactsDir` may also name a folder that holds only `packages/`, such as
+a signed release built on another computer: the build manifest and `KeysGateway.Server.exe` then come from the
+XCOPY package (`keysgateway-<version>-<rid>.zip`) of the same build.
 
 ```powershell
 pwsh setup/test/run-linux-tests.ps1 -ArtifactsDir <dir N> -NextArtifactsDir <dir N+1> -DockerContext <name> [-Arch x64|arm64] [-Distributions ubuntu-24.04,debian-12,rocky-9] [-ScriptsFromSource] [-KeepContainers]
