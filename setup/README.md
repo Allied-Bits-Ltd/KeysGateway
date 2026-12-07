@@ -168,8 +168,9 @@ AF_NETLINK; the package tests check it).
 
 `keysgateway` adds `--contentRoot /etc/keysgateway` (after the user's arguments, because the server recognizes a
 command by its first words). The server itself and `admin ...` (which open the data) and `config validate` (offline,
-but it must check what the service user can read), run by root, run as the service user through `systemd-run --wait --collect` (`--pty` on a terminal, `--pipe`
-otherwise; the exit code is passed through) with `User=keysgateway`, `UMask=0077`, working directory
+but it must check what the service user can read), run by root, run as the service user through `systemd-run --wait --collect` (`--pty` on a terminal; otherwise
+systemd writes the output into two files of a private directory under `/run`, printed when the command ends, because
+SELinux may refuse the `--pipe` file-descriptor passing; the exit code is passed through) with `User=keysgateway`, `UMask=0077`, working directory
 `/var/lib/keysgateway` and, when it exists, the token pepper as the credential `token-pepper` (both pepper settings
 point at it), so that files they create belong to the service. Without systemd they are refused for root (run them as
 the keysgateway user). The transient unit gets the development keys of an evaluation configuration
@@ -180,7 +181,7 @@ managed identity), or the AWS shared files in the service user's home directory
 (`/var/lib/keysgateway/.aws/credentials` and `config`, owner keysgateway, 0600), which the service and the
 `systemd-run` units both read (systemd sets `HOME` from the user's entry), or a certificate file named in the
 configuration (Azure client certificate). Variables that exist only in a drop-in can be given to one command with
-`systemd-run --wait --pipe -p User=keysgateway -p EnvironmentFile=<file> /opt/keysgateway/KeysGateway.Server <command>
+`systemd-run --wait --pty -p User=keysgateway -p EnvironmentFile=<file> /opt/keysgateway/KeysGateway.Server <command>
 --contentRoot /etc/keysgateway`. Run by another user, these commands run as that user without the pepper. `token
 create` and `kmip-credential create <user>` run as root get `--pepper-file /etc/keysgateway/secrets/token-pepper`
 when no pepper is named; `pepper create`, `config init` and `config help` are passed through unchanged, except that

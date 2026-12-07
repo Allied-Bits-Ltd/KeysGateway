@@ -91,8 +91,22 @@ installed_version() {
     if [ "$kind" = deb ]; then
         [ "$(package_status)" = installed ] && dpkg-query -W -f='${Version}' keysgateway
     else
-        rpm -q --qf '%{VERSION}-%{RELEASE}' keysgateway 2> /dev/null
+        # rpm -q prints "package keysgateway is not installed" to standard output when it is not installed.
+        local v
+        v=$(rpm -q --qf '%{VERSION}-%{RELEASE}' keysgateway 2> /dev/null) && printf '%s' "$v"
     fi
+    return 0
+}
+# unit_run <systemd-run arguments...>: runs a transient unit as the wrapper does without a terminal (systemd writes
+# the output into files; no --pipe, which SELinux may refuse) and prints its output; returns the unit's exit code.
+unit_run() {
+    local d urc=0
+    d=$(S mktemp -d /run/kghost-unit.XXXXXX) || return 1
+    S systemd-run --quiet --wait --collect -p StandardInput=null -p "StandardOutput=file:$d/stdout" \
+        -p "StandardError=file:$d/stderr" "$@" || urc=$?
+    S cat "$d/stdout" "$d/stderr" 2> /dev/null
+    S rm -rf -- "$d"
+    return "$urc"
 }
 
 # ------------------------------------------------------------------------------------------------ preconditions
@@ -129,7 +143,7 @@ for path in /etc/keysgateway "$data_dir" "$dropins" "$install_log" /usr/lib/syst
 done
 if [ "$(systemctl show -p LoadState --value "$unit" 2> /dev/null)" = loaded ]; then existing+=("unit $unit (loaded)"); fi
 for port in "$vault_port" "$health_port"; do
-    if S ss -Hltn "sport = :$port" 2> /dev/null | grep -q .; then existing+=("a listener on port $port"); fi
+    if [ -n "$(S ss -Hltn "sport = :$port" 2> /dev/null)" ]; then existing+=("a listener on port $port"); fi
 done
 if [ ${#existing[@]} -gt 0 ]; then
     echo "linux-host-test.sh: KeysGateway (or something on its test ports) is already on this host; nothing was changed:" >&2
@@ -191,7 +205,9 @@ cleanup() {
         if S test -e "$path" || S test -L "$path"; then leftovers+=("$path"); fi
     done
     [ "$(systemctl show -p LoadState --value "$unit" 2> /dev/null)" = loaded ] && leftovers+=("unit $unit (still loaded)")
-    systemctl list-units --all --no-legend 'keysgateway*' 'kghost-*' 2> /dev/null | grep -q . && leftovers+=("units: $(systemctl list-units --all --no-legend 'keysgateway*' 'kghost-*' | tr -s ' ' | paste -sd ';')")
+    local units
+    units=$(systemctl list-units --all --no-legend 'keysgateway*' 'kghost-*' 2> /dev/null | tr -s ' ' | paste -sd ';')
+    [ -n "$units" ] && leftovers+=("units: $units")
     if [ ${#leftovers[@]} -eq 0 ]; then
         echo "host clean: no keysgateway package, user, group, /etc/keysgateway, $data_dir, unit, drop-ins, install log or test directories"
     else
@@ -368,7 +384,7 @@ owners=$(S find "$data_dir" -printf '%u:%g %m %p\n')
 printf '%s\n' "$owners" | sed 's/^/     > /'
 check "3: nothing under $data_dir belongs to root (all keysgateway)" bash -c "test -z \"\$(sudo -n find $data_dir ! -user keysgateway -o ! -group keysgateway)\""
 check "3: the metadata store exists" S test -s "$data_dir/meta.db"
-run_cmd S systemd-run --quiet --wait --pipe --collect --unit="kghost-whoami-$$" -p User=keysgateway -p Group=keysgateway /usr/bin/id -un
+run_cmd unit_run --unit="kghost-whoami-$$" -p User=keysgateway -p Group=keysgateway /usr/bin/id -un
 check "3: systemd-run -p User=keysgateway (as the wrapper uses it) runs as keysgateway" test "$out" = keysgateway
 
 # ------------------------------------------------------------------------------------------------ 4. name resolution
@@ -378,13 +394,21 @@ sandbox=(-p User=keysgateway -p Group=keysgateway -p NoNewPrivileges=yes -p Prot
     -p CapabilityBoundingSet= -p LockPersonality=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
     -p UMask=0077)
 if getent ahosts "$public_name" > /dev/null 2>&1; then
-    run_cmd S systemd-run --quiet --wait --pipe --collect --unit="kghost-dns-$$" "${sandbox[@]}" \
+    run_cmd unit_run --unit="kghost-dns-$$" "${sandbox[@]}" \
         -p 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' getent ahosts "$public_name"
     expect_rc "4: getent ahosts $public_name works with the unit's sandbox (no AF_NETLINK)" 0
-    run_cmd S systemd-run --quiet --wait --pipe --collect --unit="kghost-dnsneg-$$" "${sandbox[@]}" \
-        -p 'RestrictAddressFamilies=AF_UNIX' getent ahosts "$public_name"
-    if [ "$rc" -ne 0 ]; then pass "4: and fails with RestrictAddressFamilies=AF_UNIX (the restriction is in force; exit $rc)"; else fail "4: resolution still works with AF_UNIX only: the restriction is not in force"; fi
-    run_cmd S systemd-run --quiet --wait --pipe --collect --unit="kghost-https-$$" "${sandbox[@]}" \
+    # Whether the restriction is in force is checked with a TCP connection to the service's health port, not with name
+    # resolution: through nss-resolve (Fedora) names are resolved by systemd-resolved over a Unix socket, which works
+    # with AF_UNIX alone.
+    # shellcheck disable=SC2016 # $0 is expanded by the inner bash
+    tcp_probe=(/bin/bash -c 'exec 3<> "/dev/tcp/127.0.0.1/$0"' "$health_port")
+    run_cmd unit_run --unit="kghost-tcp-$$" "${sandbox[@]}" \
+        -p 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' "${tcp_probe[@]}"
+    expect_rc "4: a TCP connection to 127.0.0.1:$health_port works with the unit's address families" 0
+    run_cmd unit_run --unit="kghost-tcpneg-$$" "${sandbox[@]}" \
+        -p 'RestrictAddressFamilies=AF_UNIX' "${tcp_probe[@]}"
+    if [ "$rc" -ne 0 ]; then pass "4: and fails with RestrictAddressFamilies=AF_UNIX (the restriction is in force; exit $rc)"; else fail "4: a TCP connection still works with AF_UNIX only: the restriction is not in force"; fi
+    run_cmd unit_run --unit="kghost-https-$$" "${sandbox[@]}" \
         -p 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' curl -s -o /dev/null -w '%{http_code}\n' --max-time 15 "https://$public_name/"
     if [ "$rc" -eq 0 ] && [[ $out =~ ^[1-5][0-9][0-9]$ ]]; then
         pass "4: an HTTPS request to $public_name works in the sandbox (HTTP $out)"

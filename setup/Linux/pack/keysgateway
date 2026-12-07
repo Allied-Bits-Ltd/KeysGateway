@@ -35,17 +35,42 @@ run_data_command() {
         exit 1
     fi
     unit="keysgateway-cli-$$"
-    if [ -t 0 ] && [ -t 1 ]; then io=--pty; else io=--pipe; fi
+    if [ -t 0 ] && [ -t 1 ]; then
+        io=--pty
+        status=0
+        start_unit "$@" || status=$?
+        exit "$status"
+    fi
+    # Without a terminal, not --pipe: that hands this shell's standard input, output and error to systemd over D-Bus,
+    # and SELinux policies may refuse that for pipes and files (Fedora 44: "Failed to start transient service unit:
+    # Connection reset by peer"). systemd writes the output into two files of a private directory instead; they are
+    # printed (output, then errors) when the command has ended. Standard input is empty; the commands read none.
+    out_dir=$(mktemp -d /run/keysgateway-cli.XXXXXX)
+    trap 'rm -rf -- "$out_dir"' EXIT
+    trap 'exit 130' HUP INT TERM
+    io="-p StandardInput=null -p StandardOutput=file:$out_dir/stdout -p StandardError=file:$out_dir/stderr"
+    status=0
+    start_unit "$@" || status=$?
+    cat "$out_dir/stdout" 2>/dev/null || true
+    cat "$out_dir/stderr" >&2 2>/dev/null || true
+    exit "$status"
+}
+
+# start_unit <arguments>: runs the server in a transient unit as the service user; $unit names the unit and $io holds
+# the systemd-run options for standard input and output (words without spaces, split on purpose).
+start_unit() {
     if [ -f "$pepper" ]; then
         # The credentials directory is known only inside the unit ($CREDENTIALS_DIRECTORY).
-        # shellcheck disable=SC2016 # expanded by the inner shell
-        exec systemd-run --quiet --wait --collect "$io" --unit="$unit" \
+        # shellcheck disable=SC2016,SC2086 # $CREDENTIALS_DIRECTORY is expanded by the inner shell; $io is split
+        systemd-run --quiet --wait --collect $io --unit="$unit" \
             -p User=keysgateway -p Group=keysgateway -p UMask=0077 -p WorkingDirectory=/var/lib/keysgateway \
             -p "LoadCredential=token-pepper:$pepper" -p "EnvironmentFile=-$development_env" \
             /bin/sh -c 'exec "$0" "$@" --KeysGateway:Vault:TokenPepperFile "$CREDENTIALS_DIRECTORY/token-pepper" --KeysGateway:Kmip:CredentialPepperFile "$CREDENTIALS_DIRECTORY/token-pepper"' \
             "$server" "$@" --contentRoot "$config"
+        return
     fi
-    exec systemd-run --quiet --wait --collect "$io" --unit="$unit" \
+    # shellcheck disable=SC2086 # $io is split on purpose
+    systemd-run --quiet --wait --collect $io --unit="$unit" \
         -p User=keysgateway -p Group=keysgateway -p UMask=0077 -p WorkingDirectory=/var/lib/keysgateway \
         -p "EnvironmentFile=-$development_env" \
         "$server" "$@" --contentRoot "$config"
