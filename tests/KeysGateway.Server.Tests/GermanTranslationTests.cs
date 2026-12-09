@@ -80,8 +80,9 @@ public sealed class GermanTranslationTests
             }
 
             // Wrapped like the English text: no prose line is wider than the widest English one.
-            int width = ServerMessages.AdminHelp.GetValue(CultureInfo.InvariantCulture).Split('\n').Max(l => l.Length);
-            Assert.All(help.ReplaceLineEndings("\n").Split('\n'), l => Assert.True(l.Length <= width, l));
+            static bool IsProse(string line) => !line.StartsWith("  admin ", StringComparison.Ordinal);
+            int width = ServerMessages.AdminHelp.GetValue(CultureInfo.InvariantCulture).Split('\n').Where(IsProse).Max(l => l.Length);
+            Assert.All(help.ReplaceLineEndings("\n").Split('\n').Where(IsProse), l => Assert.True(l.Length <= width, l));
         }
         finally
         {

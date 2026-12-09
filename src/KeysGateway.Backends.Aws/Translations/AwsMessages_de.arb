@@ -3,7 +3,7 @@
   "CallTimedOut": "Der Aufruf {Service} {Operation} wurde nicht innerhalb des Zeitlimits für Vorgänge abgeschlossen.",
   "RequestDenied": "{Service} hat die Anfrage {Operation} verweigert (Zugriff verweigert oder ungültige Anmeldeinformationen). Prüfen Sie die IAM-Berechtigungen und Anmeldeinformationen des Gateways.",
   "RequestThrottled": "{Service} hat die Anfrage {Operation} gedrosselt.",
-  "RequestServiceError": "{Service} hat die Anfrage {Operation} mit einem Dienstfehler beantwortet.",
+  "RequestServiceError": "Die Anfrage {Operation} ist bei {Service} mit einem Dienstfehler fehlgeschlagen.",
   "RequestRejected": "{Service} hat die Anfrage {Operation} abgelehnt ({Code}).",
   "ServiceUnreachable": "{Service} war für {Operation} nicht erreichbar.",
   "RegionRequired": "Die AWS-Region ist erforderlich.",
