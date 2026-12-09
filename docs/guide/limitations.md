@@ -35,7 +35,9 @@ a wrap succeeds even when the key is disabled or deleted. To avoid creating keys
 refuses wraps once a readiness check (`Health:Interval`, default 30 seconds) finds the KEK unusable: disabled, deleted,
 expired, not yet valid, without the wrapKey or unwrapKey operation, or of the wrong type. Wraps resume after a check
 finds it usable again. Between the change and the next check, wraps still succeed; a shorter `Health:Interval` makes
-that window smaller. Access denied, purge protection off and outages do not stop wraps.
+that window smaller. Access denied, purge protection off and outages do not stop wraps. The readiness checks run only
+while the health endpoints are served (`Health:Enabled`, plus the Vault API or `Health:Url`). With them off, the KEK is
+checked only at start-up, so this refusal and the rotation pickup below never happen.
 
 **Azure KEK rotation.** After you rotate the KEK, new wraps move to the new version at the next readiness check, if the
 configured `KeyId` has no version; until then they use the previous version. Unwrapping old and new records is not
@@ -100,7 +102,6 @@ refused with Invalid Field.
   read 2.0 responses, so only KMIP 1.2 to 1.4 were run with it.
 - **kmipclient built from source.** The pg_tde runs used the real client inside the pg_tde binaries, but kmipclient was
   not built and tested on its own.
-- **MySQL and MongoDB** have not been tested end to end over KMIP or Vault.
 
 ## Vault API coverage
 
@@ -184,7 +185,6 @@ These values are not configurable in 1.0:
 | KMIP request size | 1 MiB |
 | KMIP handshakes in progress | 64 in total, 8 per source address |
 | KMIP handshake timeout | 10 seconds |
-| KMIP idle timeout | 120 seconds |
 | KMIP message read timeout | 30 seconds |
 | Vault request body | 1 MiB |
 | Locate results per request | 1,000 |
@@ -201,6 +201,29 @@ check left out applies only to the SQLite store). Not exercised:
 
 - pg_tde 2.3.0 from an official Percona build (none was published at the time of testing);
 - a standby during a gateway outage, failover and promotion, and `pg_tde_rewind`.
+
+## MySQL and MongoDB coverage
+
+Percona Server for MySQL 8.4.11 (official image `percona/percona-server:8.4.11-12`) passed 104 of 104 end-to-end
+checks with `component_keyring_kmip` and `component_keyring_vault`, and Percona Server for MongoDB 8.0.38 (official
+image `percona/percona-server-mongodb:8.0.38-16`) passed 62 of 62 over KMIP and Vault, all with the development
+backends (`interop/mysql`, `interop/mongodb`). Both cover start-up with the key store, encrypted data, master key
+rotation, restarts of the database and of the gateway, a gateway outage and wrong credentials; see the READMEs there.
+
+What these clients need from the configuration (details in [clients.md](clients.md#percona-server-for-mysql)):
+
+- The MySQL KMIP keyring keeps one connection open and does not reconnect before a request, so
+  `Kmip:IdleTimeoutSeconds` must be 0 or longer than any pause between its key operations. With the default of 120
+  seconds, the first key operation after a pause fails.
+- MySQL binary log master key rotation destroys keys and registers a key under a destroyed name again: the KMIP client
+  rule needs `Destroy` and the namespace `AllowDestroy`. Without them the rotation fails, and in the test the
+  half-done rotation left mysqld unable to start. The MySQL Vault keyring rewrites deleted paths, so its mount must be
+  `Versioned`.
+- Both MySQL and MongoDB activate the KMIP keys they register (`Lifecycle`). MongoDB's KMIP keys have no name.
+
+Not exercised: Percona Server for MySQL 8.0 and 9.x, MongoDB 6.0, 7.0 and 8.3, MongoDB Enterprise, replication and
+replica sets, the MySQL `object_group` setting and `keyring_udf` functions, revoking MongoDB's key while it runs, and
+the AWS and Azure backends with these clients.
 
 ## Platform notes
 

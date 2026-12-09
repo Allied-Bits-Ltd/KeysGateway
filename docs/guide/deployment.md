@@ -75,8 +75,14 @@ There is no Production setup without a cloud key protector.
 
 ## Cloud prerequisites
 
-The permissions below were checked against live AWS and Azure accounts: pg_tde ran end to end with a gateway that had
-only these permissions. Check them in a test account of your own before you rely on them.
+The permissions below were checked against live AWS and Azure accounts: pg_tde ran end to end (72 of 72 checks) with a
+gateway that had only these permissions. pg_tde does not use the destroy and purge paths. The backend test suites
+checked those paths live, but with broader test identities: the same Secrets Manager actions plus `DescribeSecret` on
+AWS, and Key Vault Secrets Officer on Azure. Check them in a test account of your own before you rely on them.
+
+Changes to the KEK do not reach the gateway at once. Disabling or deleting the KEK (on AWS, scheduling its deletion)
+stops unwraps after about a minute on AWS KMS, and after about 5 seconds on Azure Key Vault. See
+[Limitations](limitations.md#live-cloud-services) for the measured times.
 
 ### AWS
 
@@ -145,6 +151,9 @@ An IAM policy for one backend with the default prefix `keysgateway`:
 
 Notes:
 
+- The live test used this policy with two narrowings: the KMS statement matched the key by a resource tag
+  (`aws:ResourceTag/<tag>` condition) instead of its ARN, and the secrets statement used the test's own prefix. Both
+  work, if you prefer them.
 - If the key policy does not delegate to IAM, grant the KMS actions to the role in the key policy itself.
 - With `AllowedKeyArns` (for example the previous KEK during a migration), add `kms:Decrypt` on those keys.
 - With `SqliteMaterial` as the store, only the KMS statement is needed.
@@ -169,6 +178,13 @@ Prefer a role over static keys.
 
 The server checks all of this at start-up and for readiness.
 
+The live test used an RSA 3072 key with `RSA-OAEP-256`, and the key permitted only `wrapKey` and `unwrapKey`. That
+is enough. `A256KW` with an `oct-HSM` key was not tested against a live vault. After a key rotation, if `KeyId` names
+no version, the next readiness check (every `Health:Interval`, 30 seconds by default) moves new wraps to the new
+version. Keys wrapped by older versions still unwrap. The readiness checks run only while the health endpoints are
+served: `Health:Enabled`, plus the Vault API or `Health:Url`. Without them, the gateway keeps wrapping with the version it found at start-up. It also
+doesn't refuse wraps after the key is disabled or deleted (see [Limitations](limitations.md#live-cloud-services)).
+
 **The secrets vault.** Soft-delete retention is fixed when the vault is created (7 to 90 days). It decides how long a
 deleted record stays recoverable. The secrets can live in the same vault as the KEK or in another one.
 
@@ -183,8 +199,37 @@ The gateway purges records in two cases: orphaned records left by interrupted wr
 the identity lacks the purge permission, or the vault has purge protection, these records stay soft-deleted until the
 retention period ends.
 
-Key Vault Secrets Officer also grants the backup and restore of secrets, which the gateway does not use. A custom role
-with only the secret data actions the gateway needs is tighter; check it in a test vault before you use it.
+**Narrower roles (tested).** The live test gave the gateway these narrower assignments:
+
+- **The KEK:** Key Vault Crypto Service Encryption User, assigned on the key alone, not on the vault. The assignment
+  survived deleting and recovering the key.
+- **The secrets vault:** a custom role with only the seven secret data actions the gateway uses. Key Vault Secrets
+  Officer also grants backup and restore, which the gateway doesn't need.
+
+```json
+{
+  "Name": "KeysGateway secrets",
+  "IsCustom": true,
+  "Description": "The secret data actions of the KeysGateway Azure secrets store.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.KeyVault/vaults/secrets/getSecret/action",
+    "Microsoft.KeyVault/vaults/secrets/setSecret/action",
+    "Microsoft.KeyVault/vaults/secrets/readMetadata/action",
+    "Microsoft.KeyVault/vaults/secrets/update/action",
+    "Microsoft.KeyVault/vaults/secrets/delete",
+    "Microsoft.KeyVault/vaults/secrets/recover/action",
+    "Microsoft.KeyVault/vaults/secrets/purge/action"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": [ "/subscriptions/<subscription-id>/resourceGroups/<resource-group>" ]
+}
+```
+
+Create it with `az role definition create --role-definition @keysgateway-secrets-role.json` and assign it on the
+secrets vault. Leave out `purge/action` if the gateway should never purge. Records then stay soft-deleted until the
+retention period ends, as described above.
 
 **Credentials.** Set `Backends:<name>:AzureCredential`:
 

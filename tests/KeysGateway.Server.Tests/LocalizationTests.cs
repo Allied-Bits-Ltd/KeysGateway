@@ -15,6 +15,7 @@ namespace KeysGateway.Server.Tests;
 /// The messages come from the translation files: no hard-coded message text in the sources, every translation set is
 /// switched by the language setting, and the translations are consistent.
 /// </summary>
+[Collection(ProcessLanguage.Collection)]
 public sealed partial class LocalizationTests
 {
     /// <summary>Marks a line (or the line after a comment line that holds it) whose text must not be translated.</summary>
@@ -165,8 +166,11 @@ public sealed partial class LocalizationTests
             Assert.Equal(GatewayLocalization.Outcome.Applied, GatewayLocalization.Apply("en-GB"));
             Assert.All(GatewayLocalization.Managers, m => Assert.Equal("en-GB", m.CurrentCulture.Name));
 
-            Assert.Equal(GatewayLocalization.Outcome.NoTranslation, GatewayLocalization.Apply("de-AT"));
-            Assert.Contains("'de-AT'", GatewayLocalization.Warning(GatewayLocalization.Outcome.NoTranslation, "de-AT"), StringComparison.Ordinal);
+            Assert.Equal(GatewayLocalization.Outcome.Applied, GatewayLocalization.Apply("de-AT"));
+            Assert.All(GatewayLocalization.Managers, m => Assert.Equal("de-AT", m.CurrentCulture.Name));
+
+            Assert.Equal(GatewayLocalization.Outcome.NoTranslation, GatewayLocalization.Apply("fr-CA"));
+            Assert.Contains("'fr-CA'", GatewayLocalization.Warning(GatewayLocalization.Outcome.NoTranslation, "fr-CA"), StringComparison.Ordinal);
 
             Assert.Equal(GatewayLocalization.Outcome.InvalidCulture, GatewayLocalization.Apply("not a culture!"));
             Assert.All(GatewayLocalization.Managers, m => Assert.Equal(CultureInfo.InvariantCulture, m.CurrentCulture));

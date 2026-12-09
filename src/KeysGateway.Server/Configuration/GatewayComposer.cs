@@ -27,6 +27,9 @@ namespace KeysGateway.Server.Configuration;
 internal static class GatewayComposer
 {
     private const string Kmip = nameof(GatewayConfiguration.Kmip);
+
+    /// <summary>The largest KMIP idle timeout that can be configured (7 days), apart from 0 (no idle timeout).</summary>
+    private const int MaxIdleTimeoutSeconds = 7 * 24 * 3600;
     private const string Vault = nameof(GatewayConfiguration.Vault);
 
     /// <summary>
@@ -564,6 +567,15 @@ internal static class GatewayComposer
         if (kmip.MaxConnections is < 1 or > 100000)
         {
             errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.MaxConnections)), 1, 100000, kmip.MaxConnections));
+        }
+
+        if (kmip.IdleTimeoutSeconds is < 0 or > MaxIdleTimeoutSeconds)
+        {
+            errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.IdleTimeoutSeconds)), 0, MaxIdleTimeoutSeconds, kmip.IdleTimeoutSeconds));
+        }
+        else
+        {
+            options.IdleTimeout = kmip.IdleTimeoutSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(kmip.IdleTimeoutSeconds);
         }
 
         if (Enum.TryParse(kmip.RevocationMode, ignoreCase: false, out X509RevocationMode revocation) && Enum.IsDefined(revocation))

@@ -73,6 +73,7 @@ internal static class EffectiveConfigurationLog
             kmip.Address,
             kmip.Port,
             kmip.MaxConnections,
+            kmip.IdleTimeoutSeconds,
             kmip.RevocationMode,
             kmip.TrustedClientCaPaths.Count,
             kmip.ClientRules.Count,

@@ -1,0 +1,123 @@
+# Percona Server for MySQL (percona/percona-server:8.4.11-12), 2026-12-05
+--    Setup: PKI, secrets, gateway configuration (image percona/percona-server:8.4.11-12)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (KMIP :25696, Vault :28200)
+--    MySQL with component_keyring_kmip: start-up with the keyring
+PASS  container created
+PASS  keyring manifest and configuration installed
+PASS  mysqld initialises and starts with the keyring
+PASS  mysqld ready
+PASS  keyring component is Active
+--    MySQL (kmip): encrypted data
+PASS  create encrypted table (default_table_encryption)
+PASS  table is encrypted
+PASS  explicitly encrypted table
+PASS  unencrypted control table
+PASS  encrypt the mysql system tablespace
+PASS  mysql system tablespace is encrypted
+PASS  redo log encryption on
+PASS  undo tablespaces encrypted
+PASS  binary log encrypted
+PASS  data readable
+--    MySQL (kmip): master key rotation
+PASS  ALTER INSTANCE ROTATE INNODB MASTER KEY
+PASS  rotate again
+PASS  ALTER INSTANCE ROTATE BINLOG MASTER KEY
+PASS  the new master keys were registered at the gateway
+PASS  data readable after rotation
+PASS  rotation after the connection was idle for 130 s
+PASS  new rows after rotation
+--    MySQL (kmip): restart reads the keys back from the gateway
+PASS  mysqld restarts
+PASS  keyring component is Active after restart
+PASS  data readable after restart
+PASS  explicitly encrypted table readable
+PASS  no plaintext in the encrypted table files
+PASS  plaintext visible in the unencrypted control table (the file check works)
+PASS  no plaintext in the redo log
+PASS  no plaintext in the binary logs
+PASS  no plaintext in the undo tablespaces
+--    MySQL (kmip): gateway restart
+PASS  gateway stops
+PASS  gateway restarts
+PASS  mysqld restarts against the restarted gateway
+PASS  keyring component is Active
+PASS  data readable
+--    MySQL (kmip): gateway outage
+PASS  gateway stops
+PASS  encrypted data cannot be read while the gateway is down
+PASS  gateway back
+PASS  mysqld recovers after the gateway returns
+PASS  mysqld ready
+PASS  keyring component is Active
+PASS  data intact after the outage
+--    MySQL (kmip): wrong credential
+PASS  valid but unmapped client certificate: encrypted data refused
+PASS  client certificate from an untrusted CA: encrypted data refused
+PASS  gateway certificate not issued by the configured server CA: keyring refuses it
+PASS  correct credential restored: mysqld restarts
+PASS  mysqld ready
+PASS  keyring component is Active
+PASS  data readable
+--    MySQL with component_keyring_vault: start-up with the keyring
+PASS  container created
+PASS  keyring manifest and configuration installed
+PASS  mysqld initialises and starts with the keyring
+PASS  mysqld ready
+PASS  keyring component is Active
+--    MySQL (vault): encrypted data
+PASS  create encrypted table (default_table_encryption)
+PASS  table is encrypted
+PASS  explicitly encrypted table
+PASS  unencrypted control table
+PASS  encrypt the mysql system tablespace
+PASS  mysql system tablespace is encrypted
+PASS  redo log encryption on
+PASS  undo tablespaces encrypted
+PASS  binary log encrypted
+PASS  data readable
+--    MySQL (vault): master key rotation
+PASS  ALTER INSTANCE ROTATE INNODB MASTER KEY
+PASS  rotate again
+PASS  ALTER INSTANCE ROTATE BINLOG MASTER KEY
+PASS  the new master keys were written to the gateway
+PASS  data readable after rotation
+PASS  rotation after the connection was idle for 130 s
+PASS  new rows after rotation
+--    MySQL (vault): restart reads the keys back from the gateway
+PASS  mysqld restarts
+PASS  keyring component is Active after restart
+PASS  data readable after restart
+PASS  explicitly encrypted table readable
+PASS  no plaintext in the encrypted table files
+PASS  plaintext visible in the unencrypted control table (the file check works)
+PASS  no plaintext in the redo log
+PASS  no plaintext in the binary logs
+PASS  no plaintext in the undo tablespaces
+--    MySQL (vault): gateway restart
+PASS  gateway stops
+PASS  gateway restarts
+PASS  mysqld restarts against the restarted gateway
+PASS  keyring component is Active
+PASS  data readable
+--    MySQL (vault): gateway outage
+PASS  gateway stops
+PASS  encrypted data cannot be read while the gateway is down
+PASS  gateway back
+PASS  mysqld recovers after the gateway returns
+PASS  mysqld ready
+PASS  keyring component is Active
+PASS  data intact after the outage
+--    MySQL (vault): wrong credential
+PASS  wrong Vault token: encrypted data refused
+PASS  gateway certificate not issued by the configured vault_ca: keyring refuses it
+PASS  correct credential restored: mysqld restarts
+PASS  mysqld ready
+PASS  keyring component is Active
+PASS  data readable
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+PASS  a material backup was written
+
+Summary: 104 passed, 0 failed

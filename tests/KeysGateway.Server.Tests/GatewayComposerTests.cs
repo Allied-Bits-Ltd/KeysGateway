@@ -34,6 +34,35 @@ public sealed class GatewayComposerTests : IDisposable
         Dispose(runtime);
     }
 
+    [Theory]
+    [InlineData(null, 120)]
+    [InlineData(3600, 3600)]
+    [InlineData(0, -1)]
+    public async Task Kmip_idle_timeout_comes_from_the_configuration(int? configured, int expectedSeconds)
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        if (configured is int seconds)
+        {
+            config.Kmip.IdleTimeoutSeconds = seconds;
+        }
+
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
+        TimeSpan expected = expectedSeconds < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(expectedSeconds);
+        Assert.Equal(expected, runtime.Kmip!.IdleTimeout);
+        Dispose(runtime);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(604801)]
+    public async Task Kmip_idle_timeout_out_of_range_is_refused(int seconds)
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Kmip.IdleTimeoutSeconds = seconds;
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains($"Kmip:IdleTimeoutSeconds must be from 0 to 604800 (got {seconds}).", ex.Errors);
+    }
+
     [Fact]
     public async Task Production_refuses_development_components_and_plain_http()
     {

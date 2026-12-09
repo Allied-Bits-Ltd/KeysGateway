@@ -1,0 +1,23 @@
+{
+  "@@locale": "de",
+  "StoredIndexMalformed": "Der gespeicherte Index ist fehlerhaft.",
+  "SchemaVersionTooNew": "Die Schemaversion {Current} der Metadatendatenbank ist neuer als die unterstützte Version {Supported}.",
+  "PartitionUninitialized": "Die Partition ist nicht initialisiert.",
+  "PageUninitialized": "Die Seite ist nicht initialisiert.",
+  "KeyUninitialized": "Der Schlüssel ist nicht initialisiert.",
+  "IndexValuesNull": "Indexfelder und -werte dürfen nicht null sein.",
+  "IndexFilterValuesNull": "Felder und Werte des Indexfilters dürfen nicht null sein.",
+  "DatabaseUnavailable": "Die Metadatendatenbank ist ausgelastet oder nicht verfügbar.",
+  "LogSqlSchemaChecked": "Metadatenschema: Die Datenbank hat Version {Current}; diese Software unterstützt Version {Latest}",
+  "LogSqlMigrationStep": "Migration des Metadatenschemas auf Version {Version} wird angewendet ({Statements} Anweisungen)",
+  "LogSqlMigrationCompleted": "Metadatenschema in {ElapsedMs} ms von Version {From} auf Version {To} aktualisiert",
+  "LogSqlDatabaseUnavailable": "Die Metadatendatenbank war bei {Statement} in Namespace {Namespace} nach {ElapsedMs} ms ausgelastet oder gesperrt ({ExceptionType}, Fehler {ErrorCode}); der Vorgang schlägt als nicht verfügbar fehl",
+  "LogSqlInsert": "SQL insert {Namespace}/{Key}: {Rows} Zeilen, Version {Version}, Inhalt {BodyLength} Byte, {IndexFields} Indexfelder, {ElapsedMs} ms",
+  "LogSqlInsertExists": "SQL insert {Namespace}/{Key}: Der Schlüssel ist vorhanden, nichts geschrieben ({ElapsedMs} ms)",
+  "LogSqlUpdateCas": "SQL update-cas {Namespace}/{Key}, erwartete Version {Expected}: {Rows} Zeilen, neue Version {Version}, Inhalt {BodyLength} Byte, {IndexFields} Indexfelder, {ElapsedMs} ms",
+  "LogSqlUpdateCasConflict": "SQL update-cas {Namespace}/{Key}, erwartete Version {Expected}: {Rows} Zeilen, der Schlüssel fehlt oder hat eine andere Version; nichts geschrieben ({ElapsedMs} ms)",
+  "LogSqlSelect": "SQL select {Namespace}/{Key}: Version {Version}, Inhalt {BodyLength} Byte, {ElapsedMs} ms",
+  "LogSqlSelectMissing": "SQL select {Namespace}/{Key}: keine Zeile ({ElapsedMs} ms)",
+  "LogSqlQueryIndex": "SQL query-index in Namespace {Namespace} (Schlüsselpräfix '{Prefix}', nach '{After}', Indexfelder [{Fields}], Limit {Limit}): {Rows} Zeilen, {ElapsedMs} ms",
+  "LogSqlIndexRows": "SQL {Statement} {Namespace}/{Key}: {Rows} Zeilen"
+}

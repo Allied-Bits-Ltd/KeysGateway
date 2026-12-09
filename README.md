@@ -1,5 +1,7 @@
 # KeysGateway
 
+[![CI](https://github.com/Allied-Bits-Ltd/KeysGateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Allied-Bits-Ltd/KeysGateway/actions/workflows/ci.yml)
+
 KeysGateway is a key-management gateway. It gives databases and applications a **KMIP server** and a
 **HashiCorp-Vault-compatible KV v2 API**, and keeps the keys in cloud key-management services:
 
@@ -11,8 +13,9 @@ KeysGateway is a key-management gateway. It gives databases and applications a *
 Its first target client is [Percona pg_tde](https://docs.percona.com/pg-tde/) (Transparent Data Encryption for
 PostgreSQL), which can use either protocol.
 
-KeysGateway is written in C# for .NET 10. Apart from the official AWS and Azure SDKs and the standard .NET and
-ASP.NET Core libraries, it uses no third-party libraries.
+KeysGateway is written in C# for .NET 10. It uses the official AWS and Azure SDKs, Microsoft's .NET and ASP.NET Core
+libraries (including `Microsoft.Data.Sqlite` with SQLite), and the Allied Bits Tlumach library for message
+translations. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists every component.
 
 ## How it works
 
@@ -43,6 +46,8 @@ Version 1.0.0, not yet released.
 | Vault KV v2 API and the `sys` calls clients make | Implemented |
 | pg_tde 2.2.2 and 2.3.0 | End-to-end tested: KMIP and Vault providers, WAL encryption, rotation, standby, outage |
 | Vault clients | Tested with hvac, VaultSharp and the `vault` and `bao` CLIs, and compared with OpenBao and HashiCorp Vault |
+| Percona Server for MySQL 8.4 | End-to-end tested: KMIP and Vault keyrings, encrypted tablespaces, redo, undo and binary logs, master key rotation, outage |
+| Percona Server for MongoDB 8.0 | End-to-end tested: KMIP and Vault encryption at rest, master key rotation, outage |
 | Other KMIP clients | Tested with PyKMIP and the SecureBlackbox KMIP client (KMIP 1.2–1.4) |
 | AWS backend | Tested against real KMS and Secrets Manager, including pg_tde end to end with the documented minimum IAM permissions |
 | Azure backend | Tested against real Key Vault, including pg_tde end to end with a certificate service principal holding the narrow roles from the deployment guide |
@@ -118,7 +123,7 @@ The [user guide](docs/guide/README.md):
 | `src/KeysGateway.Server` | The server: configuration, hosting, health, admin CLI, container image |
 | `setup/` | Build, signing and packaging scripts: XCOPY, Windows installer (Inno Setup), Linux packages and install scripts, installer translations and tests; see [`setup/README.md`](setup/README.md) |
 | `tests/` | Unit, contract and integration tests |
-| `interop/` | End-to-end and interop scripts (pg_tde, Vault clients, container smoke test) |
+| `interop/` | End-to-end and interop scripts (pg_tde, MySQL, MongoDB, Vault clients, container smoke test) |
 | `tools/specgen` | Generator of the KMIP tables from the OASIS specifications |
 
 Build and test:
@@ -127,6 +132,28 @@ Build and test:
 dotnet build
 dotnet test --solution KeysGateway.slnx
 ```
+
+## Releases
+
+Releases are tagged `vX.Y.Z` on GitHub. Each release has:
+
+- a [GitHub release](https://github.com/Allied-Bits-Ltd/KeysGateway/releases) whose notes are the version's section of
+  the [changelog](CHANGELOG.md);
+- the server image `ghcr.io/allied-bits-ltd/keysgateway` for linux/amd64 and linux/arm64;
+- the libraries as NuGet packages, with symbols.
+
+No version has been released yet; 1.0.0 is in preparation. [SECURITY.md](SECURITY.md) lists the versions that receive
+security fixes.
+
+## Support
+
+- **Bugs and questions:** open a [GitHub issue](https://github.com/Allied-Bits-Ltd/KeysGateway/issues). Include the
+  version, the deployment (package, container or build from source), and the relevant log lines at Debug level (see
+  [Operations](docs/guide/operations.md#logs-and-event-ids)). Never include keys, secret values, tokens, peppers or
+  cloud credentials. The gateway does not log them, but check any configuration you paste.
+- **Security problems:** report them privately as described in [SECURITY.md](SECURITY.md), never in a public issue.
+- **Commercial licenses and commercial support:** contact
+  [Allied Bits Ltd.](https://github.com/Allied-Bits-Ltd).
 
 ## License
 
