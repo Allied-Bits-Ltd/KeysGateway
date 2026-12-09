@@ -1,6 +1,6 @@
 # Localization
 
-The gateway's messages come from translation files. These messages are logs, error texts, health problems, configuration errors and the output of the command-line tools. English is built in; other languages can be added without changing code.
+The gateway's messages come from translation files. These messages are logs, error texts, health problems, configuration errors and the output of the command-line tools. English and German are built in; other languages can be added without changing code.
 
 ## Choosing the language
 
@@ -24,6 +24,13 @@ The gateway's messages come from translation files. These messages are logs, err
   - Logs are always in `Culture`.
 
 The gateway runs with .NET's invariant globalization: numbers and dates in messages are formatted the same way in every language.
+
+### Available languages
+
+| Language | `Culture` | Notes |
+|---|---|---|
+| English | empty, `en` or any `en-*` | Built in; the default. |
+| German | `de`, or a regional culture such as `de-DE`, `de-AT` or `de-CH` | Every message, including the command-line output. KMIP field and enumeration names (`Unique Identifier`, `Pre-Active` …), Vault and SQL operation names and the other texts listed below stay in English. |
 
 ### What is never translated
 
@@ -49,20 +56,20 @@ Each project with messages keeps them in `src/<Project>/Translations/`:
 - **`<Set>.arb`:** the English texts, with metadata.
 - **`<Set>_<culture>.arb`:** one file per translation.
 
-To add, for example, German:
+To add, for example, French:
 
-1. For every `src/*/Translations/<Set>.arb`, copy it to `<Set>_de.arb` (`<Set>_de-AT.arb` for a regional variant).
+1. For every `src/*/Translations/<Set>.arb`, copy it to `<Set>_fr.arb` (`<Set>_fr-CA.arb` for a regional variant).
 2. In the copy:
-   - set `"@@locale": "de"`;
+   - set `"@@locale": "fr"`;
    - translate the texts;
    - delete the `@key` metadata objects. Only the English file's metadata is read.
 
-   Keep every placeholder (`{Namespace}`, `{Count}` …) with exactly the same name. You may move placeholders and use ICU plural or select forms, for example `{Count, plural, one{# Objekt} other{# Objekte}}`.
+   Keep every placeholder (`{Namespace}`, `{Count}` …) with exactly the same name. You may move placeholders and use ICU plural or select forms, for example `{Count, plural, one{# objet} other{# objets}}`.
 3. Add the file to the `[translations]` section of `<Set>.cfg`:
 
    ```ini
    [translations]
-   de=<Set>_de.arb
+   fr=<Set>_fr.arb
    ```
 
 4. Build and run the tests: `dotnet build KeysGateway.slnx` and `dotnet test`. The build and `LocalizationTests` report:

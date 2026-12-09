@@ -28,6 +28,8 @@ The first release will be 1.0.0.
 - Localizable messages: logs, errors, health problems, configuration errors and command output come from
   translation files (English built in), selected with `Localization:Culture`; texts sent to KMIP and Vault clients
   stay English unless `Localization:LocalizeProtocolMessages` is on.
+- German translation of all messages, including the `admin`, `token`, `pepper` and `kmip-credential` command output:
+  set `Localization:Culture` to `de` or a regional culture such as `de-AT` or `de-CH`.
 - Debug and Trace logging in every module. `Debug` shows operators what the gateway decided and why: the client rule
   or token that matched, the namespace, backend and key used, cache hits and misses, refusals with their reason,
   backend calls with outcome and duration, and the effective configuration at start-up. `Trace` adds KMIP message

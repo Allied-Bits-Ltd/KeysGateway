@@ -1,0 +1,12 @@
+{
+  "@@locale": "de",
+  "UninitializedIdentifier": "{Type} ist nicht initialisiert.",
+  "InvalidNamespaceIdentifier": "Ungültiger Namespace-Bezeichner.",
+  "NamespaceUninitialized": "Der Namespace ist nicht initialisiert.",
+  "PartitionUninitialized": "Die Partition ist nicht initialisiert.",
+  "InvalidKeyPrefix": "Ungültiges Schlüsselpräfix.",
+  "InvalidMetadataKey": "Ungültiger Metadatenschlüssel.",
+  "InvalidKey": "Ungültiger Schlüssel.",
+  "StorageConflict": "Der Speichervorgang steht im Konflikt mit vorhandenen Daten.",
+  "StorageUnavailable": "Das Speicher-Backend ist nicht verfügbar."
+}

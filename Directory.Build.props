@@ -51,9 +51,11 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
   <!-- Translations (Tlumach): each project keeps its message texts in Translations/<Set>.cfg (generator input) and
-       <Set>.arb / <Set>_<culture>.arb (embedded). See docs/guide/localization.md. -->
+       <Set>.arb / <Set>_<culture>.arb (embedded). See docs/guide/localization.md.
+       Tlumach finds the files as <AssemblyName>.Translations.<file>, so the resource name must not follow a
+       RootNamespace that differs from the assembly name (KeysGateway.Abstractions). -->
   <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/Translations')">
     <AdditionalFiles Include="Translations/*.cfg" />
-    <EmbeddedResource Include="Translations/*.arb" />
+    <EmbeddedResource Include="Translations/*.arb" LogicalName="$(AssemblyName).Translations.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>
