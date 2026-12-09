@@ -43,7 +43,7 @@ The first release will be 1.0.0.
 - Linux `.deb` and `.rpm` packages with a hardened systemd unit and a `keysgateway` command wrapper, and `install.sh` and
   `uninstall.sh` for Debian, Ubuntu and RHEL-family distributions (systemd 248 or later; `install.sh` checks it, the
   packages do not).
-- Installer translations (English and German; the German texts await review by a native speaker).
+- Installer translations (English and German).
 - Build documentation and the signing scripts: Authenticode for Windows files; detached OpenPGP signatures for the Linux
   packages and checksums (the release key is not generated yet).
 - Guide pages on installation and on building the packages.
