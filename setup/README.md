@@ -376,6 +376,29 @@ attached to the GitHub release. The signing command needs a hardware token, so t
 release machine with `setup/build.ps1 -RequireSigning` and uploaded to the GitHub release by hand
 (`gh release upload vX.Y.Z <packages>/*`, including `SHA256SUMS`).
 
+### Publishing a release
+
+`release.yml` publishes only for a tag `vX.Y.Z` that matches `<Version>` and has a `## [X.Y.Z]` section in
+`CHANGELOG.md`, and only when all of this is set up in GitHub and on nuget.org:
+
+1. Repository variable `KEYSGATEWAY_PUBLISH` set to `true`. Without it, every run is a dry run.
+2. An environment named `release` with required reviewers. The publish job waits for their approval.
+3. On nuget.org, signed in as the account that owns the packages: **Trusted Publishing**, add a policy of type
+   GitHub Actions with repository owner `Allied-Bits-Ltd`, repository `KeysGateway`, workflow file `release.yml` (the
+   file name only, without `.github/workflows/`) and environment `release`.
+4. Repository variable `NUGET_USER` set to that nuget.org account name (the profile name, not the e-mail address).
+
+No NuGet API key is stored in GitHub. The publish job has `id-token: write`, and the `NuGet/login` action exchanges
+the job's GitHub OIDC token for a nuget.org API key that is valid for one hour.
+
+The dry run does not reach the publish job, so it does not test this exchange. The first real test is the push of the
+first release tag; if the exchange fails, nothing has been pushed to nuget.org, ghcr.io or the GitHub release yet,
+because the NuGet push is the first publishing step. nuget.org may keep a new policy only temporarily active, for 7
+days, until a successful publish locks it to the repository (it says this usually happens with private repositories).
+If it has become inactive before the release, restart the 7-day window on the policy's page on nuget.org.
+
+After the first publish, make the `keysgateway` package on ghcr.io public (package settings, Change visibility).
+
 ## Installer translations
 
 The installers have their own message set in `setup/Localization/`: `SetupMessages.arb` (English, the reference, with
