@@ -744,6 +744,12 @@ if [ "$rc" -ne 0 ]; then
     exit 1
 fi
 run systemctl daemon-reload || true
+# The package installs the user guide; its online copy is at the release tag of the installed version.
+installed_build=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/keysgateway/build-manifest.json 2> /dev/null || true)
+if [ -n "$installed_build" ]; then
+    say CommonGuide Path=/usr/share/doc/keysgateway/guide/README.md \
+        Url="https://github.com/Allied-Bits-Ltd/KeysGateway/tree/v$installed_build/docs/guide"
+fi
 
 # ------------------------------------------------------------------------------------------------ configuration
 

@@ -48,4 +48,8 @@ Windows) directly, not through run.cmd or run.sh.
 
 On Linux, make sure KeysGateway.Server and run.sh are executable (the .tar.gz keeps the permissions).
 
+The user guide is in the docs folder; start with docs/README.md (Installation, Configuration, Operations,
+Troubleshooting and more). The same guide for this version is online at
+@GUIDE_URL@
+
 LICENSE.md and THIRD-PARTY-NOTICES.md describe the terms; build-manifest.json identifies this build.

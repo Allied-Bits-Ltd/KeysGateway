@@ -56,7 +56,8 @@ want it, and delete it to remove the application.
 | `config/appsettings.example.json` | every setting, as an example (the package has no `appsettings.json`) |
 | `run.cmd` (Windows) or `run.sh` (Linux) | starts the server with `--contentRoot <package folder>/config`, from any directory; the server's exit code is passed through |
 | `data/`, `logs/` | empty folders. The server does not create the data folder; it creates a missing log folder ([`Logging:File`](configuration.md#loggingfile)) |
-| `README.txt`, `build-manifest.json`, `LICENSE.md`, `THIRD-PARTY-NOTICES.md` | the short instructions, the build identity and the license terms |
+| `docs/` | this user guide, for the version of the package (start with `docs/README.md`) |
+| `README.txt`, `build-manifest.json`, `LICENSE.md`, `THIRD-PARTY-NOTICES.md` | the short instructions with a link to the guide online, the build identity and the license terms |
 
 Steps:
 
@@ -111,6 +112,7 @@ administrator rights. There is an installer for x64 and one for arm64.
 | Item | Location |
 |---|---|
 | Programs | `C:\Program Files\KeysGateway` (you can choose another folder) |
+| User guide | `docs\` in the program folder; the last page of setup and the uninstall entry link to the guide online |
 | Configuration | `C:\ProgramData\KeysGateway\config\appsettings.json`; `config\secrets\token-pepper`; `config\certs\` |
 | Data | `C:\ProgramData\KeysGateway\data` (you can choose another folder) |
 | Logs | `C:\ProgramData\KeysGateway\logs`; the installer's own log is `setup.log` there |
@@ -248,7 +250,7 @@ stops with exit code 1 when it is older than 248; the packages themselves do not
 | `/opt/keysgateway/` | the programs, owned by root |
 | `/usr/bin/keysgateway` | a wrapper for the command line (see below) |
 | `/usr/lib/systemd/system/keysgateway.service` | the unit |
-| `/usr/share/doc/keysgateway/` | license, notices, `appsettings.example.json` |
+| `/usr/share/doc/keysgateway/` | license, notices, `appsettings.example.json`; this user guide in `guide/` |
 | `/etc/keysgateway/` | the configuration (`root:keysgateway` 0750); `secrets/` (root 0700); `certs/` (`root:keysgateway` 0750) |
 | `/var/lib/keysgateway/` | the data (`keysgateway` 0700) |
 

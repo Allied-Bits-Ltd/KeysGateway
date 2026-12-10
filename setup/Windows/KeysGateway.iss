@@ -5,7 +5,7 @@
 ; setup and the uninstaller always run a copy of it from their own temporary folder.
 
 #ifndef AppVersion
-  #error Define AppVersion, NumericVersion, InnoArch, StageDir, OutputDir, OutputBaseFilename, LicenseFile and LanguagesFile (make-setup-windows.ps1 does).
+  #error Define AppVersion, NumericVersion, InnoArch, StageDir, OutputDir, OutputBaseFilename, LicenseFile, LanguagesFile and GuideUrl (make-setup-windows.ps1 does).
 #endif
 
 ; The AppId identifies the product for upgrades and is shared by both architectures. It must never change.
@@ -20,6 +20,9 @@ AppVersion={#AppVersion}
 AppVerName=KeysGateway {#AppVersion}
 AppPublisher=Allied Bits Ltd.
 AppPublisherURL=https://github.com/Allied-Bits-Ltd
+; The online user guide of this version; the guide itself is installed to {app}\docs.
+AppSupportURL={#GuideUrl}
+AppReadmeFile={app}\docs\README.md
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductName=KeysGateway
 VersionInfoProductTextVersion={#AppVersion}
@@ -58,6 +61,8 @@ SignedUninstaller=yes
 Type: files; Name: "{app}\*.dll"; Check: IsUpgradeOrRepair
 Type: files; Name: "{app}\*.json"; Check: IsUpgradeOrRepair
 Type: files; Name: "{app}\*.md"; Check: IsUpgradeOrRepair
+; The user guide: a page that a newer version no longer has must not stay behind.
+Type: filesandordirs; Name: "{app}\docs"; Check: IsUpgradeOrRepair
 Type: files; Name: "{app}\KeysGateway.Server.exe"; Check: IsUpgradeOrRepair
 Type: files; Name: "{app}\createdump.exe"; Check: IsUpgradeOrRepair
 
@@ -943,8 +948,13 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and (ResultText <> '') then
-    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + ResultText;
+  if CurPageID = wpFinished then
+  begin
+    if ResultText <> '' then
+      WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + ResultText;
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+      Msg('CommonGuide', [ExpandConstant('{app}\docs\README.md'), '{#GuideUrl}']);
+  end;
 end;
 
 function GetCustomSetupExitCode: Integer;

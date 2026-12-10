@@ -1,5 +1,6 @@
 # KeysGateway RPM. Built by pack.sh from a prepared file tree, without compiling:
-#   rpmbuild -bb --target <x86_64|aarch64> --define "kg_version <version>" --define "kg_root <tree>" keysgateway.spec
+#   rpmbuild -bb --target <x86_64|aarch64> --define "kg_version <version>" --define "kg_root <tree>"
+#       --define "kg_guide_url <online guide>" keysgateway.spec
 # The binaries are self-contained .NET: no automatic dependencies, no stripping, no debuginfo.
 %global debug_package %{nil}
 %global __os_install_post %{nil}
@@ -30,6 +31,10 @@ The package installs the self-contained server to /opt/keysgateway, the
 systemd unit keysgateway.service (enabled, not started) and the command
 keysgateway. Create the configuration in /etc/keysgateway (keysgateway
 config init) before starting the service.
+
+The user guide is installed to /usr/share/doc/keysgateway/guide and is
+online at
+%{kg_guide_url}
 
 %prep
 
@@ -83,7 +88,8 @@ if [ "$first" = yes ]; then
         systemctl enable keysgateway.service || echo "keysgateway: warning: could not enable keysgateway.service" >&2
     fi
     echo "KeysGateway is installed; keysgateway.service is enabled but not started."
-    echo "The recommended way to configure it is install.sh from the installer bundle (see the installation guide)."
+    echo "The recommended way to configure it is install.sh from the installer bundle (see the installation guide,"
+    echo "/usr/share/doc/keysgateway/guide/installation.md)."
     echo "To configure it by hand, create the token pepper and the configuration, then start the service:"
     echo "  keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper"
     echo "  keysgateway config init --out /etc/keysgateway/appsettings.json ...   (options: keysgateway config help)"

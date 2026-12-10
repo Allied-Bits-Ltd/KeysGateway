@@ -287,6 +287,8 @@ run_cmd S bash "$n/install.sh" --silent --config "$work/appsettings.json" --pepp
 expect_rc "1: install.sh installed and started the service" 0
 check "1: the unit is active" test "$(state)" = active
 check "1: the unit is enabled" test "$(systemctl is-enabled "$unit" 2> /dev/null)" = enabled
+check "1: the user guide is installed to /usr/share/doc/keysgateway/guide" test -f /usr/share/doc/keysgateway/guide/installation.md
+check "1: install.sh names the user guide and its online copy" grep -q '/usr/share/doc/keysgateway/guide/README.md.*https://github.com/.*/docs/guide' <<< "$out"
 show=$(systemctl show "$unit" -p Type -p User -p NoNewPrivileges -p ProtectSystem -p ProtectHome -p PrivateTmp \
     -p CapabilityBoundingSet -p RestrictAddressFamilies -p LockPersonality -p ProtectKernelTunables \
     -p ProtectKernelModules -p ProtectKernelLogs -p ReadWritePaths -p UMask -p Restart 2> /dev/null)

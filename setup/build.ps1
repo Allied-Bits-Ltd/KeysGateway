@@ -201,7 +201,7 @@ try {
         else {
             Invoke-KgPublish -Rid $rid -Out $publish -Version $version
         }
-        New-KgStage -Publish $publish -Stage $stage
+        New-KgStage -Publish $publish -Stage $stage -Version $version
         $signed = $false
         if ($rid -like 'win-*' -and -not $SkipSigning) {
             $toSign = @(Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Name -like 'KeysGateway*.dll' -or $_.Name -eq 'KeysGateway.Server.exe' } |

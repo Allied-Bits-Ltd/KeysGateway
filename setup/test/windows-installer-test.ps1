@@ -489,6 +489,10 @@ try {
     $devKey = @($environment | Where-Object { $_ -like 'KEYSGATEWAY_DEVELOPMENT_KEY=*' } | ForEach-Object { $_.Substring($_.IndexOf('=') + 1) })
     Check 'development key in the service environment' ($devKey.Count -eq 1 -and ([Convert]::FromBase64String($devKey[0])).Length -eq 32)
     Check 'uninstall entry version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $version)
+    Check 'the user guide is installed to docs' (@(Get-ChildItem -LiteralPath (Join-Path $appDir 'docs') -File -Filter '*.md' -ErrorAction SilentlyContinue).Count -eq
+        @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs' 'guide') -File -Filter '*.md').Count)
+    $helpLink = (Get-ItemProperty -LiteralPath $uninstallKey).HelpLink
+    Check 'uninstall entry links to the online guide of this version' ($helpLink -eq (Get-KgGuideUrl -Version $version)) "$helpLink"
     $configHash = Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')
     $pepperHash = Get-FileHashOrNull $pepper
     $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File | ForEach-Object { $_.Name })
@@ -496,8 +500,13 @@ try {
 
     # ------------------------------------------------------------------ 3. upgrade while running
     Write-Host "Scenario 3: upgrade to $($builds[1].Version) while running"
+    # A page that the newer version does not have (a removed or renamed page) must not stay behind.
+    $stalePage = Join-Path $appDir 'docs' 'removed-page.md'
+    Set-Content -LiteralPath $stalePage -Value 'a page of an earlier version'
     $code = Invoke-Installer $builds[1].Setup @()
     Check 'upgrade: exit code 0' ($code -eq 0) "exit $code"
+    Check 'upgrade: a guide page the new version lacks is removed' (-not (Test-Path -LiteralPath $stalePage))
+    Check 'upgrade: the guide is installed' (Test-Path -LiteralPath (Join-Path $appDir 'docs' 'README.md'))
     Check 'upgrade: version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $builds[1].Version)
     Check 'upgrade: configuration unchanged' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash)
     Check 'upgrade: pepper unchanged' ((Get-FileHashOrNull $pepper) -eq $pepperHash)
@@ -563,6 +572,7 @@ try {
     Check 'uninstall: firewall rule removed' (-not (Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue))
     Check 'uninstall: Event Log source removed' (-not [System.Diagnostics.EventLog]::SourceExists('KeysGateway'))
     Check 'uninstall: binaries removed' (-not (Test-Path -LiteralPath (Join-Path $appDir 'KeysGateway.Server.exe')))
+    Check 'uninstall: the user guide removed' (-not (Test-Path -LiteralPath (Join-Path $appDir 'docs')))
     Check 'uninstall: configuration kept' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash -and (Get-FileHashOrNull $pepper) -eq $pepperHash)
     Check 'uninstall: data kept' (Test-Path -LiteralPath $dataDir)
     Check 'uninstall: logs kept' (Test-Path -LiteralPath $setupLog)

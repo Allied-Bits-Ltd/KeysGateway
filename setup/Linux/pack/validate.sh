@@ -32,6 +32,8 @@ expected_files='./opt/keysgateway/KeysGateway.Server
 ./usr/share/doc/keysgateway/LICENSE.md
 ./usr/share/doc/keysgateway/THIRD-PARTY-NOTICES.md
 ./usr/share/doc/keysgateway/appsettings.example.json
+./usr/share/doc/keysgateway/guide/README.md
+./usr/share/doc/keysgateway/guide/installation.md
 ./usr/share/keysgateway/messages/en.msg'
 
 # Checks a listing of "<mode> <owner> <group> <path>" lines (paths starting with ./).

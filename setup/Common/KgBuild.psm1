@@ -14,6 +14,45 @@ $script:ExcludedPatterns = @('*.pdb', '*.xml', 'web.config')
 $script:ExampleConfig = 'appsettings.example.json'
 # Key material, secrets and configuration must never be in a stage or a package (the manifest .env is allowed in a stage only).
 $script:DeniedPatterns = @('*.pem', '*.pfx', '*.key', '*.snk', '*.env', 'appsettings.json')
+# The public repository; the online user guide of a version is at its release tag v<version>.
+$script:RepositoryUrl = 'https://github.com/Allied-Bits-Ltd/KeysGateway'
+# The folder of the stage (and of the XCOPY package and the Windows installation) that holds the user guide.
+$script:GuideFolder = 'docs'
+
+function Get-KgGuideUrl {
+    <# .SYNOPSIS The online user guide of a version: the folder docs/guide at the release tag v<version> (GitHub shows its README). #>
+    param([Parameter(Mandatory)][string] $Version)
+    return "$script:RepositoryUrl/tree/v$Version/docs/guide"
+}
+
+function Copy-KgGuide {
+    <#
+    .SYNOPSIS Copies the user guide (docs/guide/*.md) to a folder, with LF line endings.
+    .DESCRIPTION Links that leave the guide (../../<path>) become links to the repository at the release tag. A link to
+    another page of the guide must name a page that exists; any other relative link fails the build.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Destination,
+        [Parameter(Mandatory)][string] $Version
+    )
+    $source = Join-Path $script:RepoRoot 'docs' 'guide'
+    $pages = @(Get-ChildItem -LiteralPath $source -File -Filter '*.md')
+    if ($pages.Count -eq 0) { throw "The user guide in '$source' has no pages." }
+    $names = @($pages | ForEach-Object Name)
+    $base = "$script:RepositoryUrl/blob/v$Version/"
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    foreach ($page in $pages) {
+        $text = [System.IO.File]::ReadAllText($page.FullName).Replace("`r`n", "`n").Replace('](../../', "]($base")
+        foreach ($match in [regex]::Matches($text, '\]\(([^)\s]+)\)')) {
+            $target = $match.Groups[1].Value
+            if ($target -match '^(https?|mailto):' -or $target.StartsWith('#')) { continue }
+            $file = ($target -split '#', 2)[0]
+            if ($names -notcontains $file) { throw "$($page.Name) links to '$target', which is not a page of the guide." }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $Destination $page.Name), $text, $utf8)
+    }
+}
 
 function Get-KgDeniedPatterns {
     <# .SYNOPSIS File name patterns that must not occur in a stage or package. #>
@@ -99,10 +138,11 @@ function Invoke-KgPublish {
 }
 
 function New-KgStage {
-    <# .SYNOPSIS Builds the stage directory from a publish directory: removes the excluded files, adds the license files. #>
+    <# .SYNOPSIS Builds the stage directory from a publish directory: removes the excluded files, adds the license files and the user guide (docs). #>
     param(
         [Parameter(Mandatory)][string] $Publish,
-        [Parameter(Mandatory)][string] $Stage
+        [Parameter(Mandatory)][string] $Stage,
+        [Parameter(Mandatory)][string] $Version
     )
     if (-not (Test-Path -LiteralPath $Publish)) { throw "The publish directory '$Publish' does not exist." }
     if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
@@ -116,6 +156,7 @@ function New-KgStage {
     foreach ($file in 'LICENSE.md', 'THIRD-PARTY-NOTICES.md') {
         Copy-Item -LiteralPath (Join-Path $script:RepoRoot $file) -Destination $Stage -Force
     }
+    Copy-KgGuide -Destination (Join-Path $Stage $script:GuideFolder) -Version $Version
 }
 
 function Get-KgGitState {
@@ -197,7 +238,7 @@ function Assert-KgStage {
     $windows = Test-KgWindowsRid $Rid
     $executable = if ($windows) { 'KeysGateway.Server.exe' } else { 'KeysGateway.Server' }
     $required = @($executable, 'KeysGateway.Server.dll', 'KeysGateway.Server.runtimeconfig.json', 'KeysGateway.Server.deps.json',
-        'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'build-manifest.json')
+        'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'build-manifest.json', "$script:GuideFolder/README.md", "$script:GuideFolder/installation.md")
     foreach ($name in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $name))) { throw "Stage '$Stage' lacks $name." }
     }
@@ -417,4 +458,4 @@ function Wait-KgSshHost {
 }
 
 Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler,
-    Invoke-KgPublish, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost
+    Invoke-KgPublish, Get-KgGuideUrl, Copy-KgGuide, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost

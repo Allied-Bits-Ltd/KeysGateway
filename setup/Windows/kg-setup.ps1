@@ -299,7 +299,7 @@ function Test-KgDataDirectoryUsable([string] $Path) {
 function Test-KgInstallDirUsable([string] $Path) {
     <# A fresh installation may use an installation folder that does not exist, is empty, or holds KeysGateway.Server.exe
        (left by an earlier installation). Any other folder (for example /DIR=C:\Tools) is refused: setup would replace
-       its permissions and an upgrade would delete its .dll, .json and .md files. #>
+       its permissions and an upgrade would delete its .dll, .json and .md files and its docs folder. #>
     if ($null -eq (Get-KgItemAttributes $Path)) { return $true }
     $children = @(Get-ChildItem -LiteralPath $Path -Force)
     if ($children.Count -eq 0) { return $true }

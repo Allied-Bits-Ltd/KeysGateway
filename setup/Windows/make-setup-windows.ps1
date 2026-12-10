@@ -67,7 +67,8 @@ try {
         $baseName = "KeysGateway-$Version-$rid-setup"
         $arguments = @(
             "/DAppVersion=$Version", "/DNumericVersion=$numeric", "/DInnoArch=$innoArch", "/DStageDir=$stage",
-            "/DOutputDir=$packagesFull", "/DOutputBaseFilename=$baseName", "/DLicenseFile=$license", "/DLanguagesFile=$languages")
+            "/DOutputDir=$packagesFull", "/DOutputBaseFilename=$baseName", "/DLicenseFile=$license", "/DLanguagesFile=$languages",
+            "/DGuideUrl=$(Get-KgGuideUrl -Version $Version)")
         if ($manifest.signed) {
             # $f is the quoted file name, $q a quote (Inno Setup's SignTool syntax).
             $pwsh = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source

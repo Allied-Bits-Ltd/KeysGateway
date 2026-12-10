@@ -34,7 +34,9 @@ if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9
     exit 2
 fi
 pkg_version=$(printf '%s' "$version" | sed 's/-/~/')
-for f in KeysGateway.Server LICENSE.md THIRD-PARTY-NOTICES.md appsettings.example.json build-manifest.json; do
+# The online user guide of this version (the release tag v<version>); the guide itself goes to /usr/share/doc.
+guide_url="https://github.com/Allied-Bits-Ltd/KeysGateway/tree/v$version/docs/guide"
+for f in KeysGateway.Server LICENSE.md THIRD-PARTY-NOTICES.md appsettings.example.json build-manifest.json docs/README.md; do
     [ -f "$stage/$f" ] || { echo "pack.sh: the stage lacks $f" >&2; exit 1; }
 done
 [ -f "$messages/en.msg" ] || { echo "pack.sh: $messages lacks en.msg" >&2; exit 1; }
@@ -50,11 +52,13 @@ tree=$work/tree
 install -d "$tree/opt/keysgateway" "$tree/usr/bin" "$tree/usr/lib/systemd/system" \
     "$tree/usr/share/doc/keysgateway" "$tree/usr/share/keysgateway/messages"
 cp -R "$stage/." "$tree/opt/keysgateway/"
-# The .env manifest is for installers that read the stage; documentation and the example go to /usr/share/doc.
+# The .env manifest is for installers that read the stage; documentation (the user guide included) and the example
+# go to /usr/share/doc.
 rm -f "$tree/opt/keysgateway/build-manifest.env"
 for f in LICENSE.md THIRD-PARTY-NOTICES.md appsettings.example.json; do
     mv "$tree/opt/keysgateway/$f" "$tree/usr/share/doc/keysgateway/$f"
 done
+mv "$tree/opt/keysgateway/docs" "$tree/usr/share/doc/keysgateway/guide"
 install -m 0644 "$here/keysgateway.service" "$tree/usr/lib/systemd/system/keysgateway.service"
 install -m 0755 "$here/keysgateway" "$tree/usr/bin/keysgateway"
 cp "$messages"/*.msg "$tree/usr/share/keysgateway/messages/"
@@ -66,6 +70,9 @@ Source: https://github.com/Allied-Bits-Ltd/KeysGateway
 KeysGateway is source-available software, not open source. The license terms are in
 /usr/share/doc/keysgateway/LICENSE.md; the third-party components and their licenses
 are listed in /usr/share/doc/keysgateway/THIRD-PARTY-NOTICES.md.
+
+The user guide is in /usr/share/doc/keysgateway/guide; online:
+$guide_url
 EOF
 # Modes: directories and executables 0755, everything else 0644 (nothing writable by group or others).
 find "$tree" -type d -exec chmod 0755 {} +
@@ -94,7 +101,7 @@ gzip -9n "$changelog"
 chmod 0644 "$changelog.gz"
 installed_size=$(du -sk --exclude=DEBIAN "$deb_root" | cut -f1)
 sed -e "s/@VERSION@/$pkg_version-1/" -e "s/@ARCH@/$deb_arch/" -e "s/@INSTALLED_SIZE@/$installed_size/" \
-    -e "s|@MAINTAINER@|$maintainer|" "$here/deb/control.in" > "$deb_root/DEBIAN/control"
+    -e "s|@MAINTAINER@|$maintainer|" -e "s|@GUIDE_URL@|$guide_url|" "$here/deb/control.in" > "$deb_root/DEBIAN/control"
 for s in preinst postinst prerm postrm; do
     install -m 0755 "$here/deb/$s" "$deb_root/DEBIAN/$s"
 done
@@ -115,6 +122,7 @@ rpmbuild -bb --quiet --target "$rpm_arch" \
     --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
     --define "kg_version $pkg_version" \
     --define "kg_root $tree" \
+    --define "kg_guide_url $guide_url" \
     "$here/rpm/keysgateway.spec"
 rpm_file="$out/keysgateway-${pkg_version}-1.${rpm_arch}.rpm"
 mv "$rpm_top/RPMS/keysgateway-${pkg_version}-1.${rpm_arch}.rpm" "$rpm_file"

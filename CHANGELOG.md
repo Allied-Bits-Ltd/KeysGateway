@@ -49,6 +49,9 @@ The first release.
 - Build documentation and the signing scripts: Authenticode for Windows files; detached OpenPGP signatures for the Linux
   packages and checksums (the release key is not generated yet).
 - Guide pages on installation and on building the packages.
+- Every package contains the user guide (`docs/` in the XCOPY package and the Windows program folder,
+  `/usr/share/doc/keysgateway/guide` on Linux) and links to the guide of its version online: in `README.txt`, on the
+  last page of the Windows installer and in its uninstall entry, in the package descriptions and in `install.sh`.
 - German translation of all messages, including the `admin`, `config`, `token`, `pepper` and `kmip-credential` command
   output and the comments of the starter configuration that `config init` writes:
   set `Localization:Culture` to `de` or a regional culture such as `de-AT` or `de-CH`.

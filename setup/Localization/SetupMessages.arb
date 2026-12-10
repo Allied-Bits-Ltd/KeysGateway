@@ -20,6 +20,8 @@
   "@CommonServiceNotStarted": { "placeholders": { "LogFile": { "type": "String" } } },
   "CommonDataDirectoryKept": "Data directory kept at {Path}.",
   "@CommonDataDirectoryKept": { "placeholders": { "Path": { "type": "String" } } },
+  "CommonGuide": "The user guide is in {Path}. Online: {Url}",
+  "@CommonGuide": { "description": "Shown at the end of an installation. Path is the local copy of the guide, Url the same guide online.", "placeholders": { "Path": { "type": "String" }, "Url": { "type": "String" } } },
   "CommonError": "{Message}",
   "@CommonError": { "description": "A message that is already formatted.", "placeholders": { "Message": { "type": "String" } } },
   "WinDataDirectoryPageTitle": "Data directory",

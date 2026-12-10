@@ -17,3 +17,7 @@ Description: key-management gateway with a KMIP server and a Vault API
  systemd unit keysgateway.service (enabled, not started) and the command
  keysgateway. Create the configuration in /etc/keysgateway (keysgateway
  config init) before starting the service.
+ .
+ The user guide is installed to /usr/share/doc/keysgateway/guide and is
+ online at
+ @GUIDE_URL@

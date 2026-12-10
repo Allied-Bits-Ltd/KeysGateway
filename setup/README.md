@@ -45,8 +45,10 @@ artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz
 artifacts/logs/             build logs
 ```
 
-The stage contains the binaries, `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json` and
-`build-manifest.json` / `build-manifest.env` (version, runtime identifier, commit, dirty flag, signed flag, file count).
+The stage contains the binaries, `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, the user guide in
+`docs/` and `build-manifest.json` / `build-manifest.env` (version, runtime identifier, commit, dirty flag, signed flag,
+file count). The guide's links to files outside `docs/guide` become links to the repository at the release tag
+`v<version>`, which is also where `README.txt`, the installers and the package descriptions point for the guide online.
 Key material and configuration (`*.pem`, `*.pfx`, `*.key`, `*.snk`, `*.env`, `appsettings.json`) must not be in a stage
 or package; the build fails if one is. An unsigned Windows build ends with `BUILD SUCCEEDED (UNSIGNED)`.
 Symbols (`*.pdb`), documentation XML, `web.config` and every `appsettings*.json` except the example are removed.
@@ -143,7 +145,7 @@ it is older); the packages themselves do not, so installed directly on an older 
 | `/opt/keysgateway/` | the stage (binaries and `build-manifest.json`), root 0755/0644 |
 | `/usr/bin/keysgateway` | wrapper for the command line, see below |
 | `/usr/lib/systemd/system/keysgateway.service` | the unit (`Type=notify`, user `keysgateway`, pepper through `LoadCredential=`, hardening) |
-| `/usr/share/doc/keysgateway/` | `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, `copyright` (deb: `changelog.Debian.gz`) |
+| `/usr/share/doc/keysgateway/` | `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, `copyright` (deb: `changelog.Debian.gz`), the user guide in `guide/` |
 | `/usr/share/keysgateway/messages/` | the installer messages (`<lang>.msg`) for `install.sh` |
 
 The maintainer scripts create the system user and group `keysgateway` and the directories `/etc/keysgateway`

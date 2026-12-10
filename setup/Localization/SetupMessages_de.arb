@@ -16,6 +16,7 @@
   "CommonServiceStarted": "Der KeysGateway-Dienst wurde gestartet.",
   "CommonServiceNotStarted": "Der Dienst wurde nicht gestartet: Die Konfiguration ist ungültig. Siehe {LogFile}.",
   "CommonDataDirectoryKept": "Datenverzeichnis beibehalten unter {Path}.",
+  "CommonGuide": "Das Benutzerhandbuch befindet sich in {Path}. Online: {Url}",
   "CommonError": "{Message}",
   "WinDataDirectoryPageTitle": "Datenverzeichnis",
   "WinDataDirectoryPageDescription": "Wo sollen die Daten gespeichert werden?",
