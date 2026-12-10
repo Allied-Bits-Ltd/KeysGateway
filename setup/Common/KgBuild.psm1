@@ -371,7 +371,9 @@ function Test-KgSshHost {
     #>
     param([Parameter(Mandatory)][string] $Target)
     $ssh = if ($env:KEYSGATEWAY_SSH) { $env:KEYSGATEWAY_SSH } else { 'ssh' }
-    $output = @(& $ssh -o BatchMode=yes -o ConnectTimeout=10 $Target true 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    # -n: no standard input. Started from a console, the Windows ssh otherwise keeps reading it after the command has
+    # ended and returns only when a key is pressed.
+    $output = @(& $ssh -n -o BatchMode=yes -o ConnectTimeout=10 $Target true 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     if ($LASTEXITCODE -eq 0) { return $null }
     if ($output.Count -gt 0) { return $output[-1] }
     return "ssh exit code $LASTEXITCODE"

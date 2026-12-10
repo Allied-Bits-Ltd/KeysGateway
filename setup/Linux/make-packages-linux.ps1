@@ -44,6 +44,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:SshOptions = @('-o', 'BatchMode=yes')
+# ssh gets -n wherever it reads no input: started from a console, the Windows ssh otherwise keeps reading it after the
+# remote command has ended and returns only when a key is pressed.
 
 function Get-DockerCommand {
     $docker = $env:KEYSGATEWAY_DOCKER
@@ -117,14 +119,14 @@ function Invoke-Builder {
     # The host may have gone down since the build started: probe it, and wait for the operator if it does not answer.
     Wait-KgSshHost -Hosts @{ $target = "linux-$Arch build host" }
     Write-Host "> ssh $target mktemp -d"
-    $remote = "$(& ssh @script:SshOptions $target 'mktemp -d')".Trim()
+    $remote = "$(& ssh -n @script:SshOptions $target 'mktemp -d')".Trim()
     if ($LASTEXITCODE -ne 0 -or $remote -notmatch '^/[A-Za-z0-9._/-]+$') { throw "Could not create a work directory on $target ('$remote')." }
     try {
         Invoke-KgNative -File 'scp' -Arguments ($script:SshOptions + @('-q', $Bundle, "${target}:$remote/kgpack.tar.gz"))
-        Invoke-KgNative -File 'ssh' -Arguments ($script:SshOptions + @($target, "cd '$remote' && tar -xzf kgpack.tar.gz && bash kgpack/run.sh"))
+        Invoke-KgNative -File 'ssh' -Arguments (@('-n') + $script:SshOptions + @($target, "cd '$remote' && tar -xzf kgpack.tar.gz && bash kgpack/run.sh"))
         if ($FetchTo) {
             New-Item -ItemType Directory -Path $FetchTo -Force | Out-Null
-            $names = @(& ssh @script:SshOptions $target "cd '$remote/out' && ls -1")
+            $names = @(& ssh -n @script:SshOptions $target "cd '$remote/out' && ls -1")
             if ($LASTEXITCODE -ne 0) { throw "Could not list the results on $target." }
             foreach ($file in $names) {
                 if ($file -notmatch '^[A-Za-z0-9._~+-]+$') { throw "Unexpected result file name '$file' on $target." }
@@ -134,7 +136,7 @@ function Invoke-Builder {
     }
     finally {
         Write-Host "> ssh $target rm -rf $remote"
-        & ssh @script:SshOptions $target "rm -rf -- '$remote'" 2>&1 | ForEach-Object { Write-Host "$_" }
+        & ssh -n @script:SshOptions $target "rm -rf -- '$remote'" 2>&1 | ForEach-Object { Write-Host "$_" }
         if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove $remote on $target." }
     }
 }
