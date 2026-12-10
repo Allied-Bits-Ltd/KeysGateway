@@ -10,7 +10,9 @@ has no matching heading and uses that section as the release notes.
 
 ## [Unreleased]
 
-The first release will be 1.0.0.
+## [1.0.0] - 2026-12-13
+
+The first release.
 
 ### Added
 
