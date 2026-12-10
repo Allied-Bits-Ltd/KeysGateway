@@ -148,6 +148,13 @@ try {
         foreach ($r in $linuxRids) {
             if (-not $hosts.ContainsKey($r.Split('-')[1])) { throw "-LinuxBuild remote needs a host for $($r.Split('-')[1]) in -LinuxBuildHosts." }
         }
+        # Every build host must answer before the long build starts (the packager probes again before each use).
+        $needed = [ordered]@{}
+        foreach ($r in $linuxRids) {
+            $target = $hosts[$r.Split('-')[1]]
+            $needed[$target] = if ($needed.Contains($target)) { "$($needed[$target]), $r packages" } else { "$r packages" }
+        }
+        Wait-KgSshHost -Hosts $needed
     }
 
     if ($VersionOverride) {

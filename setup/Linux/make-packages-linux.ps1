@@ -114,6 +114,8 @@ function Invoke-Builder {
     $target = $LinuxBuildHosts[$Arch]
     if (-not $target) { throw "-LinuxBuild remote needs a host for $Arch in -LinuxBuildHosts." }
     if ($target -notmatch '^([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+$') { throw "'$target' is not a valid [user@]host." }
+    # The host may have gone down since the build started: probe it, and wait for the operator if it does not answer.
+    Wait-KgSshHost -Hosts @{ $target = "linux-$Arch build host" }
     Write-Host "> ssh $target mktemp -d"
     $remote = "$(& ssh @script:SshOptions $target 'mktemp -d')".Trim()
     if ($LASTEXITCODE -ne 0 -or $remote -notmatch '^/[A-Za-z0-9._/-]+$') { throw "Could not create a work directory on $target ('$remote')." }

@@ -279,6 +279,11 @@ into a `.tar.gz` and unpacked on a builder, where `pack/pack.sh` makes both pack
 - `remote`: `-LinuxBuildHosts @{ x64 = 'user@host'; arm64 = 'user@host' }`, reached with `ssh`/`scp -o BatchMode=yes`
   (key authentication). Each host needs bash, tar, dpkg-deb and rpmbuild; lintian, systemd-analyze and shellcheck are
   used when installed (validate.sh prints `SKIPPED` otherwise). The work directory (`mktemp -d`) is removed afterwards.
+  `build.ps1` probes every host it needs (`ssh -o BatchMode=yes -o ConnectTimeout=10 <host> true`) before the build
+  starts, and the packager probes the host again before each use. When a host does not answer, the build lists it and
+  waits: start the machine (or fix SSH access) and press Enter to check again, or type Q to stop. Without a console
+  (standard input redirected, as in CI) the build fails at once instead. `KEYSGATEWAY_SSH` names another ssh for the
+  probe.
 
 The work files are in `artifacts/work/linux/`. Example: `pwsh setup/build.ps1 -Targets linux -Packages linux
 -DockerContext <name>`.

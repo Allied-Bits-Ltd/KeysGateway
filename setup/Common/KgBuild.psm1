@@ -363,5 +363,56 @@ function New-KgZip {
     finally { $zip.Dispose() }
 }
 
+function Test-KgSshHost {
+    <#
+    .SYNOPSIS
+        Probes a host with ssh -o BatchMode=yes (key authentication, 10 seconds to connect) running "true". Returns
+        $null when the host answers, otherwise the reason (ssh's last error line).
+    #>
+    param([Parameter(Mandatory)][string] $Target)
+    $ssh = if ($env:KEYSGATEWAY_SSH) { $env:KEYSGATEWAY_SSH } else { 'ssh' }
+    $output = @(& $ssh -o BatchMode=yes -o ConnectTimeout=10 $Target true 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($LASTEXITCODE -eq 0) { return $null }
+    if ($output.Count -gt 0) { return $output[-1] }
+    return "ssh exit code $LASTEXITCODE"
+}
+
+function Wait-KgSshHost {
+    <#
+    .SYNOPSIS
+        Makes sure that every given host answers over ssh. Lists the hosts that do not, asks the operator to start
+        them, and probes those again after Enter; Q stops (throws). Without a console to ask (input redirected, for
+        example in CI) it throws at once.
+    .PARAMETER Hosts
+        [user@]host -> what it is needed for (an ordered dictionary keeps the order).
+    .PARAMETER ReadAnswer
+        Reads the operator's answer (default: Read-Host); for tests.
+    #>
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Hosts,
+        [scriptblock] $ReadAnswer
+    )
+    $pending = @($Hosts.Keys)
+    while ($true) {
+        $down = [ordered]@{}
+        foreach ($target in $pending) {
+            Write-Host "Checking the build machine $target ($($Hosts[$target])) over SSH..."
+            $reason = Test-KgSshHost -Target $target
+            if ($reason) { $down[$target] = $reason }
+        }
+        if ($down.Count -eq 0) { return }
+        Write-Host ''
+        Write-Host 'These build machines do not answer over SSH:'
+        foreach ($target in $down.Keys) { Write-Host "  $target ($($Hosts[$target])): $($down[$target])" }
+        if (-not $ReadAnswer -and [Console]::IsInputRedirected) {
+            throw "Build machines not available: $(@($down.Keys) -join ', ')."
+        }
+        Write-Host 'Start them (or fix SSH access), then press Enter to check again, or type Q and Enter to stop.'
+        $answer = if ($ReadAnswer) { & $ReadAnswer } else { Read-Host }
+        if ("$answer".Trim() -match '^(q|quit)$') { throw "Stopped: build machines not available: $(@($down.Keys) -join ', ')." }
+        $pending = @($down.Keys)
+    }
+}
+
 Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler,
-    Invoke-KgPublish, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip
+    Invoke-KgPublish, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost
