@@ -13,8 +13,8 @@ cloud permissions and the certificates ([Deployment](deployment.md)).
 | Package | Verified | Not verified yet |
 |---|---|---|
 | XCOPY | Built and tested for all four runtime identifiers; run on Windows, and on Linux in a container (configuration, health, token, Vault API, upgrade over an earlier extraction). | |
-| Windows installer | Built. The helper script's unit tests pass in Windows PowerShell 5.1 and PowerShell 7. | The elevated test (install, upgrade, repair, uninstall of the real service) has not been run yet. |
-| Linux packages and `install.sh` | Built for x64 and arm64. Tested as root in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9: install, upgrade, reinstall, uninstall, purge, invalid configuration, data-directory refusals, hardening. | Containers have no credentials directory, so the test substitutes a copy of the pepper for `LoadCredential=`. `LoadCredential=` itself, and `keysgateway config validate` run by root through `systemd-run`, have not been checked on a real systemd host. |
+| Windows installer | Built and signed. The helper script's unit tests pass in Windows PowerShell 5.1 and PowerShell 7. The elevated test (install, upgrade, repair, uninstall of the real service) passes on x64 and arm64. | |
+| Linux packages and `install.sh` | Built for x64 and arm64. Tested as root in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9: install, upgrade, reinstall, uninstall, purge, invalid configuration, data-directory refusals, hardening. Also tested on real systemd hosts (Ubuntu, and Fedora 44 with SELinux enforcing): `LoadCredential=`, the unit's sandbox, `keysgateway` commands run by root through `systemd-run`, upgrade and uninstall. | Not tested on RHEL itself. |
 
 ## Which package
 

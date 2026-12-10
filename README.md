@@ -53,8 +53,8 @@ Version 1.0.0, not yet released.
 | Azure backend | Tested against real Key Vault, including pg_tde end to end with a certificate service principal holding the narrow roles from the deployment guide |
 | Container image | Smoke-tested with pg_tde |
 | XCOPY packages | Built and tested for Windows and Linux (x64, arm64); run on Windows and in a Linux container |
-| Windows installer | Built; the helper script's unit tests pass. The test that installs the real service has not been run yet |
-| Linux packages (`.deb`, `.rpm`) and `install.sh` | Built; tested in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9. They need systemd 248 or later: `install.sh` checks it, the packages installed directly do not. `LoadCredential=` on a real systemd host is not verified yet |
+| Windows installer | Built and signed; the elevated test (install, upgrade, repair and uninstall of the real service) passes on x64 and arm64 |
+| Linux packages (`.deb`, `.rpm`) and `install.sh` | Built; tested in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9. Also tested on real systemd hosts (Ubuntu, and Fedora 44 with SELinux enforcing): `LoadCredential=`, the sandbox, the root wrapper, upgrade and uninstall. They need systemd 248 or later: `install.sh` checks it, the packages installed directly do not |
 | Package signing | Authenticode for Windows files; the OpenPGP release key for Linux packages and checksums is not generated yet |
 
 What is not supported is listed in [Limitations](docs/guide/limitations.md).
