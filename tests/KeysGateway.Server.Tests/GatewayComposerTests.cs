@@ -4,6 +4,8 @@ using System.Security.Cryptography.X509Certificates;
 using KeysGateway.Server.Configuration;
 using KeysGateway.TestUtilities;
 
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Server.Tests;
@@ -398,6 +400,46 @@ public sealed class GatewayComposerTests : IDisposable
         Assert.Contains(logs.Entries, e => e.EventId == 5213);
         Assert.Contains(logs.Entries, e => e.EventId == 5210 && e.Message.Contains("namespace:pg-a", StringComparison.Ordinal));
         Assert.Contains(logs.Entries, e => e.EventId == 5211);
+    }
+
+    [Fact]
+    public async Task Readiness_checks_run_on_a_kmip_only_gateway_without_health_endpoints()
+    {
+        // KMIP only, no Health:Url: no health endpoint is served, but the checks must still run, because they also
+        // stop local Azure RSA wraps with an unusable KEK and pick up a rotated KEK.
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.Enabled = false;
+        config.Vault.Mounts.Clear();
+        config.Vault.Tokens.Clear();
+        config.Health.Interval = TimeSpan.FromSeconds(5);
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false);
+        Assert.Null(runtime.Vault);
+
+        using CollectingLoggerFactory logs = new();
+        ServiceCollection services = new();
+        services.AddLogging();
+        services.AddSingleton<ILoggerFactory>(logs);
+        KeysGateway.Server.Health.ReadinessHosting.AddReadinessChecks(services, runtime.Registry, config.Health.Interval);
+        using (ServiceProvider provider = services.BuildServiceProvider())
+        {
+            List<IHostedService> hosted = [.. provider.GetServices<IHostedService>()];
+            Assert.Single(hosted);
+            await hosted[0].StartAsync(Ct);
+            KeysGateway.Server.Health.ReadinessMonitor monitor = provider.GetRequiredService<KeysGateway.Server.Health.ReadinessMonitor>();
+            DateTime deadline = DateTime.UtcNow.AddSeconds(20);
+            while (monitor.Report.Checked is null && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(50, Ct);
+            }
+
+            await hosted[0].StopAsync(Ct);
+            Assert.Equal("Healthy", monitor.Report.Status);
+        }
+
+        Dispose(runtime);
+        Assert.Contains(logs.Entries, e => e.EventId == 5213);
+        Assert.Contains(logs.Entries, e => e.EventId == 5210 && e.Message.Contains("namespace:pg-a", StringComparison.Ordinal));
+        Assert.Contains(logs.Entries, e => e.EventId == 5210 && e.Message.Contains("backend:", StringComparison.Ordinal));
     }
 
     public void Dispose()

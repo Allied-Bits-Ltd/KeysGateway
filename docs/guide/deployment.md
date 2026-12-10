@@ -181,9 +181,9 @@ The server checks all of this at start-up and for readiness.
 The live test used an RSA 3072 key with `RSA-OAEP-256`, and the key permitted only `wrapKey` and `unwrapKey`. That
 is enough. `A256KW` with an `oct-HSM` key was not tested against a live vault. After a key rotation, if `KeyId` names
 no version, the next readiness check (every `Health:Interval`, 30 seconds by default) moves new wraps to the new
-version. Keys wrapped by older versions still unwrap. The readiness checks run only while the health endpoints are
-served: `Health:Enabled`, plus the Vault API or `Health:Url`. Without them, the gateway keeps wrapping with the version it found at start-up. It also
-doesn't refuse wraps after the key is disabled or deleted (see [Limitations](limitations.md#live-cloud-services)).
+version. Keys wrapped by older versions still unwrap. The readiness checks run whether or not the health endpoints are
+served, so this also holds for a KMIP-only gateway. The same check refuses new wraps while the key is disabled or
+deleted (see [Limitations](limitations.md#live-cloud-services)).
 
 **The secrets vault.** Soft-delete retention is fixed when the vault is created (7 to 90 days). It decides how long a
 deleted record stays recoverable. The secrets can live in the same vault as the KEK or in another one.

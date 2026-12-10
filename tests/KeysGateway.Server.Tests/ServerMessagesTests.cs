@@ -55,7 +55,7 @@ public sealed class ServerMessagesTests
         Assert.Equal(
             [
                 (5302, "StartupWarning", "a warning"),
-                (5303, "HealthEndpointNotServed", "The health endpoints are not served: the Vault API is disabled and Health:Url is not set."),
+                (5303, "HealthEndpointNotServed", "The health endpoints are not served: the Vault API is disabled and Health:Url is not set. The readiness checks still run."),
             ],
             logger.Entries);
     }

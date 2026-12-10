@@ -74,6 +74,10 @@ The first release will be 1.0.0.
 ### Changed
 
 - Relative paths in the configuration resolve against the content root (`--contentRoot`), not the current directory.
+- The readiness checks run every `Health:Interval` even when no health endpoint is served (a KMIP-only gateway
+  without `Health:Url`, or `Health:Enabled` set to `false`). Before, such a gateway checked its KEKs only at start-up,
+  so it kept wrapping new keys locally with an Azure RSA KEK that had since been disabled or deleted, and it did not
+  pick up a rotated Azure KEK until restart.
 - A relative `--contentRoot` is resolved against the application directory, as the .NET host does, when the language
   setting is read; it was resolved against the current directory, so the language could come from another file.
 - Owner-only directories that the gateway creates (for the pepper file, databases and backups) create every missing

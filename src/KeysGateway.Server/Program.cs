@@ -274,11 +274,9 @@ if (runtime.Vault is not null)
     builder.Services.AddSingleton<VaultRequestHandler>();
 }
 
-if (healthEndpoint)
-{
-    builder.Services.AddSingleton(sp => new ReadinessMonitor(runtime.Registry, config.Health.Interval, TimeProvider.System, sp.GetRequiredService<ILogger<ReadinessMonitor>>()));
-    builder.Services.AddHostedService(sp => sp.GetRequiredService<ReadinessMonitor>());
-}
+// The readiness checks run even when no health endpoint is served: they also stop local Azure RSA wraps with an
+// unusable KEK and pick up a rotated one.
+ReadinessHosting.AddReadinessChecks(builder.Services, runtime.Registry, config.Health.Interval);
 
 builder.Services.AddHostedService(sp => new ConfigurationReloader(
     builder.Configuration,

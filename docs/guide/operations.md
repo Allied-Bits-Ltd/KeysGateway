@@ -25,7 +25,9 @@ Before the first run the status is `Unknown` and `checked` is null. The real com
 ### What readiness checks
 
 A background task runs the checks every `Health:Interval` (default 30 seconds, allowed 5 seconds to 1 hour) and the
-endpoint serves the last result, so a probe never causes a cloud call. Each check has a 15-second timeout.
+endpoint serves the last result, so a probe never causes a cloud call. Each check has a 15-second timeout. The task
+runs even when the endpoints are not served or `Health:Enabled` is `false`: the protector checks also stop local Azure
+RSA wraps with an unusable KEK and pick up a rotated KEK.
 
 - **Namespaces:** the metadata store answers and the namespace root key unwraps with the KEK. This costs one KEK call
   per namespace per run. A namespace that has no root key yet is ready; its key is created on first use. A root key
@@ -42,7 +44,7 @@ endpoint serves the last result, so a probe never causes a cloud call. Each chec
   it to a network that only the orchestrator reaches.
 
 If the Vault API is disabled and `Health:Url` is not set, the endpoints are not served and the gateway logs
-`The health endpoints are not served: the Vault API is disabled and Health:Url is not set.`
+`The health endpoints are not served: the Vault API is disabled and Health:Url is not set. The readiness checks still run.`
 
 The container image has no shell and no `HEALTHCHECK`; let the orchestrator probe `/health/live` and `/health/ready`.
 
@@ -166,7 +168,7 @@ The events logged today:
 | 5201, 5202 | Information, Error | `Readiness check {Check} ({Component}) ...` | see readiness |
 | 5301 | Warning | `KeysGateway:Localization:Culture: ...; the messages are in English.` | fix `Localization:Culture` |
 | 5302 | Warning | `{Warning}`: a start-up warning of the configuration (new empty SQLite database, plaintext cache on, unsafe or unreachable backend) | read the warning |
-| 5303 | Warning | `The health endpoints are not served: the Vault API is disabled and Health:Url is not set.` | set `Health:Url` or disable `Health` |
+| 5303 | Warning | `The health endpoints are not served: the Vault API is disabled and Health:Url is not set. The readiness checks still run.` | set `Health:Url` or disable `Health` |
 | 5304 | Warning | `{Count} start-up log events were dropped ...` | more than 4,096 events before the logging providers started; usually `Trace` for everything |
 | 5305 | Warning | `Cannot write the log file {Path} ({Reason}) ...` | the log file is not being written (full disk, permissions); fix it, the gateway retries every 5 seconds |
 | 5306 | Information | `Writing the log file {Path} again` | the log file works again; the number of lost messages is in the file |

@@ -16,6 +16,9 @@ public sealed class HealthConfiguration
     /// </summary>
     public string? Url { get; set; }
 
-    /// <summary>Gets or sets how often the readiness checks run (each costs one KEK unwrap per namespace).</summary>
+    /// <summary>
+    /// Gets or sets how often the readiness checks run (each costs one KEK unwrap per namespace). They run whether or not
+    /// the endpoints are served.
+    /// </summary>
     public TimeSpan Interval { get; set; } = TimeSpan.FromSeconds(30);
 }

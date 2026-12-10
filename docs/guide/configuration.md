@@ -138,7 +138,7 @@ After the configuration is valid, the server runs one health check on every mate
 | Degraded (unreachable, throttled, timed out) | starts with a warning | starts with a warning |
 
 The checks per backend are listed under [Store](#backendsnamestore) and [Protector](#backendsnameprotector). The same
-checks run periodically for `/health/ready` (see [`Health`](#health)).
+checks run every `Health:Interval` afterwards, whether or not `/health/ready` is served (see [`Health`](#health)).
 
 ## Reload without restart
 
@@ -574,6 +574,10 @@ Where the endpoints are served:
 - on `Url`, if it is set;
 - nowhere, if the Vault API is disabled and `Url` is not set. The server then logs a warning and opens no HTTP port
   at all (KMIP only).
+
+The readiness checks run every `Interval` whether or not the endpoints are served, also with `Enabled` set to `false`.
+Besides reporting, they keep the key protectors safe: an Azure RSA KEK found unusable stops new wraps, and a rotated
+Azure KEK is picked up (see [Limitations](limitations.md)).
 
 `/health/live` answers 200 while the process serves requests. `/health/ready` serves the result of the last check run:
 200 if every check is healthy, 503 otherwise, and 503 until the first run has finished. The checks are: each

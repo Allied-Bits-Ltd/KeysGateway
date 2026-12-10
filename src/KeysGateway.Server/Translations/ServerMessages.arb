@@ -8,7 +8,7 @@
   "@LogLocalizationWarning": { "description": "A problem with the configured language, already formatted (LocalizationInvalidCulture or LocalizationNoTranslation).", "x-log-level": "Warning", "x-log-event-id": 5301, "x-log-event-name": "LocalizationWarning", "placeholders": { "Warning": { "type": "String" } } },
   "LogStartupWarning": "{Warning}",
   "@LogStartupWarning": { "x-log-level": "Warning", "x-log-event-id": 5302, "x-log-event-name": "StartupWarning", "placeholders": { "Warning": { "type": "String" } }, "description": "A start-up warning of the configuration, already formatted (for example WarningPlaintextCache or BackendUnreachable)." },
-  "LogHealthEndpointNotServed": "The health endpoints are not served: the Vault API is disabled and {Setting} is not set.",
+  "LogHealthEndpointNotServed": "The health endpoints are not served: the Vault API is disabled and {Setting} is not set. The readiness checks still run.",
   "@LogHealthEndpointNotServed": { "x-log-level": "Warning", "x-log-event-id": 5303, "x-log-event-name": "HealthEndpointNotServed", "placeholders": { "Setting": { "type": "String" } } },
   "LogStartupEventsDropped": "{Count} start-up log events were dropped: more than {Capacity} events were logged before the logging providers started.",
   "@LogStartupEventsDropped": { "x-log-level": "Warning", "x-log-event-id": 5304, "x-log-event-name": "StartupEventsDropped", "placeholders": { "Count": { "type": "int" }, "Capacity": { "type": "int" } } },

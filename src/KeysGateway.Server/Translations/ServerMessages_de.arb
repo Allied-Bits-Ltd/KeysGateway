@@ -4,7 +4,7 @@
   "LocalizationNoTranslation": "KeysGateway:Localization:Culture: Für '{Culture}' gibt es keine Übersetzung; die Meldungen sind auf Englisch.",
   "LogLocalizationWarning": "{Warning}",
   "LogStartupWarning": "{Warning}",
-  "LogHealthEndpointNotServed": "Die Health-Endpunkte werden nicht bereitgestellt: Die Vault-API ist deaktiviert, und {Setting} ist nicht gesetzt.",
+  "LogHealthEndpointNotServed": "Die Health-Endpunkte werden nicht bereitgestellt: Die Vault-API ist deaktiviert, und {Setting} ist nicht gesetzt. Die Bereitschaftsprüfungen laufen trotzdem.",
   "LogStartupEventsDropped": "{Count} Protokollereignisse beim Start wurden verworfen: Es wurden mehr als {Capacity} Ereignisse protokolliert, bevor die Protokollausgaben gestartet waren.",
   "LogFileLogWriteFailed": "Die Protokolldatei {Path} kann nicht geschrieben werden ({Reason}); ihre Meldungen gehen verloren, bis die Datei wieder beschreibbar ist; das wird alle paar Sekunden erneut versucht",
   "LogFileLogResumed": "Die Protokolldatei {Path} wird wieder geschrieben",
