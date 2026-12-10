@@ -44,8 +44,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Targets = 'all',
-    [string] $Packages = 'xcopy',
+    # Arrays, so that both `-Targets a,b` (an array when called from PowerShell) and `-Targets "a,b"` (one string from
+    # the command line) work; each element is split again below.
+    [string[]] $Targets = 'all',
+    [string[]] $Packages = 'xcopy',
     [switch] $SkipPublish,
     [switch] $RequireSigning,
     [switch] $SkipSigning,
