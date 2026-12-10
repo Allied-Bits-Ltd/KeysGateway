@@ -38,7 +38,7 @@ See [Concepts](docs/guide/concepts.md) for the full picture.
 
 ## Status
 
-Version 1.0.0, not yet released.
+Version 1.0.0, released on 13 December 2026.
 
 | Area | State |
 |---|---|
@@ -142,8 +142,8 @@ Releases are tagged `vX.Y.Z` on GitHub. Each release has:
 - the server image `ghcr.io/allied-bits-ltd/keysgateway` for linux/amd64 and linux/arm64;
 - the libraries as NuGet packages, with symbols.
 
-No version has been released yet; 1.0.0 is in preparation. [SECURITY.md](SECURITY.md) lists the versions that receive
-security fixes.
+The current version is 1.0.0, the first release. [SECURITY.md](SECURITY.md) lists the versions that receive security
+fixes.
 
 ## Support
 
