@@ -207,8 +207,11 @@ function Start-Server([string] $Dir, [string] $LogPrefix) {
     # Starts run.cmd / run.sh from a different working directory.
     $launcher = Join-Path $Dir $(if ($IsWindows) { 'run.cmd' } else { 'run.sh' })
     $stdout = "$LogPrefix.out"; $stderr = "$LogPrefix.err"
-    $process = Start-Process -FilePath $launcher -WorkingDirectory ([System.IO.Path]::GetTempPath()) -PassThru `
-        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
+    $options = @{ FilePath = $launcher; WorkingDirectory = [System.IO.Path]::GetTempPath(); PassThru = $true
+        RedirectStandardOutput = $stdout; RedirectStandardError = $stderr }
+    # -WindowStyle exists only on Windows; PowerShell on Linux refuses the parameter.
+    if ($IsWindows) { $options.WindowStyle = 'Hidden' }
+    $process = Start-Process @options
     return [pscustomobject]@{ Process = $process; Stdout = $stdout; Stderr = $stderr }
 }
 

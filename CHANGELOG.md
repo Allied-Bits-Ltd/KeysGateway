@@ -74,6 +74,10 @@ The first release will be 1.0.0.
 ### Changed
 
 - Relative paths in the configuration resolve against the content root (`--contentRoot`), not the current directory.
+- A relative `--contentRoot` is resolved against the application directory, as the .NET host does, when the language
+  setting is read; it was resolved against the current directory, so the language could come from another file.
+- Owner-only directories that the gateway creates (for the pepper file, databases and backups) create every missing
+  parent directory with mode 0700 on Linux and macOS; parents were left at the default 0755.
 - The KMIP idle timeout was fixed at 120 seconds; it is now configurable (see above).
 - The SQLite material store uses the configured busy timeout; it always waited 5 seconds for a locked database.
 - The Windows Event Log source is `KeysGateway` (it was `.NET Runtime` in a console and `KeysGateway.Server` as a

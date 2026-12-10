@@ -35,6 +35,14 @@ public static class OwnerOnlyFiles
         }
         else
         {
+            // Directory.CreateDirectory applies the mode only to the last directory; create each missing parent
+            // explicitly so that none of them is left at the default 0755.
+            string? parent = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrEmpty(parent))
+            {
+                CreateDirectory(parent);
+            }
+
             Directory.CreateDirectory(path, DirectoryMode);
         }
     }

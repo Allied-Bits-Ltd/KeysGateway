@@ -256,9 +256,10 @@ public sealed partial class LocalizationTests
         try
         {
             File.WriteAllText(Path.Combine(root, "appsettings.json"), """{ "KeysGateway": { "Localization": { "Culture": "de" } } }""");
-            string relative = Path.GetRelativePath(Directory.GetCurrentDirectory(), root);
+            string relative = Path.GetRelativePath(AppContext.BaseDirectory, root);
             string hostRoot = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder(["--contentRoot", relative]).Environment.ContentRootPath;
-            Assert.Equal(root, Path.TrimEndingDirectorySeparator(hostRoot));
+            // The host joins a relative root to the application's base directory without normalizing it.
+            Assert.Equal(root, Path.TrimEndingDirectorySeparator(Path.GetFullPath(hostRoot)));
             Assert.Equal("de", GatewayLocalization.ReadSettings(["--contentRoot", relative], _ => null).Culture);
         }
         finally

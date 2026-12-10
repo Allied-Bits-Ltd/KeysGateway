@@ -86,14 +86,15 @@ internal static class GatewayLocalization
     /// <summary>
     /// Gets the content root the host will use: <c>--contentRoot</c> (as <c>--contentRoot dir</c> or
     /// <c>--contentRoot=dir</c>), else <c>ASPNETCORE_CONTENTROOT</c>, else <c>DOTNET_CONTENTROOT</c> (the host reads both
-    /// prefixes; the ASP.NET Core one wins), else the current directory.
+    /// prefixes; the ASP.NET Core one wins), else the current directory. Like the host, a relative root is resolved
+    /// against the application's base directory, not the current directory.
     /// </summary>
     private static string ContentRoot(string[] args, Func<string, string?> getEnvironmentVariable)
     {
         string? root = OptionValue(args, "--contentRoot");
         root ??= getEnvironmentVariable("ASPNETCORE_CONTENTROOT");
         root = string.IsNullOrWhiteSpace(root) ? getEnvironmentVariable("DOTNET_CONTENTROOT") : root;
-        return string.IsNullOrWhiteSpace(root) ? Directory.GetCurrentDirectory() : Path.GetFullPath(root);
+        return string.IsNullOrWhiteSpace(root) ? Directory.GetCurrentDirectory() : Path.GetFullPath(root, AppContext.BaseDirectory);
     }
 
     /// <summary>Gets the last value of a host option given as <c>--name value</c> or <c>--name=value</c>.</summary>
