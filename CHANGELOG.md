@@ -47,7 +47,7 @@ The first release.
   packages do not).
 - Installer translations (English and German).
 - Build documentation and the signing scripts: Authenticode for Windows files; detached OpenPGP signatures for the Linux
-  packages and checksums (the release key is not generated yet).
+  packages and checksums, made with the KeysGateway release key, which is certified by the Allied Bits master key.
 - Guide pages on installation and on building the packages.
 - Every package contains the user guide (`docs/` in the XCOPY package and the Windows program folder,
   `/usr/share/doc/keysgateway/guide` on Linux) and links to the guide of its version online: in `README.txt`, on the

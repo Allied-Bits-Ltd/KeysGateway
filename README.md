@@ -55,7 +55,7 @@ Version 1.0.0, released on 13 December 2026.
 | XCOPY packages | Built and tested for Windows and Linux (x64, arm64); run on Windows and in a Linux container |
 | Windows installer | Built and signed; the elevated test (install, upgrade, repair and uninstall of the real service) passes on x64 and arm64 |
 | Linux packages (`.deb`, `.rpm`) and `install.sh` | Built; tested in systemd containers on Ubuntu 24.04, Debian 12 and Rocky Linux 9. Also tested on real systemd hosts (Ubuntu, and Fedora 44 with SELinux enforcing): `LoadCredential=`, the sandbox, the root wrapper, upgrade and uninstall. They need systemd 248 or later: `install.sh` checks it, the packages installed directly do not |
-| Package signing | Authenticode for Windows files; the OpenPGP release key for Linux packages and checksums is not generated yet |
+| Package signing | Authenticode for Windows files; the KeysGateway OpenPGP release key for Linux packages and checksums (see [Security](docs/guide/security.md#the-openpgp-keys)) |
 
 What is not supported is listed in [Limitations](docs/guide/limitations.md).
 
@@ -152,8 +152,8 @@ fixes.
   [Operations](docs/guide/operations.md#logs-and-event-ids)). Never include keys, secret values, tokens, peppers or
   cloud credentials. The gateway does not log them, but check any configuration you paste.
 - **Security problems:** report them privately as described in [SECURITY.md](SECURITY.md), never in a public issue.
-- **Commercial licenses and commercial support:** contact
-  [Allied Bits Ltd.](https://github.com/Allied-Bits-Ltd).
+- **Commercial licenses and commercial support:** contact the Allied Bits sales department at
+  [sales@alliedbits.com](mailto:sales@alliedbits.com) or see [alliedbits.com](https://alliedbits.com).
 
 ## License
 

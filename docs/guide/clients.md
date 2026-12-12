@@ -25,8 +25,11 @@ its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.
 | hvac (Python) | 2.4.0 | Vault KV v2 | 21 of 21 steps |
 | VaultSharp (.NET) | 1.17.5.1 | Vault KV v2 | 21 of 21 steps |
 
-All of these runs used the SQLite stores and the development key protector. The AWS and Azure backends are tested only
-against SDK fakes; no client has been run against a gateway that uses live AWS or Azure services.
+All of these runs used the SQLite stores and the development key protector. In addition, pg_tde 2.2.2 has been run end
+to end against gateways that use the live cloud services: with the AWS backend (KMS and Secrets Manager) and with the
+Azure backend (Key Vault keys and secrets), 72 of 72 checks each (all except the SQLite backup check). The MySQL,
+MongoDB and other client runs have not been repeated against the cloud backends. See
+[Live cloud services](limitations.md#live-cloud-services).
 
 ## Preparing client identities
 
