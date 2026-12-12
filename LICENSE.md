@@ -2,7 +2,7 @@
 
 Copyright (c) Allied Bits Ltd. All rights reserved.
 
-Required Notice: Copyright Allied Bits Ltd. (https://github.com/Allied-Bits-Ltd)
+Required Notice: Copyright Allied Bits Ltd. (https://alliedbits.com/)
 
 KeysGateway is source-available software. It is **not** open source. You may use it under **one** of the
 following licenses, at your choice:
@@ -12,7 +12,7 @@ following licenses, at your choice:
 2. **PolyForm Free Trial License 1.0.0** (below): free evaluation, including by companies, of whether the
    software suits a particular application, for less than 32 consecutive calendar days.
 3. **A commercial license** from Allied Bits Ltd.: required for any other use, in particular any commercial
-   deployment. Contact Allied Bits Ltd. (https://github.com/Allied-Bits-Ltd) to obtain one.
+   deployment. Contact Allied Bits Ltd. (https://alliedbits.com/) to obtain one.
 
 Third-party components used by KeysGateway are listed, with their licenses, in `THIRD-PARTY-NOTICES.md`.
 
