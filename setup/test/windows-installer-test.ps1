@@ -491,7 +491,8 @@ try {
     Check 'uninstall entry version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $version)
     Check 'the user guide is installed to docs' (@(Get-ChildItem -LiteralPath (Join-Path $appDir 'docs') -File -Filter '*.md' -ErrorAction SilentlyContinue).Count -eq
         @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs' 'guide') -File -Filter '*.md').Count)
-    $helpLink = (Get-ItemProperty -LiteralPath $uninstallKey).HelpLink
+    # Read with GetValue: a missing value (an installer without the guide link) must fail the check, not stop the test.
+    $helpLink = (Get-Item -LiteralPath $uninstallKey).GetValue('HelpLink')
     Check 'uninstall entry links to the online guide of this version' ($helpLink -eq (Get-KgGuideUrl -Version $version)) "$helpLink"
     $configHash = Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')
     $pepperHash = Get-FileHashOrNull $pepper
