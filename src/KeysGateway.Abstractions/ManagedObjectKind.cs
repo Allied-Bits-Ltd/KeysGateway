@@ -19,4 +19,7 @@ public enum ManagedObjectKind
 
     /// <summary>One version of a Vault-compatible KV secret.</summary>
     KvSecretVersion = 4,
+
+    /// <summary>One version of a Vault-compatible Transit key: an encryption key followed by an HMAC key.</summary>
+    TransitKeyVersion = 5,
 }
