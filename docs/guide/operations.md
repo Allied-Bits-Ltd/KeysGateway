@@ -63,7 +63,10 @@ Metrics use the .NET `Meter` named `KeysGateway`. There is no built-in exporter.
 
 - `protocol` is `kmip` or `vault`.
 - `operation` is the KMIP operation name, or a fixed Vault class such as `kv-data-read`, `kv-data-write`, `kv-list`,
-  `kv-metadata-read`, `sys-mounts`, `sys-health`, `token-lookup-self` or `token-renew-self`.
+  `kv-metadata-read`, `sys-mounts`, `sys-health`, `token-lookup-self` or `token-renew-self`. Transit requests have
+  the classes `transit-key-create`, `transit-key-read`, `transit-key-list`, `transit-key-config`, `transit-key-rotate`,
+  `transit-key-delete`, `transit-encrypt`, `transit-decrypt`, `transit-rewrap`, `transit-datakey`, and
+  `transit-unknown` for paths the gateway does not serve.
 - `outcome` is one of `success`, `denied`, `not_found`, `rejected`, `rate_limited`, `unavailable`, `error`.
 
 Tags never contain names, identifiers, paths or principals.
@@ -84,7 +87,7 @@ audit protocol=<kmip|vault> principal=<rule-or-token-name> remote=<address> name
 |---|---|---|
 | `principal` | client rule name, or `(unmatched certificate)` | token name, or `(unauthenticated)` |
 | `operation` | KMIP operation | operation class, as in the metrics |
-| `target` | the object's unique identifier (requested, or returned by Register and Create) | mount and secret path |
+| `target` | the object's unique identifier (requested, or returned by Register and Create) | mount and secret path; for Transit, mount, endpoint and key name (`transit/encrypt/orders`) |
 | `detail` | `Success` or the KMIP result reason | the HTTP status |
 
 - KMIP: one event per batch item. A refused message (unmatched certificate, failed header credential, rate limit) gets
@@ -455,6 +458,10 @@ file of each project.
 | 4123 | Debug | `Vault token refused: it matches none of the {Count} configured tokens` | unknown token |
 | 4124 | Debug | `Configured Vault token {TokenName} was skipped: its hash is not hexadecimal` | unreadable configured hash |
 | 4125 | Debug | `Vault tokens replaced: {Count} tokens ({Names})` | token list reloaded |
+| 4200 | Debug | `Vault Transit request {Method} {Path} routed: operation ..., mount ... (namespace ...), endpoint ..., key ...` | the Transit route that matched |
+| 4201 | Trace | `Vault Transit {Operation} {Mount}/{Key} body: fields [...], batch_input {BatchItems} items with fields [...]` | Transit body shape; field names only, never values |
+| 4202 | Debug | `Vault Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed (batch: ...); answered {Status}` | outcome of an encrypt, decrypt or rewrap request |
+| 4203 | Debug | `Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}` | a request field refused: `bad-base64`, `invalid-value`, `unsupported-field`, `missing-batch-input` |
 | 5010 | Debug | `Reconciliation cycle started: {Count} namespaces` | cycle start |
 | 5011 | Debug | `Reconciled namespace {Namespace} in {ElapsedMs} ms: ...` | per-namespace result |
 | 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |

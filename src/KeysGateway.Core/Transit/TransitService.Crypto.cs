@@ -136,9 +136,9 @@ public sealed partial class TransitService
         if (error != TransitItemError.None)
         {
             LogItemRefused(request, 0, error, version);
-            throw error == TransitItemError.VersionBelowMinEncryption
-                ? Invalid(new LocalizedMessage(c => CoreMessages.TransitEncryptionVersionBelowMin.Filled(c, version, document.MinEncryptionVersion)))
-                : Invalid(new LocalizedMessage(c => CoreMessages.TransitVersionNotAvailable.Filled(c, version, document.LatestVersion)));
+
+            // The whole request fails with the text an encrypt item would get (Vault's text where Vault has one).
+            throw Invalid(TransitItemErrorTexts.Describe(error, version, encryptionSide: true));
         }
 
         KeyMaterial key = await VersionKeyAsync(request, stored!, ct).ConfigureAwait(false);

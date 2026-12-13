@@ -7,6 +7,7 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 using KeysGateway.TestUtilities;
 
 using Microsoft.AspNetCore.Builder;
@@ -316,6 +317,8 @@ public sealed class VaultClientInteropTests
             builder.Logging.ClearProviders();
             builder.Services.AddSingleton(options);
             builder.Services.AddSingleton(_ => new KvService(registry, TimeProvider.System, NullLogger<KvService>.Instance));
+            builder.Services.AddSingleton(_ => new TransitService(registry, TimeProvider.System, NullLogger<TransitService>.Instance));
+            builder.Services.AddSingleton(sp => new TransitRequestHandler(sp.GetRequiredService<TransitService>(), options, NullLogger<TransitRequestHandler>.Instance));
             builder.Services.AddSingleton(new VaultTokenAuthenticator(options));
             builder.Services.AddSingleton<VaultRequestHandler>();
             app = builder.Build();

@@ -1,0 +1,673 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+using KeysGateway.Core;
+using KeysGateway.Core.Security;
+using KeysGateway.Core.Transit;
+using KeysGateway.Core.Translations;
+using KeysGateway.Localization;
+using KeysGateway.Vault.Translations;
+
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+
+using static KeysGateway.Vault.VaultHttp;
+
+// C# string == is ordinal; Vault paths and methods are compared exactly.
+#pragma warning disable MA0006
+
+// Private helpers are grouped by the endpoint they serve rather than by static/instance.
+#pragma warning disable SA1204
+
+namespace KeysGateway.Vault;
+
+/// <summary>
+/// Serves the Transit mounts of the Vault-compatible API: key create, read, list, config, rotate and delete; encrypt,
+/// decrypt, rewrap (single and batch) and datakey.
+/// </summary>
+/// <remarks>
+/// <list type="bullet">
+/// <item>Requests are read as leniently as Vault reads them: POST or PUT, a JSON body whatever its content type (or none),
+/// <c>null</c> as an absent field, integers as decimal strings, an empty <c>context</c> or <c>associated_data</c> as
+/// none.</item>
+/// <item>Fields that would change the result but are not implemented are refused with 400, never ignored.</item>
+/// <item>Plaintext, data keys and decoded contexts are held in buffers that are zeroed after use, and never logged.</item>
+/// </list>
+/// </remarks>
+public sealed class TransitRequestHandler
+{
+    private const string MountType = "transit";
+    private const char PathSeparator = '/';
+    private const string FieldPlaintext = "plaintext";
+    private const string FieldCiphertext = "ciphertext";
+    private const string FieldContext = "context";
+    private const string FieldNonce = "nonce";
+    private const string FieldKeyVersion = "key_version";
+    private const string FieldReference = "reference";
+    private const string FieldBatchInput = "batch_input";
+    private const string FieldAutoRotatePeriod = "auto_rotate_period";
+    private const string ReasonBadBase64 = "bad-base64";
+    private const string ReasonInvalidValue = "invalid-value";
+    private const string ReasonUnsupported = "unsupported-field";
+
+    private readonly TransitService transit;
+    private readonly VaultApiOptions options;
+    private readonly ILogger<TransitRequestHandler> logger;
+
+    /// <summary>Initializes a new instance of the <see cref="TransitRequestHandler"/> class.</summary>
+    /// <param name="transit">The Transit service.</param>
+    /// <param name="options">The Vault API options (for the request body limit).</param>
+    /// <param name="logger">The logger. Plaintext, ciphertext, contexts and keys are never logged.</param>
+    public TransitRequestHandler(TransitService transit, VaultApiOptions options, ILogger<TransitRequestHandler> logger)
+    {
+        this.transit = transit;
+        this.options = options;
+        this.logger = logger;
+    }
+
+    private enum Endpoint
+    {
+        None,
+        KeyList,
+        Key,
+        Config,
+        Rotate,
+        Encrypt,
+        Decrypt,
+        Rewrap,
+        DataKeyPlaintext,
+        DataKeyWrapped,
+    }
+
+    /// <summary>Returns the operation class of a request to a Transit mount, for metrics and the audit trail.</summary>
+    /// <param name="pathInMount">The path after the mount.</param>
+    /// <param name="method">The HTTP method, upper case.</param>
+    /// <param name="list">Whether the request lists.</param>
+    /// <returns>The class, for example <c>transit-encrypt</c>.</returns>
+    internal static string Classify(string pathInMount, string method, bool list) => ParseRoute(pathInMount).Endpoint switch
+    {
+        Endpoint.KeyList when list => "transit-key-list",
+        Endpoint.Key when list => "transit-unknown",
+        Endpoint.Key when method is "POST" or "PUT" => "transit-key-create",
+        Endpoint.Key when method is "GET" => "transit-key-read",
+        Endpoint.Key when method is "DELETE" => "transit-key-delete",
+        Endpoint.Config => "transit-key-config",
+        Endpoint.Rotate => "transit-key-rotate",
+        Endpoint.Encrypt => "transit-encrypt",
+        Endpoint.Decrypt => "transit-decrypt",
+        Endpoint.Rewrap => "transit-rewrap",
+        Endpoint.DataKeyPlaintext or Endpoint.DataKeyWrapped => "transit-datakey",
+        _ => "transit-unknown",
+    };
+
+    /// <summary>Handles one authenticated request to a Transit mount.</summary>
+    /// <param name="context">The HTTP context.</param>
+    /// <param name="principal">The principal of the token.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="pathInMount">The path after the mount.</param>
+    /// <param name="method">The HTTP method, upper case.</param>
+    /// <param name="list">Whether the request lists (LIST, or GET with <c>list=true</c>).</param>
+    /// <param name="ct">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    internal async Task HandleAsync(HttpContext context, GatewayPrincipal principal, TransitMount mount, string pathInMount, string method, bool list, CancellationToken ct)
+    {
+        (Endpoint endpoint, string area, string key) = ParseRoute(pathInMount);
+        string operation = Classify(pathInMount, method, list);
+        string path = mount.Path + PathSeparator + pathInMount;
+        logger.LogVaultTransitRouted(method, path, operation, mount.Path, mount.Namespace.Value, area, key);
+        if (endpoint == Endpoint.None)
+        {
+            logger.LogVaultUnsupportedPath(method, path, mount.Path, 404, area);
+            await ErrorAsync(context, 404, list ? string.Empty : "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
+            return;
+        }
+
+        bool write = !list && method is "POST" or "PUT";
+        bool allowed = endpoint switch
+        {
+            Endpoint.KeyList => list,
+            Endpoint.Key => write || (!list && method is "GET" or "DELETE"),
+            _ => write,
+        };
+        if (!allowed)
+        {
+            logger.LogVaultUnsupportedPath(method, path, mount.Path, 405, area);
+            await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
+            return;
+        }
+
+        Request request = new(context, principal, mount, key, operation, ct);
+        switch (endpoint)
+        {
+            case Endpoint.KeyList:
+                await ListKeysAsync(request).ConfigureAwait(false);
+                return;
+            case Endpoint.Key when method == "GET":
+                await ReadKeyAsync(request).ConfigureAwait(false);
+                return;
+            case Endpoint.Key when method == "DELETE":
+                // A failure after the delete was committed is answered like any unexpected failure (500, logged as an
+                // error), as for KV metadata deletes: never as a refusal that suggests the key still exists.
+                await transit.DeleteKeyAsync(principal, mount, key, ct).ConfigureAwait(false);
+                context.Response.StatusCode = 204;
+                return;
+            case Endpoint.Key:
+                await transit.CreateKeyAsync(principal, mount, key, ReadKeySettings(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false);
+                context.Response.StatusCode = 204;
+                return;
+            case Endpoint.Config:
+                await WriteKeyInfoAsync(context, await transit.ConfigureKeyAsync(principal, mount, key, ReadConfigChange(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false)).ConfigureAwait(false);
+                return;
+            case Endpoint.Rotate:
+                // The body (optional) has no field the gateway implements; it is not read.
+                await WriteKeyInfoAsync(context, await transit.RotateKeyAsync(principal, mount, key, ct).ConfigureAwait(false)).ConfigureAwait(false);
+                return;
+            case Endpoint.DataKeyPlaintext or Endpoint.DataKeyWrapped:
+                await DataKeyAsync(request, endpoint == Endpoint.DataKeyPlaintext).ConfigureAwait(false);
+                return;
+            default:
+                await CryptAsync(request, endpoint).ConfigureAwait(false);
+                return;
+        }
+    }
+
+    // keys | keys/<name> | keys/<name>/config | keys/<name>/rotate | encrypt|decrypt|rewrap/<name> | datakey/plaintext|wrapped/<name>
+    private static (Endpoint Endpoint, string Area, string Key) ParseRoute(string pathInMount)
+    {
+        string[] s = pathInMount.TrimEnd('/').Split('/');
+        string area = s[0];
+        (Endpoint endpoint, string key) = s switch
+        {
+            ["keys"] => (Endpoint.KeyList, string.Empty),
+            ["keys", { Length: > 0 } n] => (Endpoint.Key, n),
+            ["keys", { Length: > 0 } n, "config"] => (Endpoint.Config, n),
+            ["keys", { Length: > 0 } n, "rotate"] => (Endpoint.Rotate, n),
+            ["encrypt", { Length: > 0 } n] => (Endpoint.Encrypt, n),
+            ["decrypt", { Length: > 0 } n] => (Endpoint.Decrypt, n),
+            ["rewrap", { Length: > 0 } n] => (Endpoint.Rewrap, n),
+            ["datakey", "plaintext", { Length: > 0 } n] => (Endpoint.DataKeyPlaintext, n),
+            ["datakey", "wrapped", { Length: > 0 } n] => (Endpoint.DataKeyWrapped, n),
+            _ => (Endpoint.None, string.Empty),
+        };
+        return (endpoint, area, key);
+    }
+
+    private async Task ListKeysAsync(Request r)
+    {
+        IReadOnlyList<string> keys = await transit.ListKeysAsync(r.Principal, r.Mount, r.Ct).ConfigureAwait(false);
+        if (keys.Count == 0)
+        {
+            logger.LogVaultNotFound(r.Operation, "keys", r.Mount.Path);
+            await ErrorAsync(r.Context, 404, string.Empty).ConfigureAwait(false); // Vault: an empty list is 404
+            return;
+        }
+
+        await EnvelopeAsync(
+            r.Context,
+            200,
+            w =>
+            {
+                w.WriteStartObject();
+                w.WriteStartArray("keys");
+                foreach (string key in keys)
+                {
+                    w.WriteStringValue(key);
+                }
+
+                w.WriteEndArray();
+                w.WriteEndObject();
+            },
+            MountType).ConfigureAwait(false);
+    }
+
+    private async Task ReadKeyAsync(Request r)
+    {
+        TransitKeyInfo? info = await transit.ReadKeyAsync(r.Principal, r.Mount, r.Key, r.Ct).ConfigureAwait(false);
+        if (info is null)
+        {
+            logger.LogVaultNotFound(r.Operation, r.Key, r.Mount.Path);
+            await ErrorAsync(r.Context, 404, string.Empty).ConfigureAwait(false);
+            return;
+        }
+
+        await WriteKeyInfoAsync(r.Context, info).ConfigureAwait(false);
+    }
+
+    // Every standard field of Vault's key read, in Vault's (alphabetical) order; strict clients need all of them.
+    private static Task WriteKeyInfoAsync(HttpContext context, TransitKeyInfo info)
+        => EnvelopeAsync(
+            context,
+            200,
+            w =>
+            {
+                w.WriteStartObject();
+                w.WriteBoolean("allow_plaintext_backup", info.AllowPlaintextBackup);
+                w.WriteNumber(FieldAutoRotatePeriod, info.AutoRotatePeriodSeconds);
+                if (info.Derived)
+                {
+                    w.WriteBoolean("convergent_encryption", info.ConvergentEncryption);
+                    if (info.ConvergentEncryption)
+                    {
+                        w.WriteNumber("convergent_encryption_version", info.ConvergentVersion);
+                    }
+                }
+
+                w.WriteBoolean("deletion_allowed", info.DeletionAllowed);
+                w.WriteBoolean("derived", info.Derived);
+                w.WriteBoolean("exportable", info.Exportable);
+                w.WriteBoolean("imported_key", false);
+                if (info.Derived)
+                {
+                    w.WriteString("kdf", info.Kdf);
+                }
+
+                w.WriteStartObject("keys");
+                foreach ((int version, DateTimeOffset created) in info.Versions.OrderBy(v => v.Version.ToString(CultureInfo.InvariantCulture), StringComparer.Ordinal))
+                {
+                    w.WriteNumber(version.ToString(CultureInfo.InvariantCulture), created.ToUnixTimeSeconds());
+                }
+
+                w.WriteEndObject();
+                w.WriteNumber("latest_version", info.LatestVersion);
+                w.WriteNumber("min_available_version", info.MinAvailableVersion);
+                w.WriteNumber("min_decryption_version", info.MinDecryptionVersion);
+                w.WriteNumber("min_encryption_version", info.MinEncryptionVersion);
+                w.WriteString("name", info.Name);
+                w.WriteBoolean("supports_decryption", true);
+                w.WriteBoolean("supports_derivation", true);
+                w.WriteBoolean("supports_encryption", true);
+                w.WriteBoolean("supports_signing", false);
+                w.WriteString("type", info.Type);
+                w.WriteEndObject();
+            },
+            MountType);
+
+    // keys/<name> create: the settings Vault accepts; the service refuses the values it does not implement.
+    private TransitKeySettings ReadKeySettings(Request r, JsonObject body)
+    {
+        if (Int(r, body, "key_size") is not null and not 0)
+        {
+            throw Unsupported(r, "key_size");
+        }
+
+        foreach (string managed in (string[])["managed_key_name", "managed_key_id"])
+        {
+            if (!string.IsNullOrEmpty(Str(r, body, managed)))
+            {
+                throw Unsupported(r, managed);
+            }
+        }
+
+        return new TransitKeySettings
+        {
+            Type = Str(r, body, "type"),
+            Derived = Bool(r, body, "derived") ?? false,
+            ConvergentEncryption = Bool(r, body, "convergent_encryption") ?? false,
+            Exportable = Bool(r, body, "exportable") ?? false,
+            AllowPlaintextBackup = Bool(r, body, "allow_plaintext_backup") ?? false,
+            AutoRotatePeriodSeconds = AutoRotatePeriod(r, body) ?? 0,
+        };
+    }
+
+    private TransitKeyConfigChange ReadConfigChange(Request r, JsonObject body) => new()
+    {
+        MinDecryptionVersion = Int(r, body, "min_decryption_version"),
+        MinEncryptionVersion = Int(r, body, "min_encryption_version"),
+        DeletionAllowed = Bool(r, body, "deletion_allowed"),
+        Exportable = Bool(r, body, "exportable"),
+        AllowPlaintextBackup = Bool(r, body, "allow_plaintext_backup"),
+        AutoRotatePeriodSeconds = AutoRotatePeriod(r, body),
+    };
+
+    // auto_rotate_period: seconds as a number or a string, or a duration string. Only zero is implemented; any other
+    // duration is passed on as a non-zero value, which the service refuses.
+    private long? AutoRotatePeriod(Request r, JsonObject body)
+    {
+        JsonNode? node = body[FieldAutoRotatePeriod];
+        switch (node?.GetValueKind())
+        {
+            case null or JsonValueKind.Null:
+                return null;
+            case JsonValueKind.Number when node.AsValue().TryGetValue(out long seconds):
+                return seconds;
+            case JsonValueKind.String:
+                string text = node.GetValue<string>();
+                if (long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out long parsed))
+                {
+                    return parsed;
+                }
+
+                string number = text.TrimEnd('n', 'u', 'µ', 'm', 's', 'h');
+                return number.Length == 0 || number.All(c => c is '0' or '.') ? 0 : 1;
+            default:
+                throw FieldInvalid(r, FieldAutoRotatePeriod);
+        }
+    }
+
+    private async Task DataKeyAsync(Request r, bool includePlaintext)
+    {
+        JsonObject body = await ReadObjectAsync(r).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(Str(r, body, FieldNonce)))
+        {
+            throw Unsupported(r, FieldNonce);
+        }
+
+        // A context is ignored for keys without derivation, as Vault does; it must still be Base64.
+        if (ContextLength(r, body) < 0)
+        {
+            throw BadBase64(r, FieldContext);
+        }
+
+        int bits = Int(r, body, "bits") ?? 0;
+        TransitDataKey dataKey = await transit.GenerateDataKeyAsync(r.Principal, r.Mount, r.Key, bits, Int(r, body, FieldKeyVersion), includePlaintext, r.Ct).ConfigureAwait(false);
+        using (dataKey.Plaintext)
+        {
+            await EnvelopeAsync(
+                r.Context,
+                200,
+                w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString(FieldCiphertext, dataKey.Ciphertext);
+                    w.WriteNumber(FieldKeyVersion, dataKey.KeyVersion);
+                    if (dataKey.Plaintext is { } plaintext)
+                    {
+                        w.WriteBase64String(FieldPlaintext, plaintext.Span);
+                    }
+
+                    w.WriteEndObject();
+                },
+                MountType).ConfigureAwait(false);
+        }
+    }
+
+    // encrypt, decrypt and rewrap: a single item (the body itself) or batch_input.
+    private async Task CryptAsync(Request r, Endpoint endpoint)
+    {
+        JsonObject body = await ReadObjectAsync(r).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(Str(r, body, "associated_data")))
+        {
+            // Vault authenticates associated data with the ciphertext; the gateway has no associated data.
+            throw Unsupported(r, "associated_data");
+        }
+
+        (List<JsonObject> nodes, bool batch) = ItemNodes(r, body);
+        int? partialFailureCode = Int(r, body, "partial_failure_response_code");
+
+        // Items the handler already refused (bad Base64) carry their error text; the rest go to the service.
+        string?[] refused = new string?[nodes.Count];
+        string?[] references = [.. nodes.Select(n => Str(r, n, FieldReference))];
+        List<TransitItem> items = [];
+        List<int> positions = [];
+        TransitItemResult?[] results = new TransitItemResult?[nodes.Count];
+        try
+        {
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                (TransitItem? item, refused[i]) = ReadItem(r, endpoint, nodes[i]);
+                if (item is not null)
+                {
+                    items.Add(item);
+                    positions.Add(i);
+                }
+            }
+
+            IReadOnlyList<TransitItemResult> done = endpoint switch
+            {
+                Endpoint.Encrypt => await transit.EncryptAsync(r.Principal, r.Mount, r.Key, items, AutoCreateSettings(r, body, nodes), r.Ct).ConfigureAwait(false),
+                Endpoint.Decrypt => await transit.DecryptAsync(r.Principal, r.Mount, r.Key, items, r.Ct).ConfigureAwait(false),
+                _ => await transit.RewrapAsync(r.Principal, r.Mount, r.Key, items, r.Ct).ConfigureAwait(false),
+            };
+            for (int i = 0; i < done.Count; i++)
+            {
+                results[positions[i]] = done[i];
+                if (done[i].Error != TransitItemError.None)
+                {
+                    refused[positions[i]] = TransitItemErrorTexts.Describe(done[i].Error, done[i].KeyVersion, EncryptionSide(endpoint, items[i], done[i])).ProtocolText;
+                }
+            }
+
+            await WriteCryptResultAsync(r, endpoint, batch, partialFailureCode, refused, references, results).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (TransitItem item in items)
+            {
+                item.Plaintext?.Dispose();
+            }
+
+            foreach (TransitItemResult? result in results)
+            {
+                result?.Plaintext?.Dispose();
+            }
+        }
+    }
+
+    private async Task WriteCryptResultAsync(
+        Request r, Endpoint endpoint, bool batch, int? partialFailureCode, string?[] refused, string?[] references, TransitItemResult?[] results)
+    {
+        int failed = refused.Count(e => e is not null);
+        if (!batch)
+        {
+            if (failed > 0)
+            {
+                logger.LogVaultTransitOutcome(r.Operation, r.Mount.Path, r.Key, 1, 1, false, 400);
+                await ErrorAsync(r.Context, 400, refused[0]!).ConfigureAwait(false);
+                return;
+            }
+
+            logger.LogVaultTransitOutcome(r.Operation, r.Mount.Path, r.Key, 1, 0, false, 200);
+            TransitItemResult result = results[0]!;
+            await EnvelopeAsync(r.Context, 200, w => WriteResult(w, endpoint, result, null, item: false), MountType).ConfigureAwait(false);
+            return;
+        }
+
+        // As Vault: 400 when an item failed, unless some succeeded and the request names a valid status for that.
+        int status = failed == 0 ? 200 : 400;
+        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 1 and <= 599)
+        {
+            status = partialFailureCode.Value;
+        }
+
+        logger.LogVaultTransitOutcome(r.Operation, r.Mount.Path, r.Key, refused.Length, failed, true, status);
+        await EnvelopeAsync(
+            r.Context,
+            status,
+            w =>
+            {
+                w.WriteStartObject();
+                w.WriteStartArray("batch_results");
+                for (int i = 0; i < results.Length; i++)
+                {
+                    WriteResult(w, endpoint, refused[i] is null ? results[i] : null, refused[i], item: true, references[i]);
+                }
+
+                w.WriteEndArray();
+                w.WriteEndObject();
+            },
+            MountType).ConfigureAwait(false);
+    }
+
+    // One result: ciphertext and key_version (encrypt, rewrap) or plaintext (decrypt); in a batch also error and reference.
+    private static void WriteResult(Utf8JsonWriter w, Endpoint endpoint, TransitItemResult? result, string? error, bool item, string? reference = null)
+    {
+        w.WriteStartObject();
+        if (result is not null)
+        {
+            if (endpoint == Endpoint.Decrypt)
+            {
+                w.WriteBase64String(FieldPlaintext, result.Plaintext!.Span);
+            }
+            else
+            {
+                w.WriteString(FieldCiphertext, result.Ciphertext);
+                w.WriteNumber(FieldKeyVersion, result.KeyVersion);
+            }
+        }
+
+        if (error is not null)
+        {
+            w.WriteString("error", error);
+        }
+
+        if (item)
+        {
+            w.WriteString(FieldReference, reference ?? string.Empty);
+        }
+
+        w.WriteEndObject();
+    }
+
+    // Whether a version error of a rewrap item concerns the target version: the service checks the ciphertext's
+    // version first, so an error with the ciphertext's version is about the ciphertext.
+    private static bool EncryptionSide(Endpoint endpoint, TransitItem item, TransitItemResult result) => endpoint switch
+    {
+        Endpoint.Encrypt => true,
+        Endpoint.Decrypt => false,
+        _ => !TransitCiphertext.TryParse(item.Ciphertext, out int version, out _, out _) || version != result.KeyVersion,
+    };
+
+    // The single item (the body) or the objects of batch_input.
+    private (List<JsonObject> Nodes, bool Batch) ItemNodes(Request r, JsonObject body)
+    {
+        switch (body[FieldBatchInput])
+        {
+            case null:
+                return ([body], false);
+            case JsonArray { Count: 0 }:
+                logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldBatchInput, "missing-batch-input");
+                throw new GatewayException(GatewayError.InvalidRequest, "missing batch input to process"); // fixed text: Vault-compatible error that clients match on
+            case JsonArray array when array.All(n => n is JsonObject):
+                return ([.. array.Cast<JsonObject>()], true);
+            default:
+                throw FieldInvalid(r, FieldBatchInput);
+        }
+    }
+
+    // Reads one item: the item, or the text of the error that refuses it. Values of the wrong kind refuse the request.
+    private (TransitItem? Item, string? Error) ReadItem(Request r, Endpoint endpoint, JsonObject node)
+    {
+        int? keyVersion = endpoint == Endpoint.Decrypt ? null : Int(r, node, FieldKeyVersion);
+        string? ciphertext = endpoint == Endpoint.Encrypt ? null : Str(r, node, FieldCiphertext);
+        bool hasNonce = !string.IsNullOrEmpty(Str(r, node, FieldNonce));
+        int contextLength = ContextLength(r, node);
+        if (contextLength < 0)
+        {
+            logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldContext, ReasonBadBase64);
+            return (null, "failed to base64-decode context"); // fixed text: Vault-compatible error that clients match on
+        }
+
+        TransitItem item = new()
+        {
+            Ciphertext = ciphertext,
+            ContextLength = contextLength,
+            HasNonce = hasNonce,
+            KeyVersion = keyVersion,
+            Reference = Str(r, node, FieldReference),
+        };
+        if (endpoint != Endpoint.Encrypt)
+        {
+            return (item, null);
+        }
+
+        if (node[FieldPlaintext] is { } value && value.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Null))
+        {
+            throw FieldInvalid(r, FieldPlaintext);
+        }
+
+        if (!TransitJson.TryGetBase64(node, FieldPlaintext, out KeyMaterial? plaintext))
+        {
+            plaintext?.Dispose();
+            return (null, BadPlaintext(r));
+        }
+
+        // The caller owns the plaintext from here and disposes it with the item.
+        return (item with { Plaintext = plaintext }, null);
+    }
+
+    private string BadPlaintext(Request r)
+    {
+        logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldPlaintext, ReasonBadBase64);
+        return "failed to base64-decode plaintext"; // fixed text: Vault-compatible error that clients match on
+    }
+
+    // The decoded length of an item's context (0 when absent or empty), or -1 when it is not Base64. The decoded bytes
+    // are zeroed at once: keys without derivation ignore the context.
+    private int ContextLength(Request r, JsonObject node)
+    {
+        if (node[FieldContext] is { } value && value.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Null))
+        {
+            throw FieldInvalid(r, FieldContext);
+        }
+
+        bool valid = TransitJson.TryGetBase64(node, FieldContext, out KeyMaterial? context);
+        using (context)
+        {
+            return valid ? context?.Length ?? 0 : -1;
+        }
+    }
+
+    // Encrypt creates a missing key (with Create) as Vault's upsert does: with the request's type, and as a derived key
+    // when the first item has a context (refused: the gateway has no derived keys).
+    private TransitKeySettings AutoCreateSettings(Request r, JsonObject body, List<JsonObject> nodes) => new()
+    {
+        Type = Str(r, body, "type"),
+        ConvergentEncryption = Bool(r, body, "convergent_encryption") ?? false,
+        Derived = !string.IsNullOrEmpty(Str(r, nodes[0], FieldContext)),
+    };
+
+    // Reads the body as a JSON object (an empty body is an empty object) and traces its shape: field names only.
+    private async Task<JsonObject> ReadObjectAsync(Request r)
+    {
+        JsonObject body = await ReadBodyAsync(r.Context, options.MaxRequestBodySize, logger).ConfigureAwait(false) switch
+        {
+            null => [],
+            JsonObject o => o,
+            _ => throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.BodyMustBeJsonObject.GetValue(c))),
+        };
+        if (logger.IsEnabled(LogLevel.Trace))
+        {
+            JsonArray? batch = body[FieldBatchInput] as JsonArray;
+            string itemFields = batch is null
+                ? string.Empty
+                : string.Join(", ", batch.OfType<JsonObject>().SelectMany(o => o.Select(p => p.Key)).Distinct(StringComparer.Ordinal));
+            logger.LogVaultTransitBody(r.Operation, r.Mount.Path, r.Key, string.Join(", ", body.Select(p => p.Key)), batch?.Count ?? -1, itemFields);
+        }
+
+        return body;
+    }
+
+    private int? Int(Request r, JsonObject o, string field) => TransitJson.TryGetInt(o, field, out int? value) ? value : throw FieldInvalid(r, field);
+
+    private bool? Bool(Request r, JsonObject o, string field) => TransitJson.TryGetBool(o, field, out bool? value) ? value : throw FieldInvalid(r, field);
+
+    private string? Str(Request r, JsonObject o, string field) => TransitJson.TryGetString(o, field, out string? value) ? value : throw FieldInvalid(r, field);
+
+    private GatewayException FieldInvalid(Request r, string field)
+    {
+        logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, field, ReasonInvalidValue);
+        return new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.TransitFieldInvalid.Filled(c, field)));
+    }
+
+    private GatewayException Unsupported(Request r, string field)
+    {
+        logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, field, ReasonUnsupported);
+        return new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TransitSettingNotSupported.Filled(c, field)));
+    }
+
+    private GatewayException BadBase64(Request r, string field)
+    {
+        logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, field, ReasonBadBase64);
+        return new GatewayException(GatewayError.InvalidRequest, "failed to base64-decode " + field); // fixed text: Vault-compatible error that clients match on
+    }
+
+    /// <summary>The parts of a Transit request that every endpoint needs.</summary>
+    /// <param name="Context">The HTTP context.</param>
+    /// <param name="Principal">The principal.</param>
+    /// <param name="Mount">The mount.</param>
+    /// <param name="Key">The key name, empty for the key list.</param>
+    /// <param name="Operation">The operation class.</param>
+    /// <param name="Ct">The cancellation token.</param>
+    private sealed record Request(HttpContext Context, GatewayPrincipal Principal, TransitMount Mount, string Key, string Operation, CancellationToken Ct);
+}

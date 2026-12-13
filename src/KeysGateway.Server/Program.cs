@@ -273,6 +273,7 @@ if (runtime.Vault is not null)
 {
     builder.Services.AddSingleton(runtime.Vault);
     builder.Services.AddSingleton(sp => new VaultTokenAuthenticator(runtime.Vault) { Logger = sp.GetRequiredService<ILogger<VaultTokenAuthenticator>>() });
+    builder.Services.AddSingleton(sp => new TransitRequestHandler(sp.GetRequiredService<TransitService>(), runtime.Vault, sp.GetRequiredService<ILogger<TransitRequestHandler>>()));
     builder.Services.AddSingleton<VaultRequestHandler>();
 }
 

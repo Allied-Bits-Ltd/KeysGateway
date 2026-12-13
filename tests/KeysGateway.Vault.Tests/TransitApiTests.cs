@@ -1,0 +1,826 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+using KeysGateway.Core.Diagnostics;
+using KeysGateway.Core.Kv;
+using KeysGateway.Core.Objects;
+using KeysGateway.Core.Protection;
+using KeysGateway.Core.Security;
+using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
+using KeysGateway.TestUtilities;
+
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace KeysGateway.Vault.Tests;
+
+/// <summary>
+/// The Transit engine over a real loopback Kestrel server: every endpoint, the client lenience Vault shows, Vault's
+/// errors, the permissions, the audit classes and the logging.
+/// </summary>
+public sealed class TransitApiTests : IAsyncLifetime
+{
+    private const GatewayPermissions FullPermissions =
+        GatewayPermissions.TransitClient | GatewayPermissions.Create | GatewayPermissions.Locate | GatewayPermissions.Lifecycle | GatewayPermissions.Destroy;
+
+    private static readonly byte[] Pepper = [.. Enumerable.Range(0, 32).Select(i => (byte)(i + 7))];
+    private static readonly byte[] Secret = Encoding.UTF8.GetBytes("transit-plaintext-s3cr3t-value");
+    private static readonly string SecretBase64 = Convert.ToBase64String(Secret);
+    private static readonly HttpMethod List = new("LIST");
+
+    private readonly Dictionary<string, string> tokens = new(StringComparer.Ordinal);
+    private readonly DevelopmentKeyProtector protector = new();
+    private readonly CollectingLoggerFactory logs = new();
+    private WebApplication app = null!;
+    private HttpClient http = null!;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private string Full => tokens["full"];
+
+    public async ValueTask InitializeAsync()
+    {
+        NamespaceId ns = NamespaceId.Parse("pg-a");
+        NamespaceRegistry registry = new([new GatewayNamespace(ns, new InMemoryMetadataStore(), new InMemoryMaterialStore(), protector, new NamespaceOptions { AllowDestroy = true })]);
+        VaultApiOptions options = new() { TokenPepper = Pepper };
+        options.Mounts.Add(new KvMount("secret", ns, KvWritePolicy.Versioned));
+        options.TransitMounts.Add(new TransitMount("transit", ns));
+        AddToken(options, ns, "full", FullPermissions);
+        AddToken(options, ns, "client", GatewayPermissions.TransitClient);
+        AddToken(options, ns, "encrypt", GatewayPermissions.Encrypt);
+        AddToken(options, ns, "decrypt", GatewayPermissions.Decrypt);
+        AddToken(options, ns, "read", GatewayPermissions.ReadMetadata);
+        AddToken(options, ns, "database", GatewayPermissions.DatabaseClient);
+        AddToken(options, ns, "kv-only", FullPermissions, "secret");
+
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton(_ => new KvService(registry, TimeProvider.System, logs.CreateLogger<KvService>()));
+        builder.Services.AddSingleton(_ => new TransitService(registry, TimeProvider.System, logs.CreateLogger<TransitService>()));
+        builder.Services.AddSingleton(sp => new TransitRequestHandler(sp.GetRequiredService<TransitService>(), options, logs.CreateLogger<TransitRequestHandler>()));
+        builder.Services.AddSingleton(new VaultTokenAuthenticator(options));
+        builder.Services.AddSingleton(new RequestAudit(logs));
+        builder.Services.AddSingleton(logs.CreateLogger<VaultRequestHandler>());
+        builder.Services.AddSingleton<VaultRequestHandler>();
+        app = builder.Build();
+        app.MapVaultApi();
+        await app.StartAsync(Ct);
+        string address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        http = new HttpClient { BaseAddress = new Uri(address) };
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        http.Dispose();
+        await app.StopAsync(CancellationToken.None);
+        await app.DisposeAsync();
+        protector.Dispose();
+        logs.Dispose();
+    }
+
+    [Fact]
+    public async Task CreateKey_PostAndPut_Answer204AndRepeatChangesNothing()
+    {
+        Response post = await SendAsync(HttpMethod.Post, "/v1/transit/keys/a", Full, "{}");
+        Response put = await SendAsync(HttpMethod.Put, "/v1/transit/keys/b", Full, "{\"type\":\"aes256-gcm96\"}");
+        Response again = await SendAsync(HttpMethod.Post, "/v1/transit/keys/a", Full, "{}");
+
+        Assert.Equal(HttpStatusCode.NoContent, post.Status);
+        Assert.Equal(string.Empty, post.Text);
+        Assert.Equal(HttpStatusCode.NoContent, put.Status);
+        Assert.Equal(HttpStatusCode.NoContent, again.Status);
+        Assert.Equal(1, (await ReadKeyAsync("a")).GetProperty("latest_version").GetInt32());
+    }
+
+    [Fact]
+    public async Task ReadKey_ReturnsEveryStandardField()
+    {
+        await CreateAsync("info");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/info/rotate", Full);
+
+        Response response = await SendAsync(HttpMethod.Get, "/v1/transit/keys/info", Full);
+
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+        Assert.Equal("transit", response.Json.GetProperty("mount_type").GetString());
+        JsonElement data = response.Json.GetProperty("data");
+        Assert.Equal("info", data.GetProperty("name").GetString());
+        Assert.Equal("aes256-gcm96", data.GetProperty("type").GetString());
+        JsonElement keys = data.GetProperty("keys");
+        Assert.Equal(["1", "2"], keys.EnumerateObject().Select(p => p.Name));
+        Assert.All(keys.EnumerateObject(), p => Assert.True(p.Value.GetInt64() > 1_600_000_000));
+        Assert.Equal(2, data.GetProperty("latest_version").GetInt32());
+        Assert.Equal(0, data.GetProperty("min_available_version").GetInt32());
+        Assert.Equal(1, data.GetProperty("min_decryption_version").GetInt32());
+        Assert.Equal(0, data.GetProperty("min_encryption_version").GetInt32());
+        Assert.Equal(0, data.GetProperty("auto_rotate_period").GetInt64());
+        foreach (string name in (string[])["deletion_allowed", "derived", "exportable", "allow_plaintext_backup", "supports_signing", "imported_key"])
+        {
+            Assert.Equal(JsonValueKind.False, data.GetProperty(name).ValueKind);
+        }
+
+        foreach (string name in (string[])["supports_encryption", "supports_decryption", "supports_derivation"])
+        {
+            Assert.Equal(JsonValueKind.True, data.GetProperty(name).ValueKind);
+        }
+
+        Assert.False(data.TryGetProperty("kdf", out _));
+    }
+
+    [Fact]
+    public async Task ReadKey_Missing_Is404WithEmptyErrors()
+    {
+        Response response = await SendAsync(HttpMethod.Get, "/v1/transit/keys/none", Full);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.Status);
+        Assert.Equal(0, response.Json.GetProperty("errors").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task ListKeys_ByListAndByGetQuery()
+    {
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(List, "/v1/transit/keys", Full)).Status);
+        await CreateAsync("b");
+        await CreateAsync("a");
+
+        Response listed = await SendAsync(List, "/v1/transit/keys", Full);
+        Response queried = await SendAsync(HttpMethod.Get, "/v1/transit/keys?list=true", Full);
+        Response slash = await SendAsync(List, "/v1/transit/keys/", Full);
+
+        foreach (Response response in (Response[])[listed, queried, slash])
+        {
+            Assert.Equal(HttpStatusCode.OK, response.Status);
+            Assert.Equal(["a", "b"], response.Json.GetProperty("data").GetProperty("keys").EnumerateArray().Select(e => e.GetString()));
+        }
+    }
+
+    [Fact]
+    public async Task DeleteKey_Answers204AndTheKeyIsGone()
+    {
+        await CreateAsync("old");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/old/config", Full, "{\"deletion_allowed\":true}");
+
+        Response deleted = await SendAsync(HttpMethod.Delete, "/v1/transit/keys/old", Full);
+
+        Assert.Equal(HttpStatusCode.NoContent, deleted.Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/old", Full)).Status);
+    }
+
+    [Fact]
+    public async Task ConfigKey_AnswersKeyInfo()
+    {
+        await CreateAsync("cfg");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/cfg/rotate", Full);
+
+        Response response = await SendAsync(HttpMethod.Put, "/v1/transit/keys/cfg/config", Full, "{\"min_decryption_version\":2,\"deletion_allowed\":true}");
+
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+        JsonElement data = response.Json.GetProperty("data");
+        Assert.Equal(2, data.GetProperty("min_decryption_version").GetInt32());
+        Assert.True(data.GetProperty("deletion_allowed").GetBoolean());
+        Assert.Equal("cfg", data.GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task RotateKey_PostAndPut_AnswerKeyInfo()
+    {
+        await CreateAsync("rot");
+
+        Response post = await SendAsync(HttpMethod.Post, "/v1/transit/keys/rot/rotate", Full);
+        Response put = await SendAsync(HttpMethod.Put, "/v1/transit/keys/rot/rotate", Full);
+
+        Assert.Equal(HttpStatusCode.OK, post.Status);
+        Assert.Equal(2, post.Json.GetProperty("data").GetProperty("latest_version").GetInt32());
+        Assert.Equal(3, put.Json.GetProperty("data").GetProperty("latest_version").GetInt32());
+    }
+
+    [Fact]
+    public async Task EncryptDecrypt_RoundTrip()
+    {
+        await CreateAsync("k");
+
+        Response encrypted = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        string ciphertext = encrypted.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+        Response decrypted = await SendAsync(HttpMethod.Put, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, encrypted.Status);
+        Assert.StartsWith("vault:v1:", ciphertext, StringComparison.Ordinal);
+        Assert.Equal(1, encrypted.Json.GetProperty("data").GetProperty("key_version").GetInt32());
+        Assert.Equal(HttpStatusCode.OK, decrypted.Status);
+        Assert.Equal(SecretBase64, decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task Encrypt_EmptyPlaintext_RoundTrips()
+    {
+        await CreateAsync("k");
+
+        string ciphertext = await EncryptAsync("k", string.Empty);
+        Response decrypted = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, decrypted.Status);
+        Assert.Equal(string.Empty, decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task Encrypt_MissingKey_CreatedOnlyWithCreatePermission()
+    {
+        Response withoutCreate = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/auto", tokens["client"], $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        Response withCreate = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/auto", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"type\":\"aes256-gcm96\"}}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, withoutCreate.Status);
+        Assert.Equal("encryption key not found", Error(withoutCreate));
+        Assert.Equal(HttpStatusCode.OK, withCreate.Status);
+        Assert.Equal(1, (await ReadKeyAsync("auto")).GetProperty("latest_version").GetInt32());
+    }
+
+    [Fact]
+    public async Task Encrypt_AutoCreateWithContext_RefusedAsDerived()
+    {
+        // Vault creates a derived key when an upsert carries a context; the gateway has no derived keys.
+        string context = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"bucket\":\"b\"}"));
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/derived", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"context\":\"{context}\"}}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Contains("derived", Error(response), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/derived", Full)).Status);
+    }
+
+    [Fact]
+    public async Task Rewrap_ToTheLatestVersion()
+    {
+        await CreateAsync("k");
+        string v1 = await EncryptAsync("k", SecretBase64);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+
+        Response rewrapped = await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{v1}\"}}");
+        string v2 = rewrapped.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+        Response decrypted = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{v2}\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, rewrapped.Status);
+        Assert.StartsWith("vault:v2:", v2, StringComparison.Ordinal);
+        Assert.Equal(2, rewrapped.Json.GetProperty("data").GetProperty("key_version").GetInt32());
+        Assert.Equal(SecretBase64, decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task DataKey_PlaintextAndWrapped()
+    {
+        await CreateAsync("dk");
+
+        Response plain = await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/dk", Full, "{}");
+        Response wrapped = await SendAsync(HttpMethod.Put, "/v1/transit/datakey/wrapped/dk", Full, "{\"bits\":512}");
+        Response small = await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/dk", Full, "{\"bits\":\"128\"}");
+
+        Assert.Equal(HttpStatusCode.OK, plain.Status);
+        JsonElement data = plain.Json.GetProperty("data");
+        string dataKey = data.GetProperty("plaintext").GetString()!;
+        Assert.Equal(32, Convert.FromBase64String(dataKey).Length);
+        Assert.Equal(1, data.GetProperty("key_version").GetInt32());
+        Response opened = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/dk", Full, $"{{\"ciphertext\":\"{data.GetProperty("ciphertext").GetString()}\"}}");
+        Assert.Equal(dataKey, opened.Json.GetProperty("data").GetProperty("plaintext").GetString());
+
+        Assert.Equal(HttpStatusCode.OK, wrapped.Status);
+        Assert.False(wrapped.Json.GetProperty("data").TryGetProperty("plaintext", out _));
+        Response openedWrapped = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/dk", Full, $"{{\"ciphertext\":\"{wrapped.Json.GetProperty("data").GetProperty("ciphertext").GetString()}\"}}");
+        Assert.Equal(64, Convert.FromBase64String(openedWrapped.Json.GetProperty("data").GetProperty("plaintext").GetString()!).Length);
+        Assert.Equal(16, Convert.FromBase64String(small.Json.GetProperty("data").GetProperty("plaintext").GetString()!).Length);
+    }
+
+    [Fact]
+    public async Task Batch_EncryptAndDecrypt_KeepOrderAndEchoReferences()
+    {
+        await CreateAsync("k");
+        string[] plaintexts = [.. Enumerable.Range(0, 3).Select(i => Convert.ToBase64String(Encoding.UTF8.GetBytes("item-" + i)))];
+        string encryptBody = "{\"batch_input\":[" + string.Join(",", plaintexts.Select((p, i) => $"{{\"plaintext\":\"{p}\",\"reference\":\"r{i}\"}}")) + "]}";
+
+        Response encrypted = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, encryptBody);
+        JsonElement[] results = [.. encrypted.Json.GetProperty("data").GetProperty("batch_results").EnumerateArray()];
+        string decryptBody = "{\"batch_input\":[" + string.Join(",", results.Select(r => $"{{\"ciphertext\":\"{r.GetProperty("ciphertext").GetString()}\",\"reference\":\"{r.GetProperty("reference").GetString()}\"}}")) + "]}";
+        Response decrypted = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, decryptBody);
+
+        Assert.Equal(HttpStatusCode.OK, encrypted.Status);
+        Assert.Equal(["r0", "r1", "r2"], results.Select(r => r.GetProperty("reference").GetString()));
+        Assert.All(results, r => Assert.Equal(1, r.GetProperty("key_version").GetInt32()));
+        Assert.All(results, r => Assert.False(r.TryGetProperty("error", out _)));
+        Assert.Equal(HttpStatusCode.OK, decrypted.Status);
+        JsonElement[] opened = [.. decrypted.Json.GetProperty("data").GetProperty("batch_results").EnumerateArray()];
+        Assert.Equal(plaintexts, opened.Select(r => r.GetProperty("plaintext").GetString()));
+        Assert.Equal(["r0", "r1", "r2"], opened.Select(r => r.GetProperty("reference").GetString()));
+    }
+
+    [Fact]
+    public async Task Batch_WithAFailedItem_Is400WithResults_UnlessPartialFailureCodeIsGiven()
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+        string mixed = $"{{\"batch_input\":[{{\"ciphertext\":\"{good}\"}},{{\"ciphertext\":\"garbage\",\"reference\":\"bad\"}}]";
+
+        Response plain = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, mixed + "}");
+        Response overridden = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, mixed + ",\"partial_failure_response_code\":207}");
+        Response allFailed = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, "{\"batch_input\":[{\"ciphertext\":\"garbage\"}],\"partial_failure_response_code\":207}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, plain.Status);
+        JsonElement[] results = [.. plain.Json.GetProperty("data").GetProperty("batch_results").EnumerateArray()];
+        Assert.Equal(SecretBase64, results[0].GetProperty("plaintext").GetString());
+        Assert.Equal("invalid ciphertext: no prefix", results[1].GetProperty("error").GetString());
+        Assert.Equal("bad", results[1].GetProperty("reference").GetString());
+        Assert.Equal((HttpStatusCode)207, overridden.Status);
+        Assert.Equal(HttpStatusCode.BadRequest, allFailed.Status);
+        Assert.Single(allFailed.Json.GetProperty("data").GetProperty("batch_results").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Batch_EmptyInput_Is400()
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"batch_input\":[]}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("missing batch input to process", Error(response));
+    }
+
+    [Fact]
+    public async Task Leniency_PutOnEveryWriteEndpoint()
+    {
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Put, "/v1/transit/keys/k", Full, "{}")).Status);
+        Response encrypted = await SendAsync(HttpMethod.Put, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        string ciphertext = encrypted.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+
+        Assert.Equal(HttpStatusCode.OK, encrypted.Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Put, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Put, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Put, "/v1/transit/datakey/wrapped/k", Full, "{}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Put, "/v1/transit/keys/k/rotate", Full)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Put, "/v1/transit/keys/k/config", Full, "{}")).Status);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("text/plain")]
+    [InlineData("application/x-www-form-urlencoded")]
+    public async Task Leniency_AnyContentType_ParsedAsJson(string? contentType)
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}", contentType);
+
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+    }
+
+    [Fact]
+    public async Task Leniency_NoBodyOnCreateAndRotate()
+    {
+        Response created = await SendAsync(HttpMethod.Post, "/v1/transit/keys/k", Full);
+        Response rotated = await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+
+        Assert.Equal(HttpStatusCode.NoContent, created.Status);
+        Assert.Equal(HttpStatusCode.OK, rotated.Status);
+    }
+
+    [Fact]
+    public async Task Leniency_VaultSharpNullFields()
+    {
+        await CreateAsync("k");
+
+        Response encrypted = await SendAsync(
+            HttpMethod.Post,
+            "/v1/transit/encrypt/k",
+            Full,
+            $"{{\"batch_input\":null,\"plaintext\":\"{SecretBase64}\",\"context\":null,\"key_version\":null,\"nonce\":null,\"type\":\"aes256-gcm96\",\"convergent_encryption\":false,\"partial_failure_response_code\":400}}",
+            "text/plain; charset=utf-8");
+        string ciphertext = encrypted.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+        Response decrypted = await SendAsync(
+            HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\",\"context\":null,\"nonce\":null,\"partial_failure_response_code\":400}}");
+
+        Assert.Equal(HttpStatusCode.OK, encrypted.Status);
+        Assert.Equal(HttpStatusCode.OK, decrypted.Status);
+        Assert.Equal(SecretBase64, decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task Leniency_KeyVersionAsString()
+    {
+        await CreateAsync("k");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"key_version\":\"1\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+        Assert.StartsWith("vault:v1:", response.Json.GetProperty("data").GetProperty("ciphertext").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Leniency_EmptyContextAndAssociatedData()
+    {
+        await CreateAsync("k");
+
+        Response java = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"context\":\"\"}}");
+        Response go = await SendAsync(HttpMethod.Put, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"associated_data\":\"\"}}");
+        string ciphertext = go.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+        Response goDecrypt = await SendAsync(HttpMethod.Put, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\",\"associated_data\":\"\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, java.Status);
+        Assert.Equal(HttpStatusCode.OK, go.Status);
+        Assert.Equal(SecretBase64, goDecrypt.Json.GetProperty("data").GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task Leniency_ExtraNameField()
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"name\":\"k\",\"plaintext\":\"{SecretBase64}\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+    }
+
+    [Fact]
+    public async Task ContextOnNonDerived_Ignored_OverHttp()
+    {
+        await CreateAsync("ceph");
+        string context = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"aws:s3:arn\":\"arn:aws:s3:::bucket/object\"}"));
+
+        Response dataKey = await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/ceph", Full, $"{{\"context\":\"{context}\"}}");
+        JsonElement data = dataKey.Json.GetProperty("data");
+        Response decrypted = await SendAsync(
+            HttpMethod.Post, "/v1/transit/decrypt/ceph", Full, $"{{\"context\":\"{context}\",\"ciphertext\":\"{data.GetProperty("ciphertext").GetString()}\"}}");
+
+        Assert.Equal(HttpStatusCode.OK, dataKey.Status);
+        Assert.Equal(HttpStatusCode.OK, decrypted.Status);
+        Assert.Equal(data.GetProperty("plaintext").GetString(), decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task ResponseContentType_IsExactlyApplicationJson()
+    {
+        await CreateAsync("k");
+
+        Response ok = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        Response error = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, "{\"ciphertext\":\"garbage\"}");
+
+        Assert.Equal("application/json", ok.ContentType);
+        Assert.Equal("application/json", error.ContentType);
+    }
+
+    [Theory]
+    [InlineData("/v1/transit/keys/u", "{\"derived\":true}", "derived")]
+    [InlineData("/v1/transit/keys/u", "{\"type\":\"chacha20-poly1305\"}", "chacha20-poly1305")]
+    [InlineData("/v1/transit/keys/u", "{\"exportable\":true}", "exportable")]
+    [InlineData("/v1/transit/keys/u", "{\"key_size\":32}", "key_size")]
+    [InlineData("/v1/transit/keys/u", "{\"managed_key_name\":\"hsm\"}", "managed_key_name")]
+    [InlineData("/v1/transit/keys/u", "{\"auto_rotate_period\":\"24h\"}", "auto_rotate_period")]
+    [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"nonce\":\"AAAA\"}", "nonce")]
+    [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"associated_data\":\"AAAA\"}", "associated_data")]
+    [InlineData("/v1/transit/keys/k/config", "{\"exportable\":true}", "exportable")]
+    public async Task UnsupportedFields_400(string path, string body, string named)
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Post, path, Full, body);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Contains(named, Error(response), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UnsupportedFields_DefaultValuesAreAccepted()
+    {
+        Response response = await SendAsync(
+            HttpMethod.Post,
+            "/v1/transit/keys/k",
+            Full,
+            "{\"type\":\"aes256-gcm96\",\"derived\":false,\"convergent_encryption\":false,\"exportable\":\"false\",\"allow_plaintext_backup\":false,\"auto_rotate_period\":\"0s\",\"key_size\":0}");
+
+        Assert.Equal(HttpStatusCode.NoContent, response.Status);
+    }
+
+    [Theory]
+    [InlineData("{\"plaintext\":\"AAAA\",\"key_version\":\"one\"}", "key_version")]
+    [InlineData("{\"plaintext\":\"AAAA\",\"key_version\":1.5}", "key_version")]
+    [InlineData("{\"plaintext\":42}", "plaintext")]
+    [InlineData("{\"batch_input\":{\"plaintext\":\"AAAA\"}}", "batch_input")]
+    [InlineData("{\"batch_input\":[\"AAAA\"]}", "batch_input")]
+    public async Task Errors_InvalidFieldValue_400(string body, string field)
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, body);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Contains(field, Error(response), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("/v1/transit/decrypt/none", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    [InlineData("/v1/transit/rewrap/none", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    [InlineData("/v1/transit/datakey/plaintext/none", "{}")]
+    [InlineData("/v1/transit/keys/none/rotate", "{}")]
+    public async Task Errors_MissingKey_400(string path, string body)
+    {
+        Response response = await SendAsync(HttpMethod.Post, path, Full, body);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("encryption key not found", Error(response));
+    }
+
+    [Fact]
+    public async Task Errors_Ciphertext_VaultTexts()
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+        byte[] payload = Convert.FromBase64String(good["vault:v1:".Length..]);
+        payload[^1] ^= 0x01;
+        string tampered = "vault:v1:" + Convert.ToBase64String(payload);
+        string tooNew = "vault:v9:" + good["vault:v1:".Length..];
+
+        Assert.Equal("invalid ciphertext: no prefix", await DecryptErrorAsync("k", "garbage"));
+        Assert.Equal("invalid ciphertext: version number could not be decoded", await DecryptErrorAsync("k", "vault:vx:AAAA"));
+        Assert.Equal("ciphertext version is disallowed by policy (too new)", await DecryptErrorAsync("k", tooNew));
+        Assert.Equal("cipher: message authentication failed", await DecryptErrorAsync("k", tampered));
+        Assert.Equal("invalid ciphertext: could not decode base64", await DecryptErrorAsync("k", "vault:v1:@@@@"));
+        Assert.Equal("missing ciphertext to decrypt", Error(await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, "{}")));
+    }
+
+    [Fact]
+    public async Task Errors_VersionBelowMinDecryption_TooOld()
+    {
+        await CreateAsync("k");
+        string v1 = await EncryptAsync("k", SecretBase64);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/config", Full, "{\"min_decryption_version\":2}");
+
+        Assert.Equal("ciphertext or signature version is disallowed by policy (too old)", await DecryptErrorAsync("k", v1));
+        Response rewrap = await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{v1}\"}}");
+        Assert.Equal("ciphertext or signature version is disallowed by policy (too old)", Error(rewrap));
+    }
+
+    [Fact]
+    public async Task Errors_PlaintextNotBase64()
+    {
+        await CreateAsync("k");
+
+        Response single = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"not base64!\"}");
+        Response batch = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"batch_input\":[{{\"plaintext\":\"{SecretBase64}\"}},{{\"plaintext\":\"not base64!\"}}]}}");
+        Response missing = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, single.Status);
+        Assert.Equal("failed to base64-decode plaintext", Error(single));
+        Assert.Equal(HttpStatusCode.BadRequest, batch.Status);
+        JsonElement[] results = [.. batch.Json.GetProperty("data").GetProperty("batch_results").EnumerateArray()];
+        Assert.StartsWith("vault:v1:", results[0].GetProperty("ciphertext").GetString(), StringComparison.Ordinal);
+        Assert.Equal("failed to base64-decode plaintext", results[1].GetProperty("error").GetString());
+        Assert.Equal("missing plaintext to encrypt", Error(missing));
+    }
+
+    [Fact]
+    public async Task Errors_EncryptionVersion_VaultTexts()
+    {
+        await CreateAsync("k");
+        string v1 = await EncryptAsync("k", SecretBase64);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/config", Full, "{\"min_encryption_version\":2}");
+        const string Negative = "requested version for encryption is negative";
+        const string TooHigh = "requested version for encryption is higher than the latest key version";
+        const string TooLow = "requested version for encryption is less than the minimum encryption key version";
+
+        foreach ((string body, string expected) in (List<(string, string)>)[($"\"key_version\":-1", Negative), ("\"key_version\":9", TooHigh), ("\"key_version\":1", TooLow)])
+        {
+            Assert.Equal(expected, Error(await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",{body}}}")));
+            Assert.Equal(expected, Error(await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{v1}\",{body}}}")));
+            Response dataKey = await SendAsync(HttpMethod.Post, "/v1/transit/datakey/wrapped/k", Full, $"{{{body}}}");
+            Assert.Equal(HttpStatusCode.BadRequest, dataKey.Status);
+            Assert.Equal(expected, Error(dataKey));
+        }
+    }
+
+    [Fact]
+    public async Task Errors_DeleteWithoutDeletionAllowed()
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Delete, "/v1/transit/keys/k", Full);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("deletion is not allowed for this key", Error(response));
+    }
+
+    [Theory]
+    [InlineData("GET", "/v1/transit/encrypt/k", 405, "unsupported operation")]
+    [InlineData("LIST", "/v1/transit/encrypt/k", 405, "unsupported operation")]
+    [InlineData("PATCH", "/v1/transit/keys/k", 405, "unsupported operation")]
+    [InlineData("GET", "/v1/transit/keys", 405, "unsupported operation")]
+    [InlineData("POST", "/v1/transit/keys/k/rotate/extra", 404, "unsupported path")]
+    [InlineData("POST", "/v1/transit/keys/k/trim", 404, "unsupported path")]
+    [InlineData("GET", "/v1/transit/export/encryption-key/k", 404, "unsupported path")]
+    [InlineData("POST", "/v1/transit/datakey/other/k", 404, "unsupported path")]
+    [InlineData("POST", "/v1/transit/hmac/k", 404, "unsupported path")]
+    [InlineData("POST", "/v1/transit", 404, "unsupported path")]
+    public async Task Errors_UnsupportedPathOrMethod(string method, string path, int status, string text)
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(new HttpMethod(method), path, Full, method is "GET" or "LIST" ? null : "{}");
+
+        Assert.Equal((HttpStatusCode)status, response.Status);
+        Assert.Equal(text, Error(response));
+        Assert.Contains(logs.Entries, e => e.EventId == 4108 && e.Message.Contains("mount transit", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("client", "POST", "/v1/transit/keys/n", "{}")]
+    [InlineData("client", "POST", "/v1/transit/keys/k/rotate", "{}")]
+    [InlineData("client", "POST", "/v1/transit/keys/k/config", "{}")]
+    [InlineData("client", "DELETE", "/v1/transit/keys/k", null)]
+    [InlineData("client", "LIST", "/v1/transit/keys", null)]
+    [InlineData("encrypt", "GET", "/v1/transit/keys/k", null)]
+    [InlineData("decrypt", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("decrypt", "POST", "/v1/transit/datakey/plaintext/k", "{}")]
+    [InlineData("decrypt", "POST", "/v1/transit/rewrap/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    [InlineData("encrypt", "POST", "/v1/transit/rewrap/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    [InlineData("encrypt", "POST", "/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    [InlineData("read", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("database", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("database", "POST", "/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    [InlineData("kv-only", "GET", "/v1/transit/keys/k", null)]
+    [InlineData("kv-only", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    public async Task Permissions_403(string token, string method, string path, string? body)
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(new HttpMethod(method), path, tokens[token], body);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.Status);
+        Assert.Equal("permission denied", Error(response));
+    }
+
+    [Fact]
+    public async Task Permissions_TheTableAllows()
+    {
+        await CreateAsync("k");
+        string ciphertext = await EncryptAsync("k", SecretBase64);
+
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", tokens["encrypt"], $"{{\"plaintext\":\"{SecretBase64}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/datakey/wrapped/k", tokens["encrypt"], "{}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", tokens["decrypt"], $"{{\"ciphertext\":\"{ciphertext}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", tokens["client"], $"{{\"ciphertext\":\"{ciphertext}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/k", tokens["read"])).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/k", tokens["database"])).Status);
+    }
+
+    [Fact]
+    public async Task Audit_TransitClasses()
+    {
+        await CreateAsync("k");
+        string ciphertext = await EncryptAsync("k", SecretBase64);
+        await SendAsync(HttpMethod.Get, "/v1/transit/keys/k", Full);
+        await SendAsync(List, "/v1/transit/keys", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/config", Full, "{\"deletion_allowed\":true}");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+        await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+        await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/k", Full, "{}");
+        await SendAsync(HttpMethod.Delete, "/v1/transit/keys/k", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/trim", Full, "{}");
+
+        string[] audit = [.. logs.For(RequestAudit.Category).Select(e => e.Message)];
+        (string Operation, string Target)[] expected =
+        [
+            ("transit-key-create", "transit/keys/k"),
+            ("transit-encrypt", "transit/encrypt/k"),
+            ("transit-key-read", "transit/keys/k"),
+            ("transit-key-list", "transit/keys"),
+            ("transit-key-config", "transit/keys/k/config"),
+            ("transit-key-rotate", "transit/keys/k/rotate"),
+            ("transit-decrypt", "transit/decrypt/k"),
+            ("transit-rewrap", "transit/rewrap/k"),
+            ("transit-datakey", "transit/datakey/plaintext/k"),
+            ("transit-key-delete", "transit/keys/k"),
+            ("transit-unknown", "transit/keys/k/trim"),
+        ];
+        Assert.Equal(expected.Length, audit.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.Contains($"operation={expected[i].Operation} target={expected[i].Target} ", audit[i], StringComparison.Ordinal);
+            Assert.Contains("principal=full", audit[i], StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Logging_TransitEventsWithoutSecrets()
+    {
+        await CreateAsync("k");
+        string context = Convert.ToBase64String(Encoding.UTF8.GetBytes("context-s3cr3t"));
+        Response encrypted = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"context\":\"{context}\"}}");
+        string ciphertext = encrypted.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+        await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+        await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"batch_input\":[{{\"ciphertext\":\"{ciphertext}\"}},{{\"ciphertext\":\"garbage\"}}]}}");
+        Response dataKey = await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/k", Full, "{}");
+        string dataKeyPlaintext = dataKey.Json.GetProperty("data").GetProperty("plaintext").GetString()!;
+        await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"not base64!\"}");
+
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
+        Assert.Contains(entries, e => e.EventId == 4200 && e.Level == LogLevel.Debug && e.Message.Contains("operation transit-encrypt", StringComparison.Ordinal)
+            && e.Message.Contains("mount transit", StringComparison.Ordinal) && e.Message.Contains("key k", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4201 && e.Level == LogLevel.Trace && e.Message.Contains("[plaintext, context]", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4201 && e.Message.Contains("batch_input 2 items with fields [ciphertext]", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4202 && e.Level == LogLevel.Debug && e.Message.Contains("2 items, 1 failed", StringComparison.Ordinal)
+            && e.Message.Contains("answered 400", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4202 && e.Message.Contains("1 items, 0 failed", StringComparison.Ordinal) && e.Message.Contains("answered 200", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4203 && e.Level == LogLevel.Debug && e.Message.Contains("field plaintext", StringComparison.Ordinal)
+            && e.Message.Contains("bad-base64", StringComparison.Ordinal));
+
+        string all = string.Join("\n", entries.Select(e => e.Message));
+        string body = ciphertext["vault:v1:".Length..];
+        string[] secrets =
+        [
+            Encoding.UTF8.GetString(Secret), SecretBase64, Convert.ToHexString(Secret), Convert.ToHexStringLower(Secret), body, body[..12], ciphertext,
+            context, "context-s3cr3t", dataKeyPlaintext, Convert.ToHexString(Convert.FromBase64String(dataKeyPlaintext)), Full,
+        ];
+        foreach (string secret in secrets)
+        {
+            Assert.DoesNotContain(secret, all, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task KvMountsAreUnchanged_BesideATransitMount()
+    {
+        Response written = await SendAsync(HttpMethod.Post, "/v1/secret/data/app", tokens["database"], "{\"data\":{\"a\":\"1\"}}");
+        Response read = await SendAsync(HttpMethod.Get, "/v1/secret/data/app", tokens["database"]);
+
+        Assert.Equal(HttpStatusCode.OK, written.Status);
+        Assert.Equal("1", read.Json.GetProperty("data").GetProperty("data").GetProperty("a").GetString());
+        Assert.Equal("kv", read.Json.GetProperty("mount_type").GetString());
+    }
+
+    private static string Error(Response response) => response.Json.GetProperty("errors")[0].GetString()!;
+
+    private void AddToken(VaultApiOptions options, NamespaceId ns, string name, GatewayPermissions permissions, string? mount = null)
+    {
+        string token = VaultTokens.Create();
+        VaultTokenEntry entry = new() { Name = name, TokenHash = VaultTokens.Hash(Pepper, token), Namespace = ns, Permissions = permissions };
+        if (mount is not null)
+        {
+            entry.Mounts.Add(mount);
+        }
+
+        options.Tokens.Add(entry);
+        tokens.Add(name, token);
+    }
+
+    private async Task CreateAsync(string name)
+        => Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Post, "/v1/transit/keys/" + name, Full, "{}")).Status);
+
+    private async Task<JsonElement> ReadKeyAsync(string name) => (await SendAsync(HttpMethod.Get, "/v1/transit/keys/" + name, Full)).Json.GetProperty("data");
+
+    private async Task<string> EncryptAsync(string name, string plaintextBase64)
+    {
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/" + name, Full, $"{{\"plaintext\":\"{plaintextBase64}\"}}");
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+        return response.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+    }
+
+    private async Task<string> DecryptErrorAsync(string name, string ciphertext)
+    {
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/" + name, Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        return Error(response);
+    }
+
+    private async Task<Response> SendAsync(HttpMethod method, string path, string? token, string? body = null, string? contentType = "application/json")
+    {
+        using HttpRequestMessage request = new(method, path);
+        if (token is not null)
+        {
+            request.Headers.Add("X-Vault-Token", token);
+        }
+
+        if (body is not null)
+        {
+            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
+            if (contentType is not null)
+            {
+                request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+            }
+        }
+
+        using HttpResponseMessage response = await http.SendAsync(request, Ct);
+        string text = await response.Content.ReadAsStringAsync(Ct);
+        JsonElement json = text.Length == 0 ? default : JsonDocument.Parse(text).RootElement.Clone();
+        return new Response(response.StatusCode, json, text, response.Content.Headers.ContentType?.ToString());
+    }
+
+    private sealed record Response(HttpStatusCode Status, JsonElement Json, string Text, string? ContentType);
+}

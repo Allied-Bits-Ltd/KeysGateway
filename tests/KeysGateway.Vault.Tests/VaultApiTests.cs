@@ -66,6 +66,8 @@ public sealed class VaultApiTests : IAsyncLifetime
         builder.Logging.ClearProviders();
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(_ => new KvService(registry, TimeProvider.System, NullLogger<KvService>.Instance));
+        builder.Services.AddSingleton(_ => new TransitService(registry, TimeProvider.System, NullLogger<TransitService>.Instance));
+        builder.Services.AddSingleton(sp => new TransitRequestHandler(sp.GetRequiredService<TransitService>(), options, NullLogger<TransitRequestHandler>.Instance));
         builder.Services.AddSingleton(new VaultTokenAuthenticator(options));
         builder.Services.AddSingleton<VaultRequestHandler>();
         app = builder.Build();

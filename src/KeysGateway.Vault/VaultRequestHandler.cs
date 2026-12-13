@@ -9,6 +9,7 @@ using KeysGateway.Core;
 using KeysGateway.Core.Diagnostics;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Security;
+using KeysGateway.Core.Transit;
 using KeysGateway.Localization;
 using KeysGateway.Storage;
 using KeysGateway.Vault.Translations;
@@ -19,6 +20,8 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+
+using static KeysGateway.Vault.VaultHttp;
 
 // C# string == is ordinal; Vault paths and methods are compared exactly.
 #pragma warning disable MA0006
@@ -31,7 +34,7 @@ namespace KeysGateway.Vault;
 /// <summary>
 /// Handles Vault API requests: KV v2 data, metadata, delete/undelete/destroy and config endpoints,
 /// plus sys/mounts, sys/internal/ui/mounts, sys/health, auth/token/lookup-self
-/// and auth/token/renew-self.
+/// and auth/token/renew-self. Requests to Transit mounts go to the <see cref="TransitRequestHandler"/>.
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
@@ -44,8 +47,8 @@ namespace KeysGateway.Vault;
 /// </remarks>
 public sealed class VaultRequestHandler
 {
-    private static readonly JsonWriterOptions WriterOptions = new() { Indented = false };
     private readonly KvService kv;
+    private readonly TransitRequestHandler transit;
     private readonly VaultTokenAuthenticator authenticator;
     private readonly VaultApiOptions options;
     private readonly ILogger<VaultRequestHandler> logger;
@@ -54,6 +57,7 @@ public sealed class VaultRequestHandler
 
     /// <summary>Initializes a new instance of the <see cref="VaultRequestHandler"/> class.</summary>
     /// <param name="kv">The KV service.</param>
+    /// <param name="transit">Serves the requests to Transit mounts.</param>
     /// <param name="authenticator">The token authenticator.</param>
     /// <param name="options">The options.</param>
     /// <param name="logger">The logger.</param>
@@ -61,6 +65,7 @@ public sealed class VaultRequestHandler
     /// <param name="rateLimiter">The per-principal rate limit, or <see langword="null"/> for none.</param>
     public VaultRequestHandler(
         KvService kv,
+        TransitRequestHandler transit,
         VaultTokenAuthenticator authenticator,
         VaultApiOptions options,
         ILogger<VaultRequestHandler> logger,
@@ -68,6 +73,7 @@ public sealed class VaultRequestHandler
         PrincipalRateLimiter? rateLimiter = null)
     {
         this.kv = kv;
+        this.transit = transit;
         this.authenticator = authenticator;
         this.options = options;
         this.logger = logger;
@@ -169,8 +175,15 @@ public sealed class VaultRequestHandler
                 token = auth[7..].Trim();
             }
 
+            string? vaultNamespace = context.Request.Headers["X-Vault-Namespace"].FirstOrDefault();
+            string nsPrefix = string.IsNullOrEmpty(vaultNamespace) ? string.Empty : vaultNamespace.Trim('/') + "/";
             (GatewayPrincipal Principal, VaultTokenEntry Entry)? identity = authenticator.Authenticate(token);
-            info.Operation = Classify(path, method, list);
+
+            // The operation class depends on the type of the mount the path falls in (any configured mount: the class is
+            // known before the token is checked).
+            info.Operation = ResolveTransit(options.Mounts, options.TransitMounts, nsPrefix + path) is { } classified
+                ? TransitRequestHandler.Classify(classified.PathInMount, method, list)
+                : Classify(path, method, list);
             info.Principal = identity?.Principal.Id;
             info.Namespace = identity?.Principal.Namespace.Value ?? string.Empty;
             if (rateLimiter is not null && !rateLimiter.TryAcquire("vault", identity?.Principal.Id, remote))
@@ -189,23 +202,22 @@ public sealed class VaultRequestHandler
                 return;
             }
 
-            string? vaultNamespace = context.Request.Headers["X-Vault-Namespace"].FirstOrDefault();
             if (!string.IsNullOrEmpty(vaultNamespace))
             {
                 context.Response.Headers["X-Vault-Namespace"] = vaultNamespace;
             }
 
-            string nsPrefix = string.IsNullOrEmpty(vaultNamespace) ? string.Empty : vaultNamespace.Trim('/') + "/";
             if (nsPrefix.Length > 0)
             {
                 logger.LogVaultNamespaceHeader(vaultNamespace!, nsPrefix);
             }
 
             List<KvMount> mounts = [.. authenticator.MountsFor(identity.Value.Entry)];
+            List<TransitMount> transitMounts = [.. authenticator.TransitMountsFor(identity.Value.Entry)];
             List<MountEntry> visibleMounts =
             [
                 .. mounts.Select(m => new MountEntry(m.Path, "kv", m.Description, "kv_")),
-                .. authenticator.TransitMountsFor(identity.Value.Entry).Select(m => new MountEntry(m.Path, "transit", m.Description, "transit_")),
+                .. transitMounts.Select(m => new MountEntry(m.Path, "transit", m.Description, "transit_")),
             ];
             GatewayPrincipal principal = identity.Value.Principal;
 
@@ -227,6 +239,12 @@ public sealed class VaultRequestHandler
                 string target = nsPrefix + path[(ui ? "sys/internal/ui/mounts/" : "sys/mounts/").Length..];
                 logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
                 await MountInfoAsync(context, visibleMounts, target, ui, principal.Id).ConfigureAwait(false);
+            }
+            else if (ResolveTransit(mounts, transitMounts, nsPrefix + path) is { } transitTarget)
+            {
+                // The longest mount prefix among the token's mounts of both types is a Transit mount.
+                info.Target = nsPrefix + path;
+                await transit.HandleAsync(context, principal, transitTarget.Mount, transitTarget.PathInMount, method, list, ct).ConfigureAwait(false);
             }
             else
             {
@@ -279,18 +297,6 @@ public sealed class VaultRequestHandler
             logger.LogUnexpected(ex.GetType().Name);
             await TryErrorAsync(context, 500, "internal error").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
-    }
-
-    // Writes an error unless the response has already started (then the connection is aborted instead).
-    private static Task TryErrorAsync(HttpContext context, int status, string message)
-    {
-        if (context.Response.HasStarted)
-        {
-            context.Abort();
-            return Task.CompletedTask;
-        }
-
-        return ErrorAsync(context, status, message);
     }
 
     private static bool ParseBool(string value) => value is "true" or "1" or "True" or "TRUE" or "t" or "T";
@@ -388,6 +394,28 @@ public sealed class VaultRequestHandler
             .FirstOrDefault();
     }
 
+    // The Transit mount a path falls in, when the longest mount prefix among the KV and Transit mounts is a Transit one,
+    // with the rest of the path after the mount.
+    private static (TransitMount Mount, string PathInMount)? ResolveTransit(IEnumerable<KvMount> kvMounts, IEnumerable<TransitMount> transitMounts, string path)
+    {
+        string normalized = path.Trim('/') + "/";
+        static bool Covers(string normalized, string mountPath) => normalized.StartsWith(mountPath.Trim('/') + "/", StringComparison.Ordinal);
+        TransitMount? match = transitMounts.Where(m => Covers(normalized, m.Path)).OrderByDescending(m => m.Path.Trim('/').Length).FirstOrDefault();
+        if (match is null)
+        {
+            return null;
+        }
+
+        int length = match.Path.Trim('/').Length;
+        if (kvMounts.Any(m => Covers(normalized, m.Path) && m.Path.Trim('/').Length > length))
+        {
+            return null;
+        }
+
+        string trimmed = path.TrimStart('/');
+        return (match, trimmed.Length <= length ? string.Empty : trimmed[(length + 1)..]);
+    }
+
     private static KvMount? ResolveMount(List<KvMount> mounts, string path)
     {
         string normalized = path.Trim('/') + "/";
@@ -395,63 +423,6 @@ public sealed class VaultRequestHandler
             .OrderByDescending(m => m.Path.Length)
             .FirstOrDefault();
     }
-
-    private static async Task WriteJsonAsync(HttpContext context, int status, Action<Utf8JsonWriter> write)
-    {
-        context.Response.StatusCode = status;
-        context.Response.ContentType = "application/json";
-        using ZeroingBufferWriter buffer = new(); // responses may carry secrets; zeroed on dispose
-        Utf8JsonWriter writer = new(buffer, WriterOptions);
-        await using (writer.ConfigureAwait(false))
-        {
-            write(writer);
-        }
-
-        await context.Response.Body.WriteAsync(buffer.WrittenMemory, context.RequestAborted).ConfigureAwait(false);
-    }
-
-    private static Task ErrorAsync(HttpContext context, int status, string message)
-        => WriteJsonAsync(context, status, w =>
-        {
-            w.WriteStartObject();
-            w.WriteStartArray("errors");
-            if (message.Length > 0)
-            {
-                w.WriteStringValue(message);
-            }
-
-            w.WriteEndArray();
-            w.WriteEndObject();
-        });
-
-    private static Task EnvelopeAsync(HttpContext context, int status, Action<Utf8JsonWriter>? data, string? mountType = "kv")
-        => WriteJsonAsync(context, status, w =>
-        {
-            w.WriteStartObject();
-            w.WriteString("request_id", Guid.NewGuid().ToString());
-            w.WriteString("lease_id", string.Empty);
-            w.WriteBoolean("renewable", false);
-            w.WriteNumber("lease_duration", 0);
-            w.WritePropertyName("data");
-            if (data is null)
-            {
-                w.WriteNullValue();
-            }
-            else
-            {
-                data(w);
-            }
-
-            w.WriteNull("wrap_info");
-            w.WriteNull("warnings");
-            w.WriteNull("auth");
-            if (mountType is not null)
-            {
-                w.WriteString("mount_type", mountType);
-            }
-
-            w.WriteEndObject();
-        });
 
     private static void WriteMountObject(Utf8JsonWriter w, MountEntry m, bool includePath)
     {
@@ -521,38 +492,7 @@ public sealed class VaultRequestHandler
         w.WriteEndObject();
     }
 
-    private async Task<JsonNode?> ReadBodyAsync(HttpContext context, int max)
-    {
-        if (context.Request.ContentLength > max)
-        {
-            throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
-        }
-
-        // The body carries secret values: read straight into a buffer that is zeroed as it grows and when done.
-        using ZeroingBufferWriter buffer = new((int)Math.Min(context.Request.ContentLength ?? 4096, max) + 1);
-        int read;
-        while ((read = await context.Request.Body.ReadAsync(buffer.GetMemory(16 * 1024), context.RequestAborted).ConfigureAwait(false)) > 0)
-        {
-            buffer.Advance(read);
-            if (buffer.WrittenCount > max)
-            {
-                throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
-            }
-        }
-
-        JsonNode? body = buffer.WrittenCount == 0 ? null : JsonNode.Parse(buffer.WrittenMemory.Span, documentOptions: new JsonDocumentOptions { MaxDepth = 32 });
-        if (logger.IsEnabled(LogLevel.Trace))
-        {
-            // Field names only; of data (the secret), only the number of fields.
-            JsonObject? fields = body as JsonObject;
-            logger.LogVaultBody(
-                buffer.WrittenCount,
-                fields is null ? string.Empty : string.Join(", ", fields.Select(p => p.Key)),
-                fields?["data"] is JsonObject data ? data.Count : -1);
-        }
-
-        return body;
-    }
+    private Task<JsonNode?> ReadBodyAsync(HttpContext context, int max) => VaultHttp.ReadBodyAsync(context, max, logger);
 
     private static int? ReadCas(JsonNode? body)
     {

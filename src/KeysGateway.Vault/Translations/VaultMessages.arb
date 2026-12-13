@@ -17,6 +17,8 @@
   "BodyExceedsLimit": "too large",
   "@BodyExceedsLimit": { "description": "Internal exception text for an oversized request body; the client receives RequestBodyTooLarge." },
   "TokenPepperTooShort": "The token pepper must be at least 32 bytes.",
+  "TransitFieldInvalid": "invalid value for {Field}",
+  "@TransitFieldInvalid": { "description": "Vault API error (Transit): a request field has a value of the wrong kind. Field is a JSON property name.", "placeholders": { "Field": { "type": "String" } } },
   "LogDenied": "Vault request from {Remote} denied: invalid or missing token",
   "@LogDenied": {
     "x-log-level": "Warning",
@@ -214,5 +216,36 @@
     "x-log-event-id": 4125,
     "x-log-event-name": "LogTokensReplaced",
     "placeholders": { "Count": { "type": "int" }, "Names": { "type": "String" } }
+  },
+  "LogVaultTransitRouted": "Vault Transit request {Method} {Path} routed: operation {Operation}, mount {Mount} (namespace {Namespace}), endpoint {Endpoint}, key {Key}",
+  "@LogVaultTransitRouted": {
+    "description": "Endpoint is the Transit endpoint (keys, encrypt, decrypt, rewrap, datakey) or the unsupported first path segment; Key is the key name, empty for the key list.",
+    "x-log-level": "Debug",
+    "x-log-event-id": 4200,
+    "x-log-event-name": "LogTransitRouted",
+    "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Namespace": { "type": "String" }, "Endpoint": { "type": "String" }, "Key": { "type": "String" } }
+  },
+  "LogVaultTransitBody": "Vault Transit {Operation} {Mount}/{Key} body: fields [{Fields}], batch_input {BatchItems} items with fields [{ItemFields}]",
+  "@LogVaultTransitBody": {
+    "description": "Field names only, never values. BatchItems is -1 without batch_input; ItemFields is the union of the field names of the batch items.",
+    "x-log-level": "Trace",
+    "x-log-event-id": 4201,
+    "x-log-event-name": "LogTransitBody",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Fields": { "type": "String" }, "BatchItems": { "type": "int" }, "ItemFields": { "type": "String" } }
+  },
+  "LogVaultTransitOutcome": "Vault Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed (batch: {Batch}); answered {Status}",
+  "@LogVaultTransitOutcome": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4202,
+    "x-log-event-name": "LogTransitOutcome",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Items": { "type": "int" }, "Failed": { "type": "int" }, "Batch": { "type": "bool" }, "Status": { "type": "int" } }
+  },
+  "LogVaultTransitFieldRefused": "Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}",
+  "@LogVaultTransitFieldRefused": {
+    "description": "Reason is a code: bad-base64, invalid-value, unsupported-field, missing-batch-input. Field is a JSON property name; its value is never logged.",
+    "x-log-level": "Debug",
+    "x-log-event-id": 4203,
+    "x-log-event-name": "LogTransitFieldRefused",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Field": { "type": "String" }, "Reason": { "type": "String" } }
   }
 }
