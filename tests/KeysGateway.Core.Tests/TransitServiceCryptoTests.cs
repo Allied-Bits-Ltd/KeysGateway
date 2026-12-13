@@ -113,6 +113,39 @@ public sealed class TransitServiceCryptoTests
     }
 
     [Fact]
+    public async Task Encrypt_KeyVersionBelowMinDecryption_ItemError()
+    {
+        using Env env = new();
+        await env.CreateAsync("orders", rotations: 2);
+        await env.ConfigAsync("orders", new TransitKeyConfigChange { MinDecryptionVersion = 2 }); // min_encryption_version stays 0
+
+        TransitItemResult result = await env.EncryptOneAsync("orders", Secret, keyVersion: 1);
+
+        Assert.Equal(TransitItemError.VersionTooOld, result.Error);
+        Assert.Null(result.Ciphertext);
+        TransitItemResult allowed = await env.EncryptOneAsync("orders", Secret, keyVersion: 2);
+        Assert.Equal(Secret, (await env.DecryptOneAsync("orders", allowed.Ciphertext!)).Plaintext!.Span.ToArray());
+    }
+
+    [Fact]
+    public async Task RewrapAndDataKey_KeyVersionBelowMinDecryption_Refused()
+    {
+        using Env env = new();
+        await env.CreateAsync("orders", rotations: 2);
+        string ciphertext = (await env.EncryptOneAsync("orders", Secret)).Ciphertext!;
+        await env.ConfigAsync("orders", new TransitKeyConfigChange { MinDecryptionVersion = 2 });
+
+        TransitItemResult rewrapped = Assert.Single(await env.Transit.RewrapAsync(
+            env.Client, env.Mount, "orders", [new TransitItem { Ciphertext = ciphertext, KeyVersion = 1 }], Ct));
+        GatewayException dataKey = await Assert.ThrowsAsync<GatewayException>(
+            () => env.Transit.GenerateDataKeyAsync(env.Client, env.Mount, "orders", 256, 1, true, Ct));
+
+        Assert.Equal(TransitItemError.VersionTooOld, rewrapped.Error);
+        Assert.Null(rewrapped.Ciphertext);
+        Assert.Equal(GatewayError.InvalidRequest, dataKey.Error);
+    }
+
+    [Fact]
     public async Task Decrypt_VersionBelowMinDecryption_ItemError_VersionTooOld()
     {
         using Env env = new();

@@ -343,7 +343,8 @@ public sealed partial class TransitService
     }
 
     // The encryption version rules: the requested version (null or 0 means the latest), not above the latest and not
-    // below a non-zero minimum encryption version. The minimum encryption version is never the default.
+    // below a non-zero minimum encryption version or the minimum decryption version. The minimum encryption version is
+    // never the default.
     private TransitItemError EncryptionVersion(CryptoRequest request, int? requested, out int version, out TransitStoredVersion? stored)
     {
         TransitKeyDocument document = request.KeyDocument;
@@ -357,6 +358,12 @@ public sealed partial class TransitService
         if (version < 1 || (document.MinEncryptionVersion > 0 && version < document.MinEncryptionVersion))
         {
             return TransitItemError.VersionBelowMinEncryption;
+        }
+
+        // A version below the minimum decryption version would give ciphertext that decrypt refuses.
+        if (version < document.MinDecryptionVersion)
+        {
+            return TransitItemError.VersionTooOld;
         }
 
         stored = request.Stored(version);
