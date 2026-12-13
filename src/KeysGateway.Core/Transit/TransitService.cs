@@ -25,7 +25,7 @@ namespace KeysGateway.Core.Transit;
 /// <para>Key names are scoped to the mount: the same name in two mounts, or a KV path with that name, is a different
 /// key.</para>
 /// </remarks>
-public sealed class TransitService : IDisposable
+public sealed partial class TransitService : IDisposable
 {
     /// <summary>The default maximum number of versions a key may have.</summary>
     internal const int DefaultMaxVersions = 1000;

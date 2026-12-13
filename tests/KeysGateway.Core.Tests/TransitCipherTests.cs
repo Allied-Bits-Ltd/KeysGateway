@@ -113,4 +113,18 @@ public sealed class TransitCipherTests
     {
         Assert.Null(TransitCipher.Decrypt(RandomNumberGenerator.GetBytes(32), new byte[27]));
     }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(24)]
+    [InlineData(31)]
+    [InlineData(64)]
+    public void EncryptDecrypt_KeyNot32Bytes_Throws(int length)
+    {
+        byte[] key = RandomNumberGenerator.GetBytes(length);
+        byte[] payload = TransitCipher.Encrypt(RandomNumberGenerator.GetBytes(32), [1, 2, 3]);
+
+        Assert.Throws<ArgumentException>(() => TransitCipher.Encrypt(key, [1, 2, 3]));
+        Assert.Throws<ArgumentException>(() => TransitCipher.Decrypt(key, payload));
+    }
 }

@@ -360,6 +360,20 @@ file of each project.
 | 1540 | Trace | Transit {Mount}/{Key}: live generation {Generation}, latest versio... | Transit key document loaded |
 | 1541 | Trace | Transit {Mount}/{Key}: no live key ({Generations} earlier generati... | Transit key document absent |
 | 1542 | Trace | Transit {Operation} {Mount}/{Key}: lost a compare-and-swap to a co... | Transit compare-and-swap retry |
+| 1550 | Debug | Transit {Operation} {Mount}/{Key}: version {Version} used (request... | Transit key version chosen (requested, latest, min decrypt/encrypt); once per version and request |
+| 1551 | Debug | Transit {Operation} {Mount}/{Key} refused: {Reason} (version {Vers... | Transit item refused, with its reason code |
+| 1552 | Trace | Transit {Operation} {Mount}/{Key}: batch item {Index}: {Outcome} (... | Transit batch item outcome (ok or reason code) |
+| 1553 | Debug | Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed ... | Transit request outcome: items, failed items by reason, duration |
+| 1554 | Debug | Transit {Mount}/{Key}: version {Version} taken from the key cache | Transit key version taken from the key cache |
+| 1555 | Debug | Transit {Mount}/{Key}: version {Version} not in the key cache; rea... | Transit key version not in the key cache |
+| 1556 | Debug | Transit {Mount}/{Key}: the cached copy of version {Version} does n... | Transit cached key version did not match the key document; discarded |
+| 1557 | Debug | Transit {Mount}/{Key}: version {Version} unwrapped from material r... | Transit key version unwrapped, with duration |
+| 1558 | Debug | Transit encrypt {Mount}/{Key}: the key does not exist; creating it... | Transit encrypt auto-creates a missing key |
+| 1559 | Debug | Transit encrypt {Mount}/{Key}: the key does not exist and is not c... | Transit encrypt does not auto-create a missing key: permission-missing, not-requested |
+| 1560 | Debug | Transit {Operation} {Mount}/{Key} refused: batch-too-large ({Items... | Transit refusal: batch-too-large |
+| 1561 | Debug | Transit datakey {Mount}/{Key} refused: invalid-bits {Bits} | Transit datakey refused: invalid-bits |
+| 1562 | Debug | Transit datakey {Mount}/{Key}: {Length}-byte data key encrypted un... | Transit data key generated (length, version, plaintext returned) |
+| 1563 | Trace | Transit {Operation} {Mount}/{Key}: {Items} items; {PlaintextBytes}... | Transit request shape: item count, lengths of plaintext, ciphertext and context |
 
 #### KMIP
 
