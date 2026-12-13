@@ -147,6 +147,9 @@ The events logged today:
 | 1510, 1511 | Information | `Transit key {Key} created in {Mount} ...`, `Transit key {Key} in {Mount} rotated to version {Version} ...` | none |
 | 1512 | Information | `Transit key {Key} in {Mount} configured by {Principal}: {Changes}` | none; lists each changed setting as old -> new |
 | 1513 | Warning | `Transit material cleanup in {Mount} deferred: {Reason}` | an unused key version record from a lost race was left in the material store; no key is affected |
+| 1590 | Information | `Transit key {Key} deleted in {Mount} by {Principal}: ...` | expected only for deliberate deletions; ciphertext under the key can no longer be decrypted |
+| 1592 | Warning | `Transit material retirement in {Mount} deferred: {Reason}` | the reconciler retries |
+| 1598 | Information | `Rebuild of {Namespace}: recovered Transit key {Key} in mount {Mount} ...` | written by `admin rebuild-metadata`; the key has default settings, set them again |
 | 1201–1205 | Warning, Information | metadata rebuild steps | written by `admin rebuild-metadata` |
 | 2002 | Warning | `Denied {Count} batch items from unknown client {Remote}` | add or fix a client rule |
 | 2003 | Information | `KMIP {Operation} by {Principal} failed: {Reason}` | client-side error |
@@ -165,7 +168,7 @@ The events logged today:
 | 4001 | Warning | `Vault request from {Remote} denied: invalid or missing token` | check the client's token |
 | 4010 | Warning | `Vault request of {Principal} from {Remote} refused: rate limit exceeded` | see rate limiting |
 | 4012 | Error | `Vault request failed unexpectedly: {ExceptionType}` | report it |
-| 5001–5004 | Information, Warning | `Reconciler ...` | see the reconciler |
+| 5001–5005 | Information, Warning | `Reconciler ...` | see the reconciler |
 | 5101 | Information | `Material database backed up to {File}` | none |
 | 5102 | Error | `Backup of the material database {Database} FAILED ({Error}); it holds the only copy of the keys` | fix at once |
 | 5201, 5202 | Information, Error | `Readiness check {Check} ({Component}) ...` | see readiness |
@@ -374,6 +377,13 @@ file of each project.
 | 1561 | Debug | Transit datakey {Mount}/{Key} refused: invalid-bits {Bits} | Transit datakey refused: invalid-bits |
 | 1562 | Debug | Transit datakey {Mount}/{Key}: {Length}-byte data key encrypted un... | Transit data key generated (length, version, plaintext returned) |
 | 1563 | Trace | Transit {Operation} {Mount}/{Key}: {Items} items; {PlaintextBytes}... | Transit request shape: item count, lengths of plaintext, ciphertext and context |
+| 1591 | Debug | Transit delete {Mount}/{Key} refused: {Reason} | Transit delete refused: deletion-not-allowed, destruction-disabled |
+| 1593 | Debug | Transit {Mount}/{Key} version {Version}: material record {RecordI... | Transit retirement: record tagged destroyed |
+| 1594 | Debug | Transit {Mount}/{Key} version {Version}: deletion of material rec... | Transit retirement: backend deletion requested |
+| 1595 | Debug | Transit {Mount}/{Key} version {Version}: deletion of material rec... | Transit retirement: deletion not yet due |
+| 1596 | Debug | Transit {Mount}/{Key} version {Version}: material record {RecordI... | Transit retirement: record already gone |
+| 1597 | Debug | Transit retirement in namespace {Namespace}: {Keys} keys pending,... | Transit retirement pass summary, with saves lost to a concurrent change |
+| 1599 | Debug | Rebuild of {Namespace}: Transit {Mount}/{Key} version {Version} h... | Rebuild: record chosen for a Transit key version, and how many different materials claimed it |
 
 #### KMIP
 
@@ -618,7 +628,8 @@ they match.
 - the MAC of every metadata document, and that each document sits under the key its content implies;
 - the stored index fields against the documents;
 - that every name has an index entry, no name is held by two live objects, and no name entry points at nothing;
-- that every live object and KV version has its material record, not destroyed or pending deletion;
+- that every live object, KV version and Transit key version has its material record, not destroyed or pending
+  deletion;
 - with `--deep`, that every live material record decrypts and matches its MAC. This costs one KEK call per record.
 
 Findings never contain key material, secret values or names. The check only reads.
@@ -631,11 +642,12 @@ Findings never contain key material, secret values or names. The check only read
 | `KEY_MISMATCH` | error | a document sits under the wrong key |
 | `INDEX_MISMATCH` | error | stored index fields differ from the document; Locate or LIST may be wrong |
 | `NAME_INDEX_MISSING`, `NAME_DANGLING`, `NAME_GENERATIONS`, `DUPLICATE_NAME` | error | name index problems |
-| `MATERIAL_POINTER` | error | an object or KV version has no valid material pointer |
+| `MATERIAL_POINTER` | error | an object, KV version or Transit key version has no valid material pointer |
 | `MATERIAL_MISSING` | error | a live object's material record is missing |
 | `MATERIAL_DELETED` | error | a live object's material record is destroyed or scheduled for deletion |
 | `MATERIAL_INTEGRITY` | error | `--deep`: a record does not decrypt or does not match |
 | `KV_VERSIONS` | error | a KV container has duplicate or impossible versions |
+| `TRANSIT_VERSIONS` | error | a Transit key document has duplicate versions or versions above its latest version |
 | `MATERIAL_ORPHANED` | warning | a material record that no metadata refers to, for example from an interrupted request |
 | `UNKNOWN_KEY` | warning | a metadata key that no gateway component writes |
 | `EMPTY` | info | the namespace has no metadata yet |
@@ -667,8 +679,10 @@ document is refused too, instead of a new root key being created. A malformed va
 re-creates one namespace's metadata from the material records, into a new SQLite file.
 
 What you get back: each object with its original identifier, its creation-time state, names and groups, marked
-Recovered; each KV secret with its versions. What is lost: every later change (activation, revocation, attribute and
-name changes), soft deletions, KV settings (`max_versions`, `cas_required` and custom metadata return to defaults).
+Recovered; each KV secret with its versions; each Transit key with its versions and key type. What is lost: every
+later change (activation, revocation, attribute and name changes), soft deletions, KV settings (`max_versions`,
+`cas_required` and custom metadata return to defaults) and Transit key settings (`min_decryption_version`,
+`min_encryption_version` and `deletion_allowed` return to defaults).
 Destroyed and pending-deletion records are skipped and never come back. If two objects claim one name, the newest gets
 it. The rebuild creates a new root key.
 
@@ -736,14 +750,16 @@ For a KMIP object:
 
 The reconciler runs in every instance every `ReconcileInterval` (default 5 minutes). In each namespace it abandons
 interrupted registrations and removes their orphaned material, and it advances the material retirement of destroyed
-objects and destroyed KV versions; if the backend was unavailable at destroy time, it retries. The work is idempotent.
-Logs: 5001 (`Reconciler abandoned ...`), 5003 and 5004 (`Reconciler advanced the material retirement ...` of objects
-and of KV versions), 5002 (`Reconciler failed in namespace ...`).
+objects, destroyed KV versions and the versions of deleted Transit keys; if the backend was unavailable at destroy time,
+it retries. The work is idempotent. Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
+the material retirement ...` of objects, of KV versions and of Transit key versions), 5002 (`Reconciler failed in
+namespace ...`).
 
 On AWS, tagging a record destroyed needs the `secretsmanager:UpdateSecretVersionStage` permission.
 
 For Vault, destroying versions and deleting metadata need the same permission and `AllowDestroy`. Soft delete and
-undelete need only `Lifecycle`.
+undelete need only `Lifecycle`. Deleting a Transit key needs both too, and the key's `deletion_allowed`; all its
+versions are destroyed under the destroy policy, like the versions of a deleted KV secret.
 
 ## Upgrading
 

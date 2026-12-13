@@ -1,6 +1,7 @@
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Transit;
 using KeysGateway.Core.Translations;
 using KeysGateway.Storage;
 
@@ -31,6 +32,9 @@ namespace KeysGateway.Core.Admin;
 /// left out. If two objects claim one name, the newest keeps it and the conflict is reported.</item>
 /// <item>KV secrets are re-created from their version records with default settings. Soft deletions, custom metadata,
 /// <c>max_versions</c> and <c>cas_required</c> are not recoverable, and destroyed versions are absent.</item>
+/// <item>Transit keys are re-created from their version records with their versions and key type and default settings
+/// (<c>min_decryption_version</c>, <c>min_encryption_version</c> and <c>deletion_allowed</c> are not recoverable). A
+/// deleted key's records carry the destroyed tag, so the key stays deleted.</item>
 /// </list>
 /// <para>Every step is logged without material.</para>
 /// </remarks>
@@ -81,6 +85,7 @@ public sealed class MetadataRebuilder
         List<RebuildIssue> conflicts = [];
         Dictionary<string, List<Candidate>> objects = new(StringComparer.Ordinal);
         Dictionary<(string Mount, string Path), List<Candidate>> kv = [];
+        Dictionary<(string Mount, string Name), List<Candidate>> transit = [];
 
         foreach (MaterialRecordInfo info in records)
         {
@@ -120,6 +125,19 @@ public sealed class MetadataRebuilder
                     logger.LogRebuildRecordFailed(target.Id.Value, info.Id.Value, failed[^1].Reason);
                 }
             }
+            else if (candidate.Header.Kind == ManagedObjectKind.TransitKeyVersion)
+            {
+                if (candidate.Descriptor is { TransitMount: { Length: > 0 } mount, TransitKey: { Length: > 0 } name, TransitVersion: > 0 }
+                    && TransitKeyTypes.Lookup(candidate.Descriptor.TransitKeyType) == TransitKeyTypeLookup.Supported)
+                {
+                    AddTo(transit, (mount, name), candidate);
+                }
+                else
+                {
+                    failed.Add(new RebuildIssue(info.Id.Value, CoreMessages.RebuildTransitDescriptorIncomplete.CurrentValue));
+                    logger.LogRebuildRecordFailed(target.Id.Value, info.Id.Value, failed[^1].Reason);
+                }
+            }
             else
             {
                 AddTo(objects, candidate.Header.ObjectId, candidate);
@@ -128,6 +146,7 @@ public sealed class MetadataRebuilder
 
         List<RecoveredObject> recovered = await WriteObjectsAsync(target, keys, objects, conflicts, cancellationToken).ConfigureAwait(false);
         List<RecoveredKvSecret> secrets = await WriteKvAsync(target, keys, kv, conflicts, cancellationToken).ConfigureAwait(false);
+        List<RecoveredTransitKey> transitKeys = await WriteTransitAsync(target, keys, transit, conflicts, cancellationToken).ConfigureAwait(false);
 
         foreach (RebuildIssue issue in failed)
         {
@@ -147,6 +166,7 @@ public sealed class MetadataRebuilder
             Conflicts = conflicts,
             Objects = recovered,
             KvSecrets = secrets,
+            TransitKeys = transitKeys,
         };
     }
 
@@ -367,6 +387,65 @@ public sealed class MetadataRebuilder
 
             logger.LogRebuildKvRecovered(ns.Id.Value, mount, versions.Count);
             recovered.Add(new RecoveredKvSecret(mount, path, [.. versions.Select(v => v.Version)]));
+        }
+
+        return recovered;
+    }
+
+    private async Task<List<RecoveredTransitKey>> WriteTransitAsync(
+        GatewayNamespace ns, NamespaceKeys keys, Dictionary<(string Mount, string Name), List<Candidate>> transitKeys, List<RebuildIssue> conflicts, CancellationToken ct)
+    {
+        List<RecoveredTransitKey> recovered = [];
+        foreach (((string mount, string name), List<Candidate> group) in transitKeys.OrderBy(p => p.Key.Mount, StringComparer.Ordinal).ThenBy(p => p.Key.Name, StringComparer.Ordinal))
+        {
+            List<TransitStoredVersion> versions = [];
+            foreach (IGrouping<int, Candidate> byVersion in group.GroupBy(c => c.Descriptor.TransitVersion!.Value).OrderBy(g => g.Key))
+            {
+                // Same version, same material: a re-wrap. Different material: an orphan from a lost compare-and-swap
+                // race whose purge failed; the winner cannot be told apart, so the earliest is kept and the choice reported.
+                int records = byVersion.Count();
+                int materials = byVersion.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Count();
+                if (materials > 1)
+                {
+                    conflicts.Add(new RebuildIssue($"{mount}/{name}#v{byVersion.Key}", CoreMessages.RebuildTransitVersionConflict.CurrentValue));
+                }
+
+                Candidate c = byVersion.OrderBy(x => x.Descriptor.Created).ThenBy(x => x.RecordId, StringComparer.Ordinal).First();
+                logger.LogRebuildTransitVersionChosen(ns.Id.Value, mount, name, byVersion.Key, records, materials, c.RecordId);
+                versions.Add(new TransitStoredVersion
+                {
+                    Version = byVersion.Key,
+                    Uid = c.Header.ObjectId,
+                    RecordId = c.RecordId,
+                    MaterialMac = c.MaterialMac,
+                    Length = c.Header.LengthBytes,
+                    Created = c.Descriptor.Created,
+                });
+            }
+
+            // Settings are not in the records: the key comes back with default settings and the newest version's type.
+            TransitKeyTypes.Lookup(group.MaxBy(x => x.Descriptor.TransitVersion)!.Descriptor.TransitKeyType, out TransitKeyType type);
+            TransitKeyDocument document = new()
+            {
+                Revision = 1,
+                Mount = mount,
+                Name = name,
+                Generation = 1,
+                Type = TransitKeyTypes.Name(type),
+                LatestVersion = versions[^1].Version,
+                Created = versions.Min(v => v.Created),
+                Updated = versions.Max(v => v.Created),
+                Versions = versions,
+            };
+
+            MetaKey key = MetadataLayout.TransitKeyKey(ns.Id, MetadataLayout.TransitNameHash(keys, mount, name), 1);
+            if (await ns.Metadata.TryInsertAsync(key, MetadataLayout.TransitDocument(keys, key, document), ct).ConfigureAwait(false) is null)
+            {
+                throw new InvalidOperationException(CoreMessages.RebuildTargetChanged.CurrentValue);
+            }
+
+            logger.LogRebuildTransitRecovered(ns.Id.Value, name, mount, versions.Count);
+            recovered.Add(new RecoveredTransitKey(mount, name, [.. versions.Select(v => v.Version)]));
         }
 
         return recovered;

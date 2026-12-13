@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using KeysGateway.Core.Diagnostics;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
+using KeysGateway.Core.Transit;
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Kmip.Server;
 using KeysGateway.Kmip.Ttlv;
@@ -180,6 +181,7 @@ if (runtime.RateLimiter is not null)
 
 builder.Services.AddSingleton<ManagedObjectService>(sp => new ManagedObjectService(runtime.Registry, TimeProvider.System, sp.GetRequiredService<ILogger<ManagedObjectService>>(), runtime.PlaintextCache));
 builder.Services.AddSingleton<KvService>(sp => new KvService(runtime.Registry, TimeProvider.System, sp.GetRequiredService<ILogger<KvService>>(), runtime.PlaintextCache));
+builder.Services.AddSingleton<TransitService>(sp => new TransitService(runtime.Registry, TimeProvider.System, sp.GetRequiredService<ILogger<TransitService>>()));
 builder.Services.AddHostedService<ReconcilerService>();
 builder.Services.AddSingleton(runtime.Backups);
 builder.Services.AddHostedService<SqliteMaterialBackupService>();
