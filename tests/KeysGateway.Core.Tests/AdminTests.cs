@@ -8,7 +8,9 @@ using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Core.Transit;
 using KeysGateway.Storage;
+using KeysGateway.TestUtilities;
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace KeysGateway.Core.Tests;
@@ -234,7 +236,17 @@ public sealed class AdminTests
         await transit.DeleteKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "gone", Ct);
 
         GatewayNamespace target = env.Namespace with { Metadata = new InMemoryMetadataStore() };
-        RebuildReport report = await new MetadataRebuilder(env.Fixture.Clock, NullLogger.Instance) { ListingPassDelay = TimeSpan.Zero }.RebuildAsync(target, Ct);
+        using CollectingLoggerFactory logs = new();
+        RebuildReport report = await new MetadataRebuilder(env.Fixture.Clock, logs.CreateLogger("rebuild")) { ListingPassDelay = TimeSpan.Zero }.RebuildAsync(target, Ct);
+
+        CollectingLoggerFactory.LogEntry restored = Assert.Single(logs.Entries, e => e.EventId == 1598);
+        Assert.Equal(LogLevel.Information, restored.Level);
+        Assert.Contains("orders", restored.Message, StringComparison.Ordinal);
+        Assert.Contains("mount transit", restored.Message, StringComparison.Ordinal);
+        CollectingLoggerFactory.LogEntry[] chosen = [.. logs.Entries.Where(e => e.EventId == 1599)];
+        Assert.Equal(2, chosen.Length); // one per version
+        Assert.All(chosen, e => Assert.Equal(LogLevel.Debug, e.Level));
+        Assert.All(chosen, e => Assert.Contains("transit/orders", e.Message, StringComparison.Ordinal));
 
         Assert.Empty(report.FailedVerification);
         Assert.Empty(report.Conflicts);

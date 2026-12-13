@@ -197,6 +197,81 @@ public sealed class TransitRetirementTests
         Assert.Equal(TransitItemError.None, (await env.EncryptOneAsync("other")).Error);
     }
 
+    [Fact]
+    public async Task Retire_RecordAlreadyPurged_CountsAsDone()
+    {
+        using CollectingLoggerFactory logs = new();
+        GoneAwareMaterialStore material = new();
+        using Env env = new(DestroyPolicy.Immediate, material: material, logs: logs);
+        await env.CreateAsync("orders", deletionAllowed: true);
+        await env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct);
+
+        // The delete commits while the backend is down; then the records disappear before the reconciler runs.
+        material.Fail = true;
+        await env.Transit.DeleteKeyAsync(env.Client, env.Mount, "orders", Ct);
+        material.Fail = false;
+        foreach (MaterialRecordInfo info in await env.RecordsAsync())
+        {
+            await material.Inner.ScheduleDeletionAsync(new MaterialPartition(env.Fixture.Namespace), info.Id, DeletionMode.Purge, Ct);
+        }
+
+        Assert.Equal(2, await env.Transit.RetireDestroyedMaterialAsync(env.Fixture.Namespace, Ct));
+
+        CollectingLoggerFactory.LogEntry[] gone = [.. logs.Entries.Where(e => e.EventId == 1596)];
+        Assert.Equal(2, gone.Length);
+        Assert.All(gone, e => Assert.Equal(LogLevel.Debug, e.Level));
+        Assert.All(gone, e => Assert.Contains("transit/orders", e.Message, StringComparison.Ordinal));
+        Assert.Equal(0, await env.Transit.RetireDestroyedMaterialAsync(env.Fixture.Namespace, Ct)); // nothing left pending
+    }
+
+    // A material store that is unavailable while Fail is set, and that reports an absent record as a conflict, as the
+    // cloud stores do for a record deleted behind the gateway's back.
+    private sealed class GoneAwareMaterialStore : IMaterialStore
+    {
+        public KeysGateway.Core.Storage.InMemory.InMemoryMaterialStore Inner { get; } = new();
+
+        public bool Fail { get; set; }
+
+        public MaterialStoreCapabilities Capabilities => Inner.Capabilities;
+
+        public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+            => Inner.PutAsync(partition, id, record, cancellationToken);
+
+        public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => Inner.GetAsync(partition, id, cancellationToken);
+
+        public async Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+        {
+            await ThrowIfUnusableAsync(partition, id, cancellationToken);
+            return await Inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+        }
+
+        public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => Inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public async Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+        {
+            await ThrowIfUnusableAsync(partition, id, cancellationToken);
+            await Inner.MarkDestroyedAsync(partition, id, cancellationToken);
+        }
+
+        public IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, CancellationToken cancellationToken)
+            => Inner.ListAsync(partition, cancellationToken);
+
+        private async Task ThrowIfUnusableAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+        {
+            if (Fail)
+            {
+                throw new StorageUnavailableException("down");
+            }
+
+            if (await Inner.GetAsync(partition, id, cancellationToken) is null)
+            {
+                throw new StorageConflictException("gone");
+            }
+        }
+    }
+
     private sealed class Env : IDisposable
     {
         private readonly IMaterialStore store;
