@@ -10,6 +10,7 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 using KeysGateway.Health;
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Protection;
@@ -745,13 +746,58 @@ internal static class GatewayComposer
                 continue;
             }
 
-            if (!Enum.TryParse(m.WritePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
+            string mountSetting = Setting(Vault, nameof(vault.Mounts), m.Path);
+            bool transit = string.Equals(m.Type, MountConfiguration.TransitType, StringComparison.Ordinal);
+            if (!transit && !string.Equals(m.Type, MountConfiguration.KvType, StringComparison.Ordinal))
             {
-                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(Setting(Vault, nameof(vault.Mounts), m.Path), m.WritePolicy));
+                errors.Add(ServerMessages.ConfigUnknownMountType.Filled(Setting(mountSetting, nameof(m.Type)), m.Type));
                 continue;
             }
 
-            options.Mounts.Add(new KvMount(path, ns, policy) { MaxVersions = m.MaxVersions, CasRequired = m.CasRequired });
+            // A KV mount and a Transit mount of one namespace may not share a path.
+            bool pathTaken = transit
+                ? options.Mounts.Any(k => k.Namespace == ns && k.Path == path)
+                : options.TransitMounts.Any(k => k.Namespace == ns && k.Path == path);
+            if (pathTaken)
+            {
+                errors.Add(ServerMessages.ConfigDuplicateMountPath.Filled(mountSetting, ns.Value));
+                continue;
+            }
+
+            if (transit)
+            {
+                // The settings of a KV mount have no meaning for a Transit mount; refuse them rather than ignore them.
+                (bool IsSet, string Option)[] kvOnly =
+                [
+                    (!string.Equals(m.WritePolicy, "WriteOnce", StringComparison.Ordinal), nameof(m.WritePolicy)),
+                    (m.MaxVersions != 0, nameof(m.MaxVersions)),
+                    (m.CasRequired, nameof(m.CasRequired)),
+                ];
+                bool refused = false;
+                foreach ((bool isSet, string option) in kvOnly)
+                {
+                    if (isSet)
+                    {
+                        errors.Add(ServerMessages.ConfigTransitMountSetting.Filled(Setting(mountSetting, option), option));
+                        refused = true;
+                    }
+                }
+
+                if (!refused)
+                {
+                    options.TransitMounts.Add(new TransitMount(path, ns) { Description = m.Description });
+                }
+
+                continue;
+            }
+
+            if (!Enum.TryParse(m.WritePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
+            {
+                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(mountSetting, m.WritePolicy));
+                continue;
+            }
+
+            options.Mounts.Add(new KvMount(path, ns, policy) { MaxVersions = m.MaxVersions, CasRequired = m.CasRequired, Description = m.Description });
         }
 
         foreach (TokenConfiguration t in vault.Tokens)

@@ -88,7 +88,14 @@ internal static class EffectiveConfigurationLog
         logger.LogEffectiveVault(Flag(vault.Enabled), vault.Url, vault.Mounts.Count, vault.Tokens.Count, List(vault.Tokens.Select(t => t.Name)), Text(vault.TokenPepperFile), vault.TokenPepperEnvironmentVariable);
         foreach (MountConfiguration mount in vault.Mounts)
         {
-            logger.LogEffectiveVaultMount(mount.Path, mount.Namespace, mount.WritePolicy, mount.MaxVersions, Flag(mount.CasRequired));
+            if (string.Equals(mount.Type, MountConfiguration.TransitType, StringComparison.Ordinal))
+            {
+                logger.LogEffectiveVaultTransitMount(mount.Path, mount.Namespace);
+            }
+            else
+            {
+                logger.LogEffectiveVaultMount(mount.Path, mount.Namespace, mount.WritePolicy, mount.MaxVersions, Flag(mount.CasRequired));
+            }
         }
 
         foreach (TokenConfiguration token in vault.Tokens)

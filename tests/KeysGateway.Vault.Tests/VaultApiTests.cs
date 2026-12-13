@@ -8,6 +8,7 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -29,6 +30,7 @@ public sealed class VaultApiTests : IAsyncLifetime
     private readonly string pgToken = VaultTokens.Create();
     private readonly string adminToken = VaultTokens.Create();
     private readonly string scopedToken = VaultTokens.Create();
+    private readonly string transitToken = VaultTokens.Create();
     private readonly DevelopmentKeyProtector protector = new();
     private WebApplication app = null!;
     private HttpClient http = null!;
@@ -43,6 +45,7 @@ public sealed class VaultApiTests : IAsyncLifetime
         options.Mounts.Add(new KvMount("tde", ns, KvWritePolicy.WriteOnce) { Description = "pg_tde keys" });
         options.Mounts.Add(new KvMount("secret", ns, KvWritePolicy.Versioned));
         options.Mounts.Add(new KvMount("pgns/tde", ns, KvWritePolicy.WriteOnce));
+        options.TransitMounts.Add(new TransitMount("transit", ns) { Description = "database keys" });
         options.Tokens.Add(new VaultTokenEntry { Name = "pg-tde", TokenHash = VaultTokens.Hash(Pepper, pgToken), Namespace = ns });
         options.Tokens.Add(new VaultTokenEntry
         {
@@ -54,6 +57,9 @@ public sealed class VaultApiTests : IAsyncLifetime
         VaultTokenEntry scoped = new() { Name = "scoped", TokenHash = VaultTokens.Hash(Pepper, scopedToken), Namespace = ns };
         scoped.Mounts.Add("secret");
         options.Tokens.Add(scoped);
+        VaultTokenEntry transitScoped = new() { Name = "transit", TokenHash = VaultTokens.Hash(Pepper, transitToken), Namespace = ns };
+        transitScoped.Mounts.Add("transit");
+        options.Tokens.Add(transitScoped);
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -113,6 +119,74 @@ public sealed class VaultApiTests : IAsyncLifetime
         (HttpStatusCode listed, JsonElement list) = await SendAsync(HttpMethod.Get, "/v1/tde/metadata/?list=true", pgToken);
         Assert.Equal(HttpStatusCode.OK, listed);
         Assert.Equal("pg_tde_principal_1", list.GetProperty("data").GetProperty("keys")[0].GetString());
+    }
+
+    [Fact]
+    public async Task SysMounts_ListsTransitMount()
+    {
+        (HttpStatusCode status, JsonElement body) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", pgToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        JsonElement transit = body.GetProperty("data").GetProperty("transit/");
+        Assert.Equal("transit", transit.GetProperty("type").GetString());
+        Assert.Equal("database keys", transit.GetProperty("description").GetString());
+        Assert.Equal(JsonValueKind.Null, transit.GetProperty("options").ValueKind);
+        Assert.StartsWith("transit_", transit.GetProperty("accessor").GetString(), StringComparison.Ordinal);
+        Assert.Equal("kv", body.GetProperty("data").GetProperty("tde/").GetProperty("type").GetString());
+
+        (_, JsonElement ui) = await SendAsync(HttpMethod.Get, "/v1/sys/internal/ui/mounts", pgToken);
+        Assert.Equal("transit", ui.GetProperty("data").GetProperty("secret").GetProperty("transit/").GetProperty("type").GetString());
+
+        // A token scoped to a KV mount does not see the Transit mount; one that names it sees only that.
+        (_, JsonElement scopedBody) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", scopedToken);
+        Assert.False(scopedBody.GetProperty("data").TryGetProperty("transit/", out _));
+        (_, JsonElement transitOnly) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", transitToken);
+        Assert.Equal(["transit/"], transitOnly.GetProperty("data").EnumerateObject().Select(p => p.Name));
+    }
+
+    [Fact]
+    public async Task SysMountsPath_TransitMount()
+    {
+        (HttpStatusCode status, JsonElement info) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", pgToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("transit", info.GetProperty("data").GetProperty("type").GetString());
+        Assert.Equal(JsonValueKind.Null, info.GetProperty("data").GetProperty("options").ValueKind);
+        Assert.Equal("transit", info.GetProperty("type").GetString());
+
+        (HttpStatusCode uiStatus, JsonElement ui) = await SendAsync(HttpMethod.Get, "/v1/sys/internal/ui/mounts/transit/keys/k", pgToken);
+        Assert.Equal(HttpStatusCode.OK, uiStatus);
+        Assert.Equal("transit/", ui.GetProperty("data").GetProperty("path").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", transitToken)).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", scopedToken)).Status);
+    }
+
+    [Fact]
+    public void TransitMountsFor_FollowsTheTokenMountList()
+    {
+        VaultTokenAuthenticator authenticator = app.Services.GetRequiredService<VaultTokenAuthenticator>();
+        VaultApiOptions options = app.Services.GetRequiredService<VaultApiOptions>();
+        Assert.Equal(["transit"], authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "pg-tde")).Select(m => m.Path));
+        Assert.Equal(["transit"], authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "transit")).Select(m => m.Path));
+        Assert.Empty(authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "scoped")));
+        Assert.Empty(authenticator.MountsFor(options.Tokens.Single(t => t.Name == "transit")));
+    }
+
+    [Theory]
+    [InlineData("PUT", null)]
+    [InlineData("POST", null)]
+    [InlineData("PUT", "{\"increment\":60}")]
+    [InlineData("POST", "{\"increment\":60}")]
+    public async Task RenewSelf_PutAndPost_AnswerLikeLookupSelf(string method, string? body)
+    {
+        (HttpStatusCode status, JsonElement answer) = await SendAsync(new HttpMethod(method), "/v1/auth/token/renew-self", pgToken, body);
+        Assert.Equal(HttpStatusCode.OK, status);
+        JsonElement data = answer.GetProperty("data");
+        Assert.Equal(0, data.GetProperty("ttl").GetInt32());
+        Assert.False(data.GetProperty("renewable").GetBoolean());
+        Assert.Equal("pg-tde", data.GetProperty("display_name").GetString());
+        Assert.Equal("token", answer.GetProperty("mount_type").GetString());
+
+        // Without a token it is refused like every other call.
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(new HttpMethod(method), "/v1/auth/token/renew-self", null, body)).Status);
     }
 
     [Fact]

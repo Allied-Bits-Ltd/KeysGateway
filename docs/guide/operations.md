@@ -63,7 +63,7 @@ Metrics use the .NET `Meter` named `KeysGateway`. There is no built-in exporter.
 
 - `protocol` is `kmip` or `vault`.
 - `operation` is the KMIP operation name, or a fixed Vault class such as `kv-data-read`, `kv-data-write`, `kv-list`,
-  `kv-metadata-read`, `sys-mounts`, `sys-health` or `token-lookup-self`.
+  `kv-metadata-read`, `sys-mounts`, `sys-health`, `token-lookup-self` or `token-renew-self`.
 - `outcome` is one of `success`, `denied`, `not_found`, `rejected`, `rate_limited`, `unavailable`, `error`.
 
 Tags never contain names, identifiers, paths or principals.
@@ -480,6 +480,7 @@ file of each project.
 | 5329 | Trace | `Backend {Backend} built: store {StoreClass}, protector {ProtectorClass} ...` | component classes |
 | 5330 | Trace | `Reloadable settings built ...` | reload build |
 | 5331 | Debug | `The configuration was rejected after {ElapsedMs} ms with {Count} problems; no components were built` | the configuration check before building failed |
+| 5332 | Debug | `Vault Transit mount {Mount}: namespace {Namespace}` | effective configuration of a Transit mount |
 | 5380, 5381 | Debug | `Admin command {Command} started ...`, `... finished with exit code ...` | admin commands |
 | 6010, 6011 | Debug | `Configuration reload triggered: ...` | reload trigger (configuration, or certificate/CA/pepper file) |
 | 6012–6014 | Trace | file poll, debounce, restart fingerprint (short hash prefixes) | reload internals |

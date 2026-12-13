@@ -494,7 +494,7 @@ HTTP/2.
 | `CertificateKeyPath` | string | none | TLS private key, PEM, not encrypted. Required with `https`. | yes |
 | `TokenPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 token pepper, at least 32 bytes. Required in both modes unless `TokenPepperFile` is set. | no |
 | `TokenPepperFile` | string | none | File with the base64 token pepper, at least 32 bytes. If set, it is used and the environment variable is ignored (a start-up warning is logged if the variable is set too). A relative path resolves against the content root. | no |
-| `Mounts` | list | empty | KV v2 mounts. See [`Vault:Mounts`](#vaultmounts). | no |
+| `Mounts` | list | empty | KV v2 and Transit mounts. See [`Vault:Mounts`](#vaultmounts). | no |
 | `Tokens` | list | empty | Tokens. See [`Vault:Tokens`](#vaulttokens). | yes |
 
 The health endpoints are also served on this URL when `Health:Enabled` is `true`.
@@ -511,15 +511,23 @@ valid base64."
 |---|---|---|---|
 | `Path` | string | empty | The mount path, for example `tde`. Leading and trailing `/` are removed. |
 | `Namespace` | string | empty | A configured namespace. Required. |
+| `Type` | string | `Kv` | `Kv` (KV v2) or `Transit`. A Transit mount is listed by `sys/mounts` with the type `transit`. |
+| `Description` | string | empty | Free text that `sys/mounts` reports for the mount. |
 | `WritePolicy` | string | `WriteOnce` | `WriteOnce`: a path can be written once; a write to a path whose latest version exists and is not destroyed fails with Vault's check-and-set error, also after a soft delete. Suited to database keys, which must never change. `Versioned`: standard KV v2 versioning. |
 | `MaxVersions` | integer | `0` | Maximum versions kept per path; 0 means 10. A per-secret `max_versions` set through the API takes precedence. |
 | `CasRequired` | boolean | `false` | Whether every write must carry the check-and-set parameter. |
+
+`WritePolicy`, `MaxVersions` and `CasRequired` belong to KV mounts; setting one on a `Transit` mount is a configuration
+error. A KV mount and a Transit mount of the same namespace cannot have the same path. A token's `Mounts` list may name
+mounts of either type; an empty list covers every mount of the token's namespace, of both types.
 
 Mounts resolve by longest prefix, so a client can name a deeper mount path, such as the `tde/data/global-key` form in
 the pg_tde documentation, and still reach the `tde` mount.
 
 Validation messages: "Vault:Mounts:<path>: invalid mount path." (empty, starting with `sys` or `auth`, or containing an
-empty, `.` or `..` segment), "unknown namespace '...'.", "unknown write policy '...'."
+empty, `.` or `..` segment), "unknown namespace '...'.", "unknown write policy '...'.", "unknown mount type '...'; use Kv or Transit.",
+"Vault:Mounts:<path>:<setting>: ... is a setting of KV mounts and must not be set on a Transit mount.", "another mount
+of the namespace '...' already uses this path; a KV mount and a Transit mount cannot share a path."
 
 Reload: no.
 

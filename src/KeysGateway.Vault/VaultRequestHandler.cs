@@ -30,7 +30,8 @@ namespace KeysGateway.Vault;
 
 /// <summary>
 /// Handles Vault API requests: KV v2 data, metadata, delete/undelete/destroy and config endpoints,
-/// plus sys/mounts, sys/internal/ui/mounts, sys/health and auth/token/lookup-self.
+/// plus sys/mounts, sys/internal/ui/mounts, sys/health, auth/token/lookup-self
+/// and auth/token/renew-self.
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
@@ -201,24 +202,31 @@ public sealed class VaultRequestHandler
             }
 
             List<KvMount> mounts = [.. authenticator.MountsFor(identity.Value.Entry)];
+            List<MountEntry> visibleMounts =
+            [
+                .. mounts.Select(m => new MountEntry(m.Path, "kv", m.Description, "kv_")),
+                .. authenticator.TransitMountsFor(identity.Value.Entry).Select(m => new MountEntry(m.Path, "transit", m.Description, "transit_")),
+            ];
             GatewayPrincipal principal = identity.Value.Principal;
 
-            if (path == "auth/token/lookup-self" && method == "GET")
+            if ((path == "auth/token/lookup-self" && method == "GET") || (path == "auth/token/renew-self" && method is "POST" or "PUT"))
             {
+                // renew-self answers like lookup-self: tokens are configured, not issued, so there is nothing to renew.
+                // Its body (an increment, or none) is not read.
                 logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
                 await LookupSelfAsync(context, identity.Value.Entry).ConfigureAwait(false);
             }
             else if (path is "sys/mounts" or "sys/internal/ui/mounts" && method == "GET")
             {
                 logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
-                await ListMountsAsync(context, mounts, nsPrefix, path == "sys/mounts").ConfigureAwait(false);
+                await ListMountsAsync(context, visibleMounts, nsPrefix, path == "sys/mounts").ConfigureAwait(false);
             }
             else if ((path.StartsWith("sys/mounts/", StringComparison.Ordinal) || path.StartsWith("sys/internal/ui/mounts/", StringComparison.Ordinal)) && method == "GET")
             {
                 bool ui = path.StartsWith("sys/internal/ui/", StringComparison.Ordinal);
                 string target = nsPrefix + path[(ui ? "sys/internal/ui/mounts/" : "sys/mounts/").Length..];
                 logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
-                await MountInfoAsync(context, mounts, target, ui, principal.Id).ConfigureAwait(false);
+                await MountInfoAsync(context, visibleMounts, target, ui, principal.Id).ConfigureAwait(false);
             }
             else
             {
@@ -295,6 +303,11 @@ public sealed class VaultRequestHandler
             return "token-lookup-self";
         }
 
+        if (path == "auth/token/renew-self")
+        {
+            return "token-renew-self";
+        }
+
         if (path.StartsWith("sys/", StringComparison.Ordinal))
         {
             if (path.StartsWith("sys/internal/ui/mounts", StringComparison.Ordinal))
@@ -367,6 +380,14 @@ public sealed class VaultRequestHandler
 
     private static string Time(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture); // fixed text: date format string
 
+    private static MountEntry? ResolveMountEntry(List<MountEntry> mounts, string path)
+    {
+        string normalized = path.Trim('/') + "/";
+        return mounts.Where(m => normalized.StartsWith(m.Path.Trim('/') + "/", StringComparison.Ordinal))
+            .OrderByDescending(m => m.Path.Length)
+            .FirstOrDefault();
+    }
+
     private static KvMount? ResolveMount(List<KvMount> mounts, string path)
     {
         string normalized = path.Trim('/') + "/";
@@ -432,31 +453,40 @@ public sealed class VaultRequestHandler
             w.WriteEndObject();
         });
 
-    private static void WriteMountObject(Utf8JsonWriter w, KvMount m, bool includePath)
+    private static void WriteMountObject(Utf8JsonWriter w, MountEntry m, bool includePath)
     {
         w.WriteStartObject();
         WriteMountFields(w, m, includePath);
         w.WriteEndObject();
     }
 
-    private static void WriteMountFields(Utf8JsonWriter w, KvMount m, bool includePath)
+    private static void WriteMountFields(Utf8JsonWriter w, MountEntry m, bool includePath)
     {
         if (includePath)
         {
             w.WriteString("path", m.Path.Trim('/') + "/");
         }
 
-        w.WriteString("type", "kv");
+        w.WriteString("type", m.Type);
         w.WriteString("description", m.Description);
-        w.WriteString("accessor", "kv_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(m.Path)))[..8]);
+        w.WriteString("accessor", m.AccessorPrefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(m.Path)))[..8]);
         w.WriteStartObject("config");
         w.WriteNumber("default_lease_ttl", 0);
         w.WriteNumber("max_lease_ttl", 0);
         w.WriteBoolean("force_no_cache", false);
         w.WriteEndObject();
-        w.WriteStartObject("options");
-        w.WriteString("version", "2");
-        w.WriteEndObject();
+        if (m.Type == "kv")
+        {
+            w.WriteStartObject("options");
+            w.WriteString("version", "2");
+            w.WriteEndObject();
+        }
+        else
+        {
+            // As Vault's Transit mount: no options.
+            w.WriteNull("options");
+        }
+
         w.WriteBoolean("local", false);
         w.WriteBoolean("seal_wrap", false);
         w.WriteBoolean("external_entropy_access", false);
@@ -672,20 +702,20 @@ public sealed class VaultRequestHandler
             mountType: "token");
 
     // A mount inside the namespace prefix; a prefix equal to the whole mount path selects nothing (it would leave no name).
-    private static bool InNamespace(KvMount mount, string nsPrefix)
+    private static bool InNamespace(MountEntry mount, string nsPrefix)
     {
         const char VaultPathSeparator = '/';
         string path = mount.Path.Trim(VaultPathSeparator) + VaultPathSeparator;
         return nsPrefix.Length == 0 || (path.Length > nsPrefix.Length && path.StartsWith(nsPrefix, StringComparison.Ordinal));
     }
 
-    private static Task ListMountsAsync(HttpContext context, List<KvMount> mounts, string nsPrefix, bool sysInjector)
+    private static Task ListMountsAsync(HttpContext context, List<MountEntry> mounts, string nsPrefix, bool sysInjector)
     {
-        List<KvMount> visible = [.. mounts.Where(m => InNamespace(m, nsPrefix))];
+        List<MountEntry> visible = [.. mounts.Where(m => InNamespace(m, nsPrefix))];
         void Body(Utf8JsonWriter w)
         {
             w.WriteStartObject();
-            foreach (KvMount m in visible.OrderBy(m => m.Path, StringComparer.Ordinal))
+            foreach (MountEntry m in visible.OrderBy(m => m.Path, StringComparer.Ordinal))
             {
                 w.WritePropertyName(m.Path.Trim('/')[nsPrefix.Length..] + "/");
                 WriteMountObject(w, m, includePath: false);
@@ -708,9 +738,9 @@ public sealed class VaultRequestHandler
         }
     }
 
-    private Task MountInfoAsync(HttpContext context, List<KvMount> mounts, string target, bool ui, string tokenName)
+    private Task MountInfoAsync(HttpContext context, List<MountEntry> mounts, string target, bool ui, string tokenName)
     {
-        KvMount? mount = ResolveMount(mounts, target);
+        MountEntry? mount = ResolveMountEntry(mounts, target);
         if (mount is null)
         {
             logger.LogVaultMountLookupFailed(target, ui ? 403 : 400, tokenName);
@@ -1043,6 +1073,13 @@ public sealed class VaultRequestHandler
     /// <param name="List">Whether the request lists keys.</param>
     /// <param name="Query">The query parameters.</param>
     private sealed record KvRequest(GatewayPrincipal Principal, string Operation, string Method, bool List, Dictionary<string, string> Query);
+
+    /// <summary>A mount of either type, as <c>sys/mounts</c> reports it.</summary>
+    /// <param name="Path">The mount path.</param>
+    /// <param name="Type">The reported mount type: <c>kv</c> or <c>transit</c>.</param>
+    /// <param name="Description">The description.</param>
+    /// <param name="AccessorPrefix">The prefix of the reported accessor.</param>
+    private sealed record MountEntry(string Path, string Type, string Description, string AccessorPrefix);
 
     /// <summary>What one request was about, filled in while it is handled.</summary>
     private sealed class RequestInfo

@@ -10,6 +10,13 @@ has no matching heading and uses that section as the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Vault-compatible API: `Vault:Mounts` entries take a `Type` (`Kv`, the default, or `Transit`) and a `Description`;
+  `sys/mounts` lists Transit mounts with the type `transit`.
+- Vault-compatible API: `auth/token/renew-self` answers like `lookup-self` (the tokens are configured, so there is
+  nothing to renew).
+
 ## [1.0.0] - 2026-12-13
 
 The first release.
