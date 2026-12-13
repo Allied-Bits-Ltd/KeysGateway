@@ -120,7 +120,7 @@ and that no two messages share an ID:
 
 | Range | Project | Messages |
 |---|---|---|
-| 1000–1999 | `KeysGateway.Core` | objects, namespaces, KV, metadata rebuild |
+| 1000–1999 | `KeysGateway.Core` | objects, namespaces, KV, Transit, metadata rebuild |
 | 2000–3999 | `KeysGateway.Kmip` | KMIP operations (2xxx) and connections (3xxx) |
 | 4000–4999 | `KeysGateway.Vault` | Vault API |
 | 5000–6999 | `KeysGateway.Server` | reconciler, backup, readiness, start-up (5xxx); configuration reload (6xxx) |
@@ -144,6 +144,9 @@ The events logged today:
 | 1101, 1102 | Information | `KV read ...`, `KV write ...` | none |
 | 1103 | Warning | `KV metadata deleted in {Mount} by {Principal}` | expected only for deliberate deletions |
 | 1104 | Warning | `KV material cleanup in {Mount} deferred: {Reason}` | the reconciler retries |
+| 1510, 1511 | Information | `Transit key {Key} created in {Mount} ...`, `Transit key {Key} in {Mount} rotated to version {Version} ...` | none |
+| 1512 | Information | `Transit key {Key} in {Mount} configured by {Principal}: {Changes}` | none; lists each changed setting as old -> new |
+| 1513 | Warning | `Transit material cleanup in {Mount} deferred: {Reason}` | an unused key version record from a lost race was left in the material store; no key is affected |
 | 1201–1205 | Warning, Information | metadata rebuild steps | written by `admin rebuild-metadata` |
 | 2002 | Warning | `Denied {Count} batch items from unknown client {Remote}` | add or fix a client rule |
 | 2003 | Information | `KMIP {Operation} by {Principal} failed: {Reason}` | client-side error |
@@ -341,6 +344,22 @@ file of each project.
 | 1505 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} w... | Transit key cache entry evicted (oldest first) |
 | 1506 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} w... | Transit key cache entry removed |
 | 1507 | Debug | Transit key cache cleared: {Count} entries zeroed | Transit key cache cleared on dispose |
+| 1520 | Debug | Transit {Operation} by {Principal}: mount {Mount} in namespace {Na... | Transit operation started (mount, namespace, key, backends) |
+| 1521 | Debug | Transit {Operation} by {Principal} on mount {Mount}, key {Key} refu... | Transit operation refused; error code and reason |
+| 1522 | Debug | Transit {Operation} by {Principal} refused: permission-missing {Mi... | Transit refusal: missing permission |
+| 1523 | Debug | Transit {Operation} by {Principal} refused: the client is bound to... | Transit refusal: mount of another namespace |
+| 1524 | Debug | Transit {Operation} {Mount}/{Key}: key-not-found | Transit key not found |
+| 1525 | Debug | Transit create {Mount}/{Key}: the key exists (latest version {Vers... | Transit create of an existing key; left unchanged |
+| 1526 | Debug | Transit {Operation} {Mount}/{Key}: version {Version} stored as mat... | Transit key version stored (record id, material length) |
+| 1527 | Debug | Transit {Operation} {Mount}/{Key} refused: unsupported-field {Field} | Transit refusal: a setting the gateway does not implement |
+| 1528 | Debug | Transit rotate {Mount}/{Key} refused: too-many-versions ({Versions... | Transit refusal: version cap reached |
+| 1529 | Debug | Transit config {Mount}/{Key} refused: {Reason} ({Field} {Value}; l... | Transit config refused: negative, above-latest, below-min-decryption |
+| 1530 | Debug | Transit list {Mount}: {Count} keys | Transit list result count |
+| 1531 | Debug | Transit config {Mount}/{Key}: nothing changed | Transit config without changes |
+| 1532 | Debug | Transit {Mount}: material record {RecordId} purged ({Reason}) | Transit record of a lost race purged |
+| 1540 | Trace | Transit {Mount}/{Key}: live generation {Generation}, latest versio... | Transit key document loaded |
+| 1541 | Trace | Transit {Mount}/{Key}: no live key ({Generations} earlier generati... | Transit key document absent |
+| 1542 | Trace | Transit {Operation} {Mount}/{Key}: lost a compare-and-swap to a co... | Transit compare-and-swap retry |
 
 #### KMIP
 

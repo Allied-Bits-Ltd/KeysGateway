@@ -2,6 +2,7 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 using KeysGateway.Storage;
 
 using Microsoft.Extensions.Logging.Abstractions;
@@ -45,8 +46,16 @@ internal sealed class ServiceFixture : IDisposable
 
     public GatewayPrincipal Client { get; }
 
+    /// <summary>Gets a Transit mount in the fixture's namespace.</summary>
+    public TransitMount TransitMount => new("transit", Namespace);
+
     /// <summary>A second service instance sharing the same stores (simulates another gateway instance).</summary>
     public ManagedObjectService NewService() => new(Registry, Clock, NullLogger<ManagedObjectService>.Instance);
+
+    /// <summary>A Transit service over the fixture's stores; the caller disposes it.</summary>
+    /// <param name="cache">The optional key cache.</param>
+    /// <returns>The service.</returns>
+    public TransitService NewTransit(TransitKeyCache? cache = null) => new(Registry, Clock, NullLogger<TransitService>.Instance, cache);
 
     public static RegisterRequest AesKey(string? name, byte fill = 0x5A, int bytes = 32) => new()
     {
