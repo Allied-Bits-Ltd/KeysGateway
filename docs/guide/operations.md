@@ -333,6 +333,14 @@ file of each project.
 | 1400 | Debug | Rate limit: refused {Permits} permits for {Principal} over {Protoco... | Rate limit refused (principal or remote host, protocol, bucket) |
 | 1401 | Debug | Rate limit: refused {Permits} permits for {Principal} over {Protoco... | Rate limit refused: more permits than the burst |
 | 1402 | Trace | Rate limit: {Permits} permits granted to {Principal} over {Protocol} | Rate limit permit granted |
+| 1500 | Trace | Transit key cache hit: record {RecordId} in {Namespace} | Transit key cache hit |
+| 1501 | Trace | Transit key cache miss: record {RecordId} in {Namespace} | Transit key cache miss |
+| 1502 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} e... | Transit key cache entry expired |
+| 1503 | Trace | Transit key cache: stored record {RecordId} in {Namespace} for {Ttl... | Transit key cache entry stored, with its lifetime |
+| 1504 | Debug | Transit key cache at its capacity of {Capacity} entries: {Expired} ... | Transit key cache at capacity: expired and evicted counts |
+| 1505 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} w... | Transit key cache entry evicted (oldest first) |
+| 1506 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} w... | Transit key cache entry removed |
+| 1507 | Debug | Transit key cache cleared: {Count} entries zeroed | Transit key cache cleared on dispose |
 
 #### KMIP
 

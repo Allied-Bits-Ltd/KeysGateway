@@ -83,6 +83,8 @@
   "DocumentIndexRequired": "Der Dokumentindex ist erforderlich.",
   "IndexFieldsNull": "Indexfelder und -werte dürfen nicht null sein.",
   "PlaintextCacheTtlOutOfRange": "Die TTL des Klartext-Caches muss größer als 0 und höchstens 300 Sekunden sein.",
+  "TransitKeyCacheTtlOutOfRange": "Die TTL des Transit-Schlüssel-Caches muss zwischen 0 und 24 Stunden liegen.",
+  "TransitKeyCacheCapacityOutOfRange": "Die Kapazität des Transit-Schlüssel-Caches muss zwischen 0 und 1.000.000 Einträgen liegen.",
   "HealthNoRootKeyYet": "noch kein Root-Schlüssel (wird bei der ersten Verwendung erzeugt)",
   "HealthRootKeyUnwrapped": "Root-Schlüssel entpackt",
   "HealthMetadataUnavailable": "der Metadatenspeicher ist nicht verfügbar",
@@ -256,5 +258,13 @@
   "LogRateLimitRefused": "Ratenlimit: {Permits} Einheiten für {Principal} über {Protocol} abgelehnt (Bucket {Bucket}; {Rate} pro Sekunde, Burst {Burst})",
   "LogRateLimitOverBurst": "Ratenlimit: {Permits} Einheiten für {Principal} über {Protocol} abgelehnt: mehr als der Burst von {Burst}",
   "LogRateLimitPermitted": "Ratenlimit: {Permits} Einheiten für {Principal} über {Protocol} gewährt",
+  "LogTransitKeyCacheHit": "Treffer im Transit-Schlüssel-Cache: Datensatz {RecordId} in {Namespace}",
+  "LogTransitKeyCacheMiss": "Fehltreffer im Transit-Schlüssel-Cache: Datensatz {RecordId} in {Namespace}",
+  "LogTransitKeyCacheExpired": "Transit-Schlüssel-Cache: Der Eintrag für Datensatz {RecordId} in {Namespace} ist abgelaufen und wurde mit Nullen überschrieben",
+  "LogTransitKeyCacheStored": "Transit-Schlüssel-Cache: Datensatz {RecordId} in {Namespace} für {TtlSeconds} s gespeichert",
+  "LogTransitKeyCacheFull": "Transit-Schlüssel-Cache hat seine Kapazität von {Capacity} Einträgen erreicht: {Expired} abgelaufene Einträge entfernt, {Evicted} gültige Einträge verdrängt",
+  "LogTransitKeyCacheEvicted": "Transit-Schlüssel-Cache: Der Eintrag für Datensatz {RecordId} in {Namespace} wurde verdrängt und mit Nullen überschrieben",
+  "LogTransitKeyCacheRemoved": "Transit-Schlüssel-Cache: Der Eintrag für Datensatz {RecordId} in {Namespace} wurde entfernt und mit Nullen überschrieben",
+  "LogTransitKeyCacheCleared": "Transit-Schlüssel-Cache geleert: {Count} Einträge mit Nullen überschrieben",
   "LogRequestAudit": "audit protocol={Protocol} principal={Principal} remote={Remote} namespace={Namespace} operation={Operation} target={Target} outcome={Outcome} detail={Detail}"
 }
