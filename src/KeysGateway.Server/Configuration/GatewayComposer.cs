@@ -89,6 +89,16 @@ internal static class GatewayComposer
                 errors.Add(ServerMessages.ConfigInvalidPlaintextTtl.Filled(nameof(config.Cache), nameof(config.Cache.PlaintextTtl)));
             }
 
+            if (config.Cache.TransitKeyTtl < TimeSpan.Zero || config.Cache.TransitKeyTtl > TransitKeyCache.MaxTtl)
+            {
+                errors.Add(ServerMessages.ConfigInvalidTransitKeyTtl.Filled(nameof(config.Cache), nameof(config.Cache.TransitKeyTtl)));
+            }
+
+            if (config.Cache.TransitKeyCapacity < 0 || config.Cache.TransitKeyCapacity > TransitKeyCache.MaxCapacity)
+            {
+                errors.Add(ServerMessages.ConfigInvalidTransitKeyCapacity.Filled(nameof(config.Cache), nameof(config.Cache.TransitKeyCapacity)));
+            }
+
             if (config.ReconcileInterval < TimeSpan.FromSeconds(10) || config.ReconcileInterval > TimeSpan.FromDays(1))
             {
                 errors.Add(ServerMessages.ConfigInvalidReconcileInterval.Filled(nameof(config.ReconcileInterval)));
@@ -241,6 +251,16 @@ internal static class GatewayComposer
             disposables.Add(plaintextCache);
         }
 
+        TransitKeyCache? transitKeyCache = null;
+        if (config.Cache.TransitKeyTtl > TimeSpan.Zero && config.Cache.TransitKeyCapacity > 0)
+        {
+            transitKeyCache = new TransitKeyCache(config.Cache.TransitKeyTtl, TimeProvider.System, config.Cache.TransitKeyCapacity)
+            {
+                Logger = loggers.CreateLogger<TransitKeyCache>(),
+            };
+            disposables.Add(transitKeyCache);
+        }
+
         if (production)
         {
             // A new, empty database in Production usually means a volume that is not mounted or a mistyped path.
@@ -308,7 +328,7 @@ internal static class GatewayComposer
 
         logger.LogComposerBuilt(Stopwatch.GetElapsedTime(started).TotalMilliseconds, namespaces.Count, backups.Count, warnings.Count);
         Dictionary<string, IMaterialStore> materialStores = backends.ToDictionary(b => b.Key, b => b.Value.Store, StringComparer.Ordinal);
-        return new GatewayRuntime(new NamespaceRegistry(namespaces), kmip, vault, vaultCert, disposables, warnings, backups, metadataStores, materialStores, rateLimiter, plaintextCache);
+        return new GatewayRuntime(new NamespaceRegistry(namespaces), kmip, vault, vaultCert, disposables, warnings, backups, metadataStores, materialStores, rateLimiter, plaintextCache, transitKeyCache);
     }
 
     /// <summary>
@@ -754,11 +774,8 @@ internal static class GatewayComposer
                 continue;
             }
 
-            // A KV mount and a Transit mount of one namespace may not share a path.
-            bool pathTaken = transit
-                ? options.Mounts.Any(k => k.Namespace == ns && k.Path == path)
-                : options.TransitMounts.Any(k => k.Namespace == ns && k.Path == path);
-            if (pathTaken)
+            // No two mounts of one namespace may share a path, whatever their types.
+            if (options.Mounts.Any(k => k.Namespace == ns && k.Path == path) || options.TransitMounts.Any(k => k.Namespace == ns && k.Path == path))
             {
                 errors.Add(ServerMessages.ConfigDuplicateMountPath.Filled(mountSetting, ns.Value));
                 continue;

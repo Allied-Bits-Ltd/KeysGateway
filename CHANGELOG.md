@@ -14,6 +14,9 @@ has no matching heading and uses that section as the release notes.
 
 - Vault-compatible API: `Vault:Mounts` entries take a `Type` (`Kv`, the default, or `Transit`) and a `Description`;
   `sys/mounts` lists Transit mounts with the type `transit`.
+- Vault-compatible API: `Cache:TransitKeyTtl` (default 15 minutes, 0 to 24 hours) and `Cache:TransitKeyCapacity`
+  (default 10,000, 0 to 1,000,000) set the cache of unwrapped Transit key versions. Two mounts of one namespace may
+  not share a path, whatever their types.
 - Vault-compatible API: `auth/token/renew-self` answers like `lookup-self` (the tokens are configured, so there is
   nothing to renew).
 

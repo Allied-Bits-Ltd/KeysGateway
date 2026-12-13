@@ -104,7 +104,7 @@ internal static class EffectiveConfigurationLog
         }
 
         logger.LogEffectiveHealth(Flag(config.Health.Enabled), Text(config.Health.Url), Duration(config.Health.Interval));
-        logger.LogEffectiveLimits(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst, Duration(config.Cache.PlaintextTtl), Duration(config.ReconcileInterval));
+        logger.LogEffectiveLimits(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst, Duration(config.Cache.PlaintextTtl), Duration(config.Cache.TransitKeyTtl), config.Cache.TransitKeyCapacity, Duration(config.ReconcileInterval));
         logger.LogEffectiveLocalization(Text(config.Localization.Culture), Flag(config.Localization.LocalizeProtocolMessages));
     }
 

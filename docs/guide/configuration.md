@@ -518,7 +518,7 @@ valid base64."
 | `CasRequired` | boolean | `false` | Whether every write must carry the check-and-set parameter. |
 
 `WritePolicy`, `MaxVersions` and `CasRequired` belong to KV mounts; setting one on a `Transit` mount is a configuration
-error. A KV mount and a Transit mount of the same namespace cannot have the same path. A token's `Mounts` list may name
+error. No two mounts of a namespace can have the same path, whatever their types. A token's `Mounts` list may name
 mounts of either type; an empty list covers every mount of the token's namespace, of both types.
 
 Mounts resolve by longest prefix, so a client can name a deeper mount path, such as the `tde/data/global-key` form in
@@ -527,7 +527,7 @@ the pg_tde documentation, and still reach the `tde` mount.
 Validation messages: "Vault:Mounts:<path>: invalid mount path." (empty, starting with `sys` or `auth`, or containing an
 empty, `.` or `..` segment), "unknown namespace '...'.", "unknown write policy '...'.", "unknown mount type '...'; use Kv or Transit.",
 "Vault:Mounts:<path>:<setting>: ... is a setting of KV mounts and must not be set on a Transit mount.", "another mount
-of the namespace '...' already uses this path; a KV mount and a Transit mount cannot share a path."
+of the namespace '...' already uses this path; two mounts of a namespace cannot share a path."
 
 Reload: no.
 
@@ -604,10 +604,13 @@ Reload: no.
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `PlaintextTtl` | time span | `00:00:00` | How long decrypted material stays in memory: 0 (off) to 5 minutes. It absorbs bursts and short KEK outages, at the cost of plaintext keys held in process memory for that long. |
+| `TransitKeyTtl` | time span | `00:15:00` | How long an unwrapped Transit key version stays in memory: 0 (off) to 24 hours. The key document is still read fresh for every request, so a rotation or a raised `min_decryption_version` applies at once, also with a warm cache. |
+| `TransitKeyCapacity` | integer | `10000` | The most Transit key versions held in memory: 0 (off) to 1,000,000. When the cache is full, expired entries go first, then the oldest. |
 
 When the cache is on, the server logs a warning at start-up. Metadata is still read fresh for every request, and
 Destroy evicts the object at once on the instance that destroyed it. Validation: "Cache: PlaintextTtl must be from 0
-(off) to 5 minutes."
+(off) to 5 minutes." The Transit settings are validated the same way: "Cache: TransitKeyTtl must be from 0 (off) to 24
+hours." and "Cache: TransitKeyCapacity must be from 0 (off) to 1,000,000."
 
 The ciphertext cache of each material store is set separately with `Backends:<name>:Store:CacheCapacity`.
 
