@@ -283,11 +283,13 @@ sampler_pid=$!
 # ------------------------------------------------------------------------------------------------ 1. install
 
 section "1. install.sh --silent --config --pepper-file"
-run_cmd S bash "$n/install.sh" --silent --config "$work/appsettings.json" --pepper-file "$work/pepper"
+run_cmd S bash "$n/install.sh" --silent --license internal --config "$work/appsettings.json" --pepper-file "$work/pepper"
 expect_rc "1: install.sh installed and started the service" 0
 check "1: the unit is active" test "$(state)" = active
 check "1: the unit is enabled" test "$(systemctl is-enabled "$unit" 2> /dev/null)" = enabled
 check "1: the user guide is installed to /usr/share/doc/keysgateway/guide" test -f /usr/share/doc/keysgateway/guide/installation.md
+check "1: the license texts are installed to /usr/share/doc/keysgateway" bash -c "cd /usr/share/doc/keysgateway && test -s LICENSE.md && test -s LICENSE-Commercial-Internal-Server.md && test -s LICENSE-Commercial-Public-Server.md"
+check "1: the log of install.sh records the license type" sudo -n grep -q "License type: internal (given with --license" "$install_log"
 check "1: install.sh names the user guide and its online copy" grep -q '/usr/share/doc/keysgateway/guide/README.md.*https://github.com/.*/docs/guide' <<< "$out"
 show=$(systemctl show "$unit" -p Type -p User -p NoNewPrivileges -p ProtectSystem -p ProtectHome -p PrivateTmp \
     -p CapabilityBoundingSet -p RestrictAddressFamilies -p LockPersonality -p ProtectKernelTunables \
@@ -460,7 +462,7 @@ pepper_sha=$(sha "$pepper_target")
 devenv_sha=$(sha "$devenv")
 version_before=$(installed_version)
 pid_before=$(main_pid)
-run_cmd S bash "$n1/install.sh" --silent
+run_cmd S bash "$n1/install.sh" --silent --license internal
 expect_rc "7: install.sh (N+1) upgraded" 0
 check "7: the version changed ($version_before -> $(installed_version))" test "$(installed_version)" != "$version_before" -a -n "$(installed_version)"
 check "7: the configuration is unchanged" test "$(sha "$config")" = "$config_sha"

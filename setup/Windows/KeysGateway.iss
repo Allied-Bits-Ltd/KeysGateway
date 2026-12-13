@@ -1,11 +1,11 @@
-﻿; KeysGateway Windows installer (Inno Setup 6.3 or later).
+; KeysGateway Windows installer (Inno Setup 6.3 or later).
 ; Compiled by setup/Windows/make-setup-windows.ps1, which defines the values below; see setup/README.md.
 ; All user-visible texts are in setup/Localization/SetupMessages*.arb (Win* and Common* keys).
 ; Service, permission and configuration steps are in kg-setup.ps1 (Windows PowerShell 5.1), installed to {app}\setup;
 ; setup and the uninstaller always run a copy of it from their own temporary folder.
 
 #ifndef AppVersion
-  #error Define AppVersion, NumericVersion, InnoArch, StageDir, OutputDir, OutputBaseFilename, LicenseFile, LanguagesFile and GuideUrl (make-setup-windows.ps1 does).
+  #error Define AppVersion, NumericVersion, InnoArch, StageDir, OutputDir, OutputBaseFilename, LicenseDir, LanguagesFile, GuideUrl and RepositoryUrl (make-setup-windows.ps1 does).
 #endif
 
 ; The AppId identifies the product for upgrades and is shared by both architectures. It must never change.
@@ -29,7 +29,9 @@ VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={autopf}\KeysGateway
 DisableDirPage=auto
 DisableProgramGroupPage=yes
-LicenseFile={#LicenseFile}
+; The license page shows the license that the user chose on the "License type" page: the text of the selected type
+; replaces the one given here (see ShowChosenLicense). Without a LicenseFile Setup has no license page.
+LicenseFile={#LicenseDir}\noncommercial.txt
 PrivilegesRequired=admin
 ArchitecturesAllowed={#InnoArch}
 ArchitecturesInstallIn64BitMode={#InnoArch}
@@ -76,6 +78,8 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "build-manifest.env"; Flags
 Source: "kg-setup.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 ; The helper is also extracted to {tmp} to stop the service before files are replaced.
 Source: "kg-setup.ps1"; Flags: dontcopy
+; The four license texts (noncommercial, trial, internal, public); the one that was chosen is extracted and shown.
+Source: "{#LicenseDir}\*.txt"; Flags: dontcopy
 
 [Code]
 const
@@ -84,12 +88,18 @@ const
   BackendSqliteAws = 2;
   BackendSqliteAzure = 3;
   BackendDevelopment = 4;
+  LicenseNoncommercial = 0;
+  LicenseTrial = 1;
+  LicenseInternal = 2;
+  LicensePublic = 3;
   NotStartedExitCode = 10;   { installed, service not started: no or invalid configuration, or the start failed }
   ConfigureFailedExitCode = 11;   { files installed, but configuring failed (service, permissions, ...) }
 
 var
   IsUpdate: Boolean;
   PreviousVersion: String;
+  LicenseTypePage: TInputOptionWizardPage;
+  ShownLicense: Integer;
   DataDirPage: TInputDirWizardPage;
   EndpointsPage: TWizardPage;
   KmipCheck, VaultCheck, HealthCheck, FirewallCheck: TNewCheckBox;
@@ -173,6 +183,65 @@ end;
 function SetupLogFile: String;
 begin
   Result := LogDir + '\setup.log';
+end;
+
+{ ------------------------------------------------------------------ license type }
+
+{ The identifier of a license type: also the value of /LICENSE= and the name of its text (<id>.txt) }
+function LicenseTypeId(Index: Integer): String;
+begin
+  case Index of
+    LicenseNoncommercial: Result := 'noncommercial';
+    LicenseTrial: Result := 'trial';
+    LicenseInternal: Result := 'internal';
+    LicensePublic: Result := 'public';
+  else
+    Result := '';
+  end;
+end;
+
+{ The index of a license type identifier, or -1 }
+function LicenseTypeIndex(const Id: String): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := LicenseNoncommercial to LicensePublic do
+    if CompareText(Id, LicenseTypeId(I)) = 0 then
+    begin
+      Result := I;
+      Exit;
+    end;
+end;
+
+{ The chosen license type, or -1 when none is chosen }
+function SelectedLicense: Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := LicenseNoncommercial to LicensePublic do
+    if LicenseTypePage.Values[I] then
+    begin
+      Result := I;
+      Exit;
+    end;
+end;
+
+{ Puts the text of the chosen license on the license page; a changed choice also withdraws an acceptance. }
+procedure ShowChosenLicense;
+var
+  Name: String;
+begin
+  if (SelectedLicense < 0) or (SelectedLicense = ShownLicense) then
+    Exit;
+  Name := LicenseTypeId(SelectedLicense) + '.txt';
+  ExtractTemporaryFile(Name);
+  WizardForm.LicenseMemo.Lines.LoadFromFile(AddBackslash(ExpandConstant('{tmp}')) + Name);
+  if ShownLicense >= 0 then
+    WizardForm.LicenseNotAcceptedRadio.Checked := True;
+  ShownLicense := SelectedLicense;
+  Log('The license page shows the text of the license type ' + LicenseTypeId(ShownLicense) + '.');
 end;
 
 { Quotes a path for a command line; a trailing backslash is doubled so that it does not escape the quote }
@@ -511,6 +580,7 @@ end;
 function InitializeSetup: Boolean;
 begin
   Result := True;
+  ShownLicense := -1;
   IsUpdate := RegQueryStringValue(HKLM64, '{#UninstallKey}', 'DisplayVersion', PreviousVersion);
   if IsUpdate then
     Log('KeysGateway ' + PreviousVersion + ' is installed; this is an upgrade or repair to {#AppVersion}; the configuration pages are skipped.')
@@ -525,10 +595,34 @@ begin
   Result := IsUpdate and FileExists(ExpandConstant('{app}\KeysGateway.Server.exe'));
 end;
 
+procedure CreateLicenseTypePage;
+var
+  I, Index: Integer;
+  Value: String;
+begin
+  { Before the license page: the question decides which license text it shows. }
+  LicenseTypePage := CreateInputOptionPage(wpWelcome, CustomMessage('WinLicenseTypePageTitle'), CustomMessage('WinLicenseTypePageDescription'),
+    CustomMessage('CommonLicenseTypePrompt'), True, False);
+  LicenseTypePage.Add(CustomMessage('CommonLicenseNoncommercial'));
+  LicenseTypePage.Add(CustomMessage('CommonLicenseTrial'));
+  LicenseTypePage.Add(CustomMessage('CommonLicenseInternal'));
+  LicenseTypePage.Add(CustomMessage('CommonLicensePublic'));
+  { No default: the choice is the user's. /LICENSE=<id> (silent or not) or the type of the installed version preselects. }
+  for I := LicenseNoncommercial to LicensePublic do
+    LicenseTypePage.Values[I] := False;
+  Value := GetSwitchValue('/LICENSE=');
+  if Value = '' then
+    Value := GetPreviousData('LicenseType', '');
+  Index := LicenseTypeIndex(Value);
+  if Index >= 0 then
+    LicenseTypePage.Values[Index] := True;
+end;
+
 procedure InitializeWizard;
 var
   Value: String;
 begin
+  CreateLicenseTypePage;
   DataDirPage := CreateInputDirPage(wpSelectDir, CustomMessage('WinDataDirectoryPageTitle'), CustomMessage('WinDataDirectoryPageDescription'),
     CustomMessage('WinDataDirectoryPageSubCaption'), False, '');
   DataDirPage.Add(CustomMessage('CommonDataDirectoryPrompt'));
@@ -559,6 +653,7 @@ var
   Firewall: String;
 begin
   SetPreviousData(PreviousDataKey, 'DataDir', DataDir);
+  SetPreviousData(PreviousDataKey, 'LicenseType', LicenseTypeId(SelectedLicense));
   if IsUpdate then
     Firewall := GetPreviousData('Firewall', '1')
   else if FirewallCheck.Checked then
@@ -702,7 +797,16 @@ var
   K, V, H: Integer;
 begin
   Result := True;
-  if CurPageID = DataDirPage.ID then
+  if CurPageID = LicenseTypePage.ID then
+  begin
+    { A silent installation has no one to ask: PrepareToInstall refuses it without a license type. }
+    if (SelectedLicense < 0) and not WizardSilent then
+    begin
+      MsgBox(CustomMessage('WinLicenseTypeRequired'), mbError, MB_OK);
+      Result := False;
+    end;
+  end
+  else if CurPageID = DataDirPage.ID then
     Result := CheckDataDir(DataDir)
   else if CurPageID = EndpointsPage.ID then
   begin
@@ -749,6 +853,8 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
   Result := MemoDirInfo + NewLine + NewLine + CustomMessage('CommonDataDirectoryPrompt') + ':' + NewLine + Space + DataDir;
+  if SelectedLicense >= 0 then
+    Result := Result + NewLine + NewLine + CustomMessage('CommonLicenseTypePrompt') + ':' + NewLine + Space + LicenseTypePage.CheckListBox.ItemCaption[SelectedLicense];
   if not IsUpdate then
     Result := Result + NewLine + NewLine + CustomMessage('CommonBackendPrompt') + ':' + NewLine + Space + BackendPage.CheckListBox.ItemCaption[SelectedBackend];
 end;
@@ -850,9 +956,27 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
-  Params: String;
+  Params, Value: String;
 begin
   Result := '';
+  { The license type: chosen on its page, or given with /LICENSE= in a silent installation (which has no page to ask on). }
+  if SelectedLicense < 0 then
+  begin
+    Value := GetSwitchValue('/LICENSE=');
+    if Value <> '' then
+    begin
+      Log('License type refused: invalid value ' + Value);
+      Result := Msg('WinLicenseTypeSwitchInvalid', [Value]);
+    end
+    else
+    begin
+      Log('License type refused: none given');
+      Result := Msg('WinLicenseTypeSwitchRequired', ['{#RepositoryUrl}']);
+    end;
+    Log(Result);
+    Exit;
+  end;
+  Log('License type: ' + LicenseTypeId(SelectedLicense) + ' (its terms were accepted).');
   { Before any file is copied: refuse planted folders (fresh installation), create or protect the installation,
     configuration, log and data folders, and stop the service. }
   ExtractTemporaryFile('kg-setup.ps1');
@@ -948,7 +1072,9 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if CurPageID = wpFinished then
+  if CurPageID = wpLicense then
+    ShowChosenLicense
+  else if CurPageID = wpFinished then
   begin
     if ResultText <> '' then
       WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + ResultText;

@@ -57,7 +57,8 @@ want it, and delete it to remove the application.
 | `run.cmd` (Windows) or `run.sh` (Linux) | starts the server with `--contentRoot <package folder>/config`, from any directory; the server's exit code is passed through |
 | `data/`, `logs/` | empty folders. The server does not create the data folder; it creates a missing log folder ([`Logging:File`](configuration.md#loggingfile)) |
 | `docs/` | this user guide, for the version of the package (start with `docs/README.md`) |
-| `README.txt`, `build-manifest.json`, `LICENSE.md`, `THIRD-PARTY-NOTICES.md` | the short instructions with a link to the guide online, the build identity and the license terms |
+| `README.txt`, `build-manifest.json`, `THIRD-PARTY-NOTICES.md` | the short instructions with a link to the guide online, the build identity and the third-party notices |
+| `LICENSE.md`, `LICENSE-Commercial-Internal-Server.md`, `LICENSE-Commercial-Public-Server.md` | the license terms: the PolyForm Noncommercial and Free Trial licenses, and the commercial Internal Server and Public Server licenses (see [The license](#the-license)) |
 
 Steps:
 
@@ -126,6 +127,24 @@ Application log under the Event Log source `KeysGateway`. The file's size limit,
 format are set in [`Logging:File`](configuration.md#loggingfile); the source and its level filter in
 [`Logging:EventLog`](configuration.md#loggingeventlog).
 
+### The license
+
+Before it copies anything, the installer asks which license applies to your use of KeysGateway, then shows the text
+of that license and asks you to accept it:
+
+| Choice | The license shown |
+|---|---|
+| Noncommercial use | PolyForm Noncommercial License 1.0.0 |
+| Commercial evaluation, a free trial of less than 32 days | PolyForm Free Trial License 1.0.0 |
+| I have purchased an Internal Server license | KeysGateway Internal Server License Agreement |
+| I have purchased a Public Server license | KeysGateway Public Server License Agreement |
+
+There is no default choice. The question is asked on an upgrade or repair too, with the choice of the installed
+version selected. The choice is recorded in the installer's log and kept for the next upgrade. All the texts are
+installed to the program folder (`LICENSE.md` holds the two PolyForm licenses, `LICENSE-Commercial-Internal-Server.md`
+and `LICENSE-Commercial-Public-Server.md` the commercial ones). Choosing the license that applies to you is your
+responsibility.
+
 ### The pages
 
 On a first installation, the installer asks, after the usual folder page:
@@ -165,7 +184,7 @@ The token pepper is never given this way: it is a file.
 
 ```text
 KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=de /LOG=C:\Temp\setup-inno.log ^
-  /DIR="D:\Apps\KeysGateway" /DATADIR="D:\KeysGatewayData" /CONFIG=C:\Temp\appsettings.json /PEPPERFILE=C:\Temp\token-pepper
+  /LICENSE=internal /DIR="D:\Apps\KeysGateway" /DATADIR="D:\KeysGatewayData" /CONFIG=C:\Temp\appsettings.json /PEPPERFILE=C:\Temp\token-pepper
 ```
 
 | Switch | Meaning |
@@ -173,6 +192,7 @@ KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /
 | `/VERYSILENT`, `/SUPPRESSMSGBOXES`, `/NORESTART` | Inno Setup's: no windows, no message boxes, no restart |
 | `/LANG=<code>` | the language of the installer (`en` or `de`); see [Localization](localization.md#installer-translations) |
 | `/LOG=<file>` | Inno Setup's own log |
+| `/LICENSE=<type>` | the license that applies to your use: `noncommercial`, `trial`, `internal` or `public` (the choices of [The license](#the-license)). A silent installation needs it, and giving it means that you accept the terms of that license. An upgrade without it keeps the type of the installed version |
 | `/DIR=<folder>` | the program folder. On a first installation it must not exist, be empty, or hold an earlier installation (`KeysGateway.Server.exe`); see [Folder safety](#folder-safety) |
 | `/DATADIR=<folder>` | the data folder (default `C:\ProgramData\KeysGateway\data`) |
 | `/CONFIG=<file>` | an `appsettings.json` to install |
@@ -180,6 +200,8 @@ KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /
 | `/NOFIREWALL` | do not create the firewall rule |
 | `/NOSTART` | do not start the service |
 | `/PURGECONFIG` | at uninstall: also delete the configuration and logs |
+
+The license texts are in the XCOPY package and on GitHub (`LICENSE.md` and the two `LICENSE-Commercial-*.md` files in the repository's root).
 
 `/CONFIG` and `/PEPPERFILE` are copied only when the configuration folder has no `appsettings.json` or `token-pepper`
 yet. A silent first installation without `/CONFIG` installs the programs, the pepper and the empty folders, and does
@@ -191,7 +213,7 @@ secrets off the command line: never put a pepper or key value in a switch.
 | Code | Meaning |
 |---|---|
 | 0 | success (with `/NOSTART` also when the service was not started on purpose) |
-| 1 to 8 | Inno Setup's own codes (see its documentation). 7 is also used when setup refuses a folder before it copies any file; see [Folder safety](#folder-safety) |
+| 1 to 8 | Inno Setup's own codes (see its documentation). 7 is also used when setup refuses a folder before it copies any file (see [Folder safety](#folder-safety)) and when a silent installation has no valid `/LICENSE=` |
 | 10 | installed, but the service was not started: no or invalid configuration, or the service did not start. See `setup.log` |
 | 11 | the files were installed, but configuring failed (service, permissions, Event Log source or firewall rule). See `setup.log`, then run setup again |
 
@@ -250,7 +272,7 @@ stops with exit code 1 when it is older than 248; the packages themselves do not
 | `/opt/keysgateway/` | the programs, owned by root |
 | `/usr/bin/keysgateway` | a wrapper for the command line (see below) |
 | `/usr/lib/systemd/system/keysgateway.service` | the unit |
-| `/usr/share/doc/keysgateway/` | license, notices, `appsettings.example.json`; this user guide in `guide/` |
+| `/usr/share/doc/keysgateway/` | the license texts, notices, `appsettings.example.json`; this user guide in `guide/` |
 | `/etc/keysgateway/` | the configuration (`root:keysgateway` 0750); `secrets/` (root 0700); `certs/` (`root:keysgateway` 0750) |
 | `/var/lib/keysgateway/` | the data (`keysgateway` 0700) |
 
@@ -280,19 +302,20 @@ sudo ./install.sh
 ```
 
 ```text
-./install.sh [--silent] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+./install.sh [--silent] [--license <type>] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--silent` | ask no questions |
+| `--silent` | ask no questions (needs `--license`) |
+| `--license <type>` | the license that applies to your use: `noncommercial`, `trial`, `internal` or `public`. Without it the script asks, shows the text of the license (`licenses/<type>.txt` in the bundle) and asks you to accept it. With it, no question is asked, and giving it means that you accept the terms of that license. `--silent` and `--upgrade` need it. The choices are those of [The license](#the-license) |
 | `--lang <ll[_CC]>` | the language of the messages (default: `LC_ALL`, `LC_MESSAGES` or `LANG`; a missing translation is shown in English) |
 | `--data-dir <dir>` | the data directory (first installation only) |
 | `--config <file>` | an `appsettings.json` to install instead of asking questions (first installation only) |
 | `--pepper-file <file>` | a token pepper file to copy (root 0600) instead of creating one |
 | `--no-start` | enable the service but do not start it |
 | `--no-deps` | do not let the package manager fetch dependencies; a missing one is named |
-| `--upgrade` | refuse to run when KeysGateway is not installed; never ask questions |
+| `--upgrade` | refuse to run when KeysGateway is not installed; never ask questions (needs `--license`) |
 
 The script needs bash 4 or later, root, apt with dpkg (Debian, Ubuntu) or dnf or yum with rpm (RHEL and derivatives). It checks the package
 against `SHA256SUMS`, installs it with the package manager, and then:
@@ -322,7 +345,7 @@ the installation).
 |---|---|
 | 0 | installed, and the service started (or kept its state on an upgrade, or `--no-start`) |
 | 1 | failure: not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, ... |
-| 2 | usage error (also: questions without a terminal and without `--silent`) |
+| 2 | usage error (also: questions without a terminal and without `--silent`, and `--silent` or `--upgrade` without `--license`) |
 | 10 | installed, but the service was not started: no or invalid configuration, or the service did not start or stopped again |
 
 Commands and outcomes (never secret values) are appended to `/var/log/keysgateway-install.log` (root 0600). Problems of

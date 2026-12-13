@@ -136,7 +136,7 @@ foreach ($rid in $rids) {
     }
     Check "$rid no appsettings.json (or other appsettings except the example)" (
         @($files | Where-Object { (& $leaf $_) -like 'appsettings*.json' -and $_.Name -ne "$root/config/appsettings.example.json" }).Count -eq 0)
-    $required = @('config/appsettings.example.json', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'README.txt', 'build-manifest.json', 'KeysGateway.Server.dll',
+    $required = @('config/appsettings.example.json', 'LICENSE.md', 'LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md', 'THIRD-PARTY-NOTICES.md', 'README.txt', 'build-manifest.json', 'KeysGateway.Server.dll',
         'docs/README.md', 'docs/installation.md', 'docs/configuration.md') +
         $(if ($windows) { @('run.cmd', 'KeysGateway.Server.exe') } else { @('run.sh', 'KeysGateway.Server') })
     foreach ($r in $required) { Check "$rid contains $r" (@($files | Where-Object { $_.Name -eq "$root/$r" }).Count -eq 1) }
@@ -160,6 +160,11 @@ foreach ($rid in $rids) {
         Check "$rid manifest file count" ($manifest.fileCount -eq @(Get-ChildItem -LiteralPath (Join-Path $temp $root) -Recurse -File | Where-Object { $_.Name -ne 'build-manifest.json' }).Count)
         $readme = [System.IO.File]::ReadAllText((Join-Path $temp $root 'README.txt'))
         Check "$rid README.txt names the online guide of this version" ($readme.Contains((Get-KgGuideUrl -Version $version)) -and -not $readme.Contains('@GUIDE_URL@'))
+        foreach ($license in 'LICENSE.md', 'LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md') {
+            Check "$rid $license is the repository's text, and README.txt names it" (
+                (Get-FileHash -LiteralPath (Join-Path $temp $root $license)).Hash -eq (Get-FileHash -LiteralPath (Join-Path $repo $license)).Hash -and
+                $readme.Contains($license))
+        }
         $guide = @(Get-ChildItem -LiteralPath (Join-Path $temp $root 'docs') -File -Filter '*.md')
         Check "$rid docs/ holds every page of the user guide" ($guide.Count -eq @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs' 'guide') -File -Filter '*.md').Count)
         Check "$rid the guide has no links that leave it" (@($guide | Where-Object { [System.IO.File]::ReadAllText($_.FullName).Contains('](../') }).Count -eq 0)

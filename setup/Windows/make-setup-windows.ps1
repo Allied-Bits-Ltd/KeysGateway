@@ -5,7 +5,7 @@
 .DESCRIPTION
     Called by setup/build.ps1 for -Packages windows. For each Windows runtime identifier the stage
     (<StageRoot>/<rid>) is compiled with KeysGateway.iss. The translations are generated from
-    setup/Localization/SetupMessages*.arb, and the license page text from LICENSE.md, into
+    setup/Localization/SetupMessages*.arb, and the four license texts (LICENSE.md and the two commercial licenses), into
     <ArtifactsDir>/obj/windows-setup (nothing generated is committed).
     When the stage was signed (build-manifest.json "signed": true), Inno Setup signs setup.exe and the uninstaller with
     setup/sign.ps1 -Require; an unsigned stage gives an unsigned installer.
@@ -24,22 +24,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function ConvertTo-LicenseText([string] $Markdown) {
-    <# Plain text for Inno Setup's license page: headings, emphasis, code marks and link brackets removed. #>
-    $lines = foreach ($line in ($Markdown -split "`r?`n")) {
-        $text = $line
-        if ($text -match '^\s*-{3,}\s*$') { $text = '-' * 72 }
-        $text = $text -replace '^#{1,6}\s+', ''
-        $text = $text -replace '\*\*([^*]+)\*\*', '$1'
-        $text = $text -replace '(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])', '$1'
-        $text = $text -replace '`([^`]+)`', '$1'
-        $text = $text -replace '<(https?://[^>]+)>', '$1'
-        $text = $text -replace '\[([^\]]+)\]\((https?://[^)]+)\)', '$1 ($2)'
-        $text
-    }
-    return ($lines -join "`r`n").TrimEnd() + "`r`n"
-}
-
 try {
     Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..' 'Localization' 'SetupMessages.psm1') -Force
@@ -50,9 +34,9 @@ try {
     $work = Join-Path ([System.IO.Path]::GetFullPath($ArtifactsDir)) 'obj' 'windows-setup'
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $languages = Export-InnoMessages -OutDir (Join-Path $work 'localization')
-    $license = Join-Path $work 'License.txt'
-    $licenseText = ConvertTo-LicenseText ([System.IO.File]::ReadAllText((Join-Path $repo 'LICENSE.md')))
-    [System.IO.File]::WriteAllText($license, $licenseText, [System.Text.UTF8Encoding]::new($true))
+    # The four license texts of the license page (the page shows the one the user chose; see KeysGateway.iss).
+    $licenseDir = Join-Path $work 'licenses'
+    [void] (Export-KgLicenseTexts -Destination $licenseDir -Windows)
 
     $script = Join-Path $PSScriptRoot 'KeysGateway.iss'
     $numeric = ($Version -split '-')[0]
@@ -67,8 +51,8 @@ try {
         $baseName = "KeysGateway-$Version-$rid-setup"
         $arguments = @(
             "/DAppVersion=$Version", "/DNumericVersion=$numeric", "/DInnoArch=$innoArch", "/DStageDir=$stage",
-            "/DOutputDir=$packagesFull", "/DOutputBaseFilename=$baseName", "/DLicenseFile=$license", "/DLanguagesFile=$languages",
-            "/DGuideUrl=$(Get-KgGuideUrl -Version $Version)")
+            "/DOutputDir=$packagesFull", "/DOutputBaseFilename=$baseName", "/DLicenseDir=$licenseDir", "/DLanguagesFile=$languages",
+            "/DGuideUrl=$(Get-KgGuideUrl -Version $Version)", "/DRepositoryUrl=$(Get-KgRepositoryUrl)")
         if ($manifest.signed) {
             # $f is the quoted file name, $q a quote (Inno Setup's SignTool syntax).
             $pwsh = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source

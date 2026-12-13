@@ -70,7 +70,8 @@ expect_rc() {
     if [ "$rc" -eq "$2" ]; then pass "$1 (exit $rc)"; else fail "$1 (exit $rc, expected $2)" "$out"; fi
 }
 expect_output() {
-    if printf '%s' "$out" | grep -qF -- "$2"; then pass "$1"; else fail "$1 (no '$2' in the output)" "$out"; fi
+    # A here-string, not a pipe: with pipefail, grep -q ending early would fail the pipe (SIGPIPE) on a long output.
+    if grep -qF -- "$2" <<< "$out"; then pass "$1"; else fail "$1 (no '$2' in the output)" "$out"; fi
 }
 # run_script <command...>: runs it, keeps the output (stdout and stderr) in $out and the exit code in $rc.
 run_script() {
@@ -225,6 +226,20 @@ expect_rc "--upgrade without an installation" 1
 run_script bash "$n/install.sh" < /dev/null
 expect_rc "questions without a terminal" 2
 expect_output "questions without a terminal: the message names --silent" "--silent"
+run_script bash "$n/install.sh" --silent
+expect_rc "--silent without --license is a usage error" 2
+expect_output "--silent without --license: the message names --license" "--license"
+run_script bash "$n/install.sh" --silent --license bogus
+expect_rc "an unknown license type is a usage error" 2
+expect_output "an unknown license type: the message names the value" "'bogus' of --license is not valid"
+run_script bash "$n/install.sh" --license
+expect_rc "--license without its value is a usage error" 2
+check "the bundle has the four license texts" bash -c "cd '$n/licenses' && test -s noncommercial.txt && test -s trial.txt && test -s internal.txt && test -s public.txt"
+check "licenses/internal.txt is the Internal Server license" grep -q "Internal Server License Agreement" "$n/licenses/internal.txt"
+check "licenses/public.txt is the Public Server license" grep -q "Public Server License Agreement" "$n/licenses/public.txt"
+check "licenses/noncommercial.txt is the PolyForm Noncommercial License" grep -q "PolyForm Noncommercial License 1.0.0" "$n/licenses/noncommercial.txt"
+check "licenses/trial.txt is the PolyForm Free Trial License" grep -q "PolyForm Free Trial License 1.0.0" "$n/licenses/trial.txt"
+check "licenses/trial.txt does not hold the other PolyForm license" bash -c "! grep -q Noncommercial '$n/licenses/trial.txt'"
 run_script bash "$n/install.sh" --silent --data-dir /tmp/kgdata
 expect_rc "--data-dir below /tmp is refused" 1
 run_script bash "$n/install.sh" --silent --data-dir relative/dir
@@ -271,8 +286,9 @@ check "nothing was installed by the refused runs" not_installed
 # ------------------------------------------------------------------------------------------------ silent, no config
 
 section "silent first installation without --config"
-run_script bash "$n/install.sh" --silent
+run_script bash "$n/install.sh" --silent --license noncommercial
 expect_rc "installed, not started" 10
+check "the install log records the license type" grep -q "License type: noncommercial (given with --license" "$log"
 expect_output "the message says how to configure" "No configuration was installed"
 check "the package is installed" installed_version
 check "the service is enabled" test "$(enabled)" = enabled
@@ -290,7 +306,7 @@ clean_slate
 # ------------------------------------------------------------------------------------------------ silent with config
 
 section "silent first installation with --config (Development) and --pepper-file"
-run_script bash "$n/install.sh" --silent --config "$fixtures/dev.json" --pepper-file "$fixtures/pepper"
+run_script bash "$n/install.sh" --silent --license noncommercial --config "$fixtures/dev.json" --pepper-file "$fixtures/pepper"
 expect_rc "installed and started [container substitute]" 0
 expect_output "the development key warning is shown" "Evaluation only"
 check "the service is active [container substitute]" test "$(state)" = active
@@ -367,7 +383,7 @@ systemctl stop keysgateway
 systemctl disable keysgateway > /dev/null 2>&1
 config_sha=$(sha "$config")
 pepper_sha=$(sha "$pepper_file")
-run_script bash "$n1/install.sh" --silent --config "$fixtures/invalid.json"
+run_script bash "$n1/install.sh" --silent --license noncommercial --config "$fixtures/invalid.json"
 expect_rc "upgraded" 0
 expect_output "--config is ignored on an upgrade" "--config is ignored"
 expect_output "the service was left stopped" "left stopped"
@@ -388,7 +404,7 @@ check "the package is removed" not_installed
 check "the configuration is kept" test -f "$config"
 check "the pepper is kept" test -f "$pepper_file"
 check "the data is kept" bash -c "ls /var/lib/keysgateway/*.db"
-run_script bash "$n/install.sh" --silent
+run_script bash "$n/install.sh" --silent --license noncommercial
 expect_rc "reinstalled over the kept configuration and started [container substitute]" 0
 check "the service is active [container substitute]" test "$(state)" = active
 check "/health/live is 200 [container substitute]" wait_health
@@ -398,7 +414,7 @@ check "the configuration is unchanged" test "$(sha "$config")" = "$config_sha"
 
 section "upgrade N -> N+1 of a running service"
 pid_before=$(main_pid)
-run_script bash "$n1/install.sh" --silent --upgrade
+run_script bash "$n1/install.sh" --silent --license noncommercial --upgrade
 expect_rc "upgraded [container substitute]" 0
 check "the service is active after the upgrade [container substitute]" test "$(state)" = active
 check "the service was restarted (new process)" test "$(main_pid)" != "$pid_before"
@@ -409,20 +425,20 @@ check "the data is kept" bash -c "ls /var/lib/keysgateway/*.db"
 check "the service is enabled" test "$(enabled)" = enabled
 
 section "reinstall the same version (N+1), in German"
-run_script bash "$n1/install.sh" --silent --lang de
+run_script bash "$n1/install.sh" --silent --license noncommercial --lang de
 expect_rc "reinstalled [container substitute]" 0
 expect_output "German output with umlauts (UTF-8)" "Der KeysGateway-Dienst läuft."
 check "the service is active [container substitute]" test "$(state)" = active
-run_script env LANG=fr_FR.UTF-8 LC_ALL= LC_MESSAGES= bash "$n1/install.sh" --silent
+run_script env LANG=fr_FR.UTF-8 LC_ALL= LC_MESSAGES= bash "$n1/install.sh" --silent --license noncommercial
 expect_output "LANG=fr_FR.UTF-8: English output" "The KeysGateway service is running."
 expect_output "a reinstallation says so (not an upgrade from X to X)" "Reinstalling KeysGateway $v1-1..."
-run_script bash "$n1/install.sh" --silent --lang fr
+run_script bash "$n1/install.sh" --silent --license noncommercial --lang fr
 expect_output "--lang fr: the missing translation is reported" "There is no translation for 'fr'"
 secret_absent "the pepper (after the upgrades)" "$pepper"
 secret_absent "the development key (after the upgrades)" "$devkey"
 
 section "downgrade N+1 -> N is refused"
-run_script bash "$n/install.sh" --silent
+run_script bash "$n/install.sh" --silent --license noncommercial
 expect_rc "the older installer refuses" 1
 expect_output "the downgrade message" "Downgrading is not supported"
 check "N+1 is still installed" test "$(installed_version)" = "$v1-1"
@@ -443,7 +459,7 @@ clean_slate
 # ------------------------------------------------------------------------------------------------ invalid configuration
 
 section "invalid configuration"
-run_script bash "$n/install.sh" --silent --config "$fixtures/invalid.json" --pepper-file "$fixtures/pepper"
+run_script bash "$n/install.sh" --silent --license noncommercial --config "$fixtures/invalid.json" --pepper-file "$fixtures/pepper"
 expect_rc "installed, not started" 10
 expect_output "the message points to the log" "the configuration is invalid"
 check "the service is not running" test "$(state)" != active
@@ -455,7 +471,7 @@ clean_slate
 # ------------------------------------------------------------------------------------------------ data directory
 
 section "custom data directory"
-run_script bash "$n/install.sh" --silent --config "$fixtures/dev-srv.json" --pepper-file "$fixtures/pepper" --data-dir /srv/kgdata
+run_script bash "$n/install.sh" --silent --license noncommercial --config "$fixtures/dev-srv.json" --pepper-file "$fixtures/pepper" --data-dir /srv/kgdata
 expect_rc "installed and started with --data-dir [container substitute]" 0
 check "the data directory is keysgateway 0700" test "$(mode_owner /srv/kgdata)" = "700 keysgateway:keysgateway"
 check "the drop-in data-dir.conf allows writing to it" grep -qx 'ReadWritePaths=/srv/kgdata' "$dropins/data-dir.conf"
@@ -487,7 +503,7 @@ section "a stale data-directory drop-in from an earlier installation"
 printf '%s\n[Service]\n%s\n' "# Written by install.sh: the KeysGateway data directory /srv/kgold." "ReadWritePaths=/srv/kgold" > "$dropins/data-dir.conf"
 systemctl daemon-reload
 install -m 0644 "$fixtures/pepper" "$fixtures/pepper-readable"
-run_script bash "$n/install.sh" --silent --config "$fixtures/dev.json" --pepper-file "$fixtures/pepper-readable"
+run_script bash "$n/install.sh" --silent --license noncommercial --config "$fixtures/dev.json" --pepper-file "$fixtures/pepper-readable"
 expect_rc "installed and started with the default data directory [container substitute]" 0
 expect_output "the stale drop-in is reported as removed" "of an earlier installation with another data directory was removed"
 expect_output "a readable --pepper-file source gets a warning" "can be read by other users"
@@ -528,9 +544,16 @@ clean_slate
 # ------------------------------------------------------------------------------------------------ interactive
 
 section "interactive first installation (answers through a terminal)"
-answers=$(printf '%s\n' '' n y '' y '' 5 y y "$fixtures/server.pem" "$fixtures/server.key" y y y)
-run_script timeout 300 script -qec "bash $n/install.sh" /dev/null <<< "$answers"
+# The license text goes through $PAGER (cat here: a pager would wait for a key); declining installs nothing.
+run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh" /dev/null <<< "$(printf '%s\n' 3 n)"
+expect_rc "declining the license stops the installation" 1
+expect_output "the declined license was shown" "Internal Server License Agreement"
+expect_output "the declined license: the message says nothing was installed" "The license was not accepted"
+check "nothing was installed by the declined license" not_installed
+answers=$(printf '%s\n' 2 y '' n y '' y '' 5 y y "$fixtures/server.pem" "$fixtures/server.key" y y y)
+run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh" /dev/null <<< "$answers"
 expect_rc "installed and started from the answers [container substitute]" 0
+check "the install log records the accepted license type" grep -q "License type: trial (the user accepted its terms)" "$log"
 check "the service is active [container substitute]" test "$(state)" = active
 check "/health/live is 200 [container substitute]" wait_health
 check "the configuration has the development backend and no KMIP" bash -c "grep -q '\"Type\": \"Development\"' '$config' && grep -q '\"Enabled\": false' '$config'"
@@ -558,7 +581,7 @@ else
     # Only from the rpm database: rpm itself needs the library.
     rpm -e --nodeps --justdb openssl-libs > /dev/null 2>&1
 fi
-run_script bash "$n/install.sh" --silent --no-deps
+run_script bash "$n/install.sh" --silent --license noncommercial --no-deps
 expect_rc "the installation fails" 1
 if [ "$kind" = deb ]; then
     expect_output "the missing dependency is named" "Missing dependencies: libssl3t64 | libssl3 | libssl1.1"

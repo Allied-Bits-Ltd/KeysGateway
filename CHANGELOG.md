@@ -49,6 +49,12 @@ The first release.
 - Build documentation and the signing scripts: Authenticode for Windows files; detached OpenPGP signatures for the Linux
   packages and checksums, made with the KeysGateway release key, which is certified by the Allied Bits master key.
 - Guide pages on installation and on building the packages.
+- The installers ask which license applies to the use of KeysGateway: noncommercial use (PolyForm Noncommercial
+  License), commercial evaluation (PolyForm Free Trial License), or a purchased Internal Server or Public Server license.
+  The Windows installer and `install.sh` show the text of the chosen license and ask for its acceptance; a silent
+  installation names it with `/LICENSE=<type>` or `--license <type>`, which counts as accepting it, and refuses to run
+  without it. Every package contains the texts of the two commercial licenses (`LICENSE-Commercial-Internal-Server.md`
+  and `LICENSE-Commercial-Public-Server.md`) next to `LICENSE.md`.
 - Every package contains the user guide (`docs/` in the XCOPY package and the Windows program folder,
   `/usr/share/doc/keysgateway/guide` on Linux) and links to the guide of its version online: in `README.txt`, on the
   last page of the Windows installer and in its uninstall entry, in the package descriptions and in `install.sh`.

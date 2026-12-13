@@ -45,7 +45,9 @@ artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz
 artifacts/logs/             build logs
 ```
 
-The stage contains the binaries, `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, the user guide in
+The stage contains the binaries, `LICENSE.md` (the PolyForm Noncommercial and Free Trial licenses), the two commercial
+licenses `LICENSE-Commercial-Internal-Server.md` and `LICENSE-Commercial-Public-Server.md` (all three from the repository's
+root), `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, the user guide in
 `docs/` and `build-manifest.json` / `build-manifest.env` (version, runtime identifier, commit, dirty flag, signed flag,
 file count). The guide's links to files outside `docs/guide` become links to the repository at the release tag
 `v<version>`, which is also where `README.txt`, the installers and the package descriptions point for the guide online.
@@ -67,8 +69,13 @@ an installed one keeps the configuration and the data. The Linux `.tar.gz` store
 
 `KeysGateway-<version>-<rid>-setup.exe` (one per architecture: `x64os`, `arm64`) is compiled from
 `setup/Windows/KeysGateway.iss`. When `windows` is requested, `build.ps1` first finds `ISCC.exe` and checks that every
-translated language has its Inno Setup message file (`Test-InnoLanguageFiles`). The translations and the license text
-(converted from `LICENSE.md`) are generated into `artifacts/obj/windows-setup/`. When the stage was signed, Inno Setup
+translated language has its Inno Setup message file (`Test-InnoLanguageFiles`). The translations and the four license
+texts (`licenses/<type>.txt`: `noncommercial` and `trial`, cut out of `LICENSE.md` by `Export-KgLicenseTexts` with their
+copyright and required notice, and `internal` and `public`, converted from the two commercial license files) are
+generated into `artifacts/obj/windows-setup/`. The installer asks which license applies to the use (a custom page before
+the license page) and puts the text of the chosen one on the license page; `/LICENSE=<noncommercial|trial|internal|public>`
+chooses it in a silent installation, which refuses to run without it (exit code 7) unless an earlier installation
+recorded one (`Inno Setup CodeFile: LicenseType` in its uninstall entry). Giving it counts as accepting the license. When the stage was signed, Inno Setup
 signs `setup.exe` and the uninstaller through `setup/sign.ps1 -Require` (Sign Tool `kgsign`, defined on the ISCC command
 line); an unsigned stage gives an unsigned installer. The `AppId` in the script never changes (upgrade detection).
 
@@ -90,7 +97,7 @@ deletes the service and with it that key, while the data directory is kept: a la
 and cannot open the evaluation data. `kg-setup.ps1 -Action Remove` logs this (never the key) and returns the message
 `DevelopmentKeyRemoved`, which the uninstaller shows.
 
-Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /DIR=<folder> /DATADIR=<folder>
+Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /LICENSE=<type> /DIR=<folder> /DATADIR=<folder>
 /CONFIG=<appsettings.json> /PEPPERFILE=<file> /NOFIREWALL /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
 configuration folder only when it has no `appsettings.json` or `token-pepper` yet. A silent first installation without
 `/CONFIG` installs no configuration (`config\appsettings.example.json` shows the settings) and does not start the
@@ -145,7 +152,7 @@ it is older); the packages themselves do not, so installed directly on an older 
 | `/opt/keysgateway/` | the stage (binaries and `build-manifest.json`), root 0755/0644 |
 | `/usr/bin/keysgateway` | wrapper for the command line, see below |
 | `/usr/lib/systemd/system/keysgateway.service` | the unit (`Type=notify`, user `keysgateway`, pepper through `LoadCredential=`, hardening) |
-| `/usr/share/doc/keysgateway/` | `LICENSE.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, `copyright` (deb: `changelog.Debian.gz`), the user guide in `guide/` |
+| `/usr/share/doc/keysgateway/` | `LICENSE.md`, `LICENSE-Commercial-Internal-Server.md`, `LICENSE-Commercial-Public-Server.md`, `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, `copyright` (deb: `changelog.Debian.gz`), the user guide in `guide/` |
 | `/usr/share/keysgateway/messages/` | the installer messages (`<lang>.msg`) for `install.sh` |
 
 The maintainer scripts create the system user and group `keysgateway` and the directories `/etc/keysgateway`
@@ -203,7 +210,7 @@ root can write to (for example `sudo install -d -m 0700 /root/keysgateway-instal
 later, systemd):
 
 ```
-sudo ./install.sh [--silent] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+sudo ./install.sh [--silent] [--license <type>] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
 sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
 ```
 
@@ -212,8 +219,11 @@ supported: use the XCOPY package) and a machine type that matches the bundle; it
 `SHA256SUMS` and installs it with the package manager (`apt-get install ./<deb>` or `dnf install ./<rpm>`, so
 missing dependencies come from the configured repositories; `--no-deps` uses `dpkg -i` or `rpm -U` and names the
 missing packages when that fails; the same version again is a reinstallation; an older version than the installed
-one is refused, as downgrades are not supported). What happens next depends on
-`/etc/keysgateway/appsettings.json`:
+one is refused, as downgrades are not supported). Before that, the script asks which license applies to the use (a
+numbered choice of the same four licenses as the Windows installer), shows the text (`licenses/<type>.txt` of the bundle,
+through `$PAGER`, `less` or `more` on a terminal) and asks for its acceptance; `--license <noncommercial|trial|internal|public>`
+chooses it without a question and counts as accepting it, and `--silent` and `--upgrade` need it (exit code 2 without it).
+What happens next depends on `/etc/keysgateway/appsettings.json`:
 
 - It does not exist (a first installation): without `--silent` the script asks the questions of the Windows
   installer (data directory, endpoints and ports, key backend and its settings, the single-copy confirmation for the

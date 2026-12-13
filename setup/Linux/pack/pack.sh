@@ -36,7 +36,7 @@ fi
 pkg_version=$(printf '%s' "$version" | sed 's/-/~/')
 # The online user guide of this version (the release tag v<version>); the guide itself goes to /usr/share/doc.
 guide_url="https://github.com/Allied-Bits-Ltd/KeysGateway/tree/v$version/docs/guide"
-for f in KeysGateway.Server LICENSE.md THIRD-PARTY-NOTICES.md appsettings.example.json build-manifest.json docs/README.md; do
+for f in KeysGateway.Server LICENSE.md LICENSE-Commercial-Internal-Server.md LICENSE-Commercial-Public-Server.md THIRD-PARTY-NOTICES.md appsettings.example.json build-manifest.json docs/README.md; do
     [ -f "$stage/$f" ] || { echo "pack.sh: the stage lacks $f" >&2; exit 1; }
 done
 [ -f "$messages/en.msg" ] || { echo "pack.sh: $messages lacks en.msg" >&2; exit 1; }
@@ -55,7 +55,7 @@ cp -R "$stage/." "$tree/opt/keysgateway/"
 # The .env manifest is for installers that read the stage; documentation (the user guide included) and the example
 # go to /usr/share/doc.
 rm -f "$tree/opt/keysgateway/build-manifest.env"
-for f in LICENSE.md THIRD-PARTY-NOTICES.md appsettings.example.json; do
+for f in LICENSE.md LICENSE-Commercial-Internal-Server.md LICENSE-Commercial-Public-Server.md THIRD-PARTY-NOTICES.md appsettings.example.json; do
     mv "$tree/opt/keysgateway/$f" "$tree/usr/share/doc/keysgateway/$f"
 done
 mv "$tree/opt/keysgateway/docs" "$tree/usr/share/doc/keysgateway/guide"
@@ -68,8 +68,11 @@ Copyright (c) Allied Bits Ltd. All rights reserved.
 Source: https://github.com/Allied-Bits-Ltd/KeysGateway
 
 KeysGateway is source-available software, not open source. The license terms are in
-/usr/share/doc/keysgateway/LICENSE.md; the third-party components and their licenses
-are listed in /usr/share/doc/keysgateway/THIRD-PARTY-NOTICES.md.
+/usr/share/doc/keysgateway/LICENSE.md (PolyForm Noncommercial License and PolyForm Free
+Trial License), /usr/share/doc/keysgateway/LICENSE-Commercial-Internal-Server.md and
+/usr/share/doc/keysgateway/LICENSE-Commercial-Public-Server.md (the commercial licenses);
+the third-party components and their licenses are listed in
+/usr/share/doc/keysgateway/THIRD-PARTY-NOTICES.md.
 
 The user guide is in /usr/share/doc/keysgateway/guide; online:
 $guide_url

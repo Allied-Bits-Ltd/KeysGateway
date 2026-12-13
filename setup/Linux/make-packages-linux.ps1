@@ -179,7 +179,7 @@ function Copy-InstallerScripts([string] $Destination) {
 function New-InstallerBundle {
     <#
         Writes <PackagesDir>/keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz: install.sh, uninstall.sh, lib/,
-        messages/, the .deb and the .rpm of the architecture (with their signatures, if any) and SHA256SUMS over the
+        messages/, licenses/, the .deb and the .rpm of the architecture (with their signatures, if any) and SHA256SUMS over the
         packages. Returns the path.
     #>
     param([string] $Rid, [string] $PackageVersion, [string] $PackagesDir)
@@ -192,6 +192,8 @@ function New-InstallerBundle {
     $dir = Join-Path $parent $name
     Copy-InstallerScripts -Destination $dir
     [void] (Export-ShellMessages -OutDir $dir)
+    # The license texts that install.sh shows (licenses/<type>.txt): the packages are not installed yet when it asks.
+    [void] (Export-KgLicenseTexts -Destination (Join-Path $dir 'licenses'))
     $sums = [System.Text.StringBuilder]::new()
     foreach ($package in "keysgateway_$PackageVersion-1_$debArch.deb", "keysgateway-$PackageVersion-1.$rpmArch.rpm") {
         $source = Join-Path $PackagesDir $package

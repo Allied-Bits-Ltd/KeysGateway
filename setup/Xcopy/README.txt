@@ -52,4 +52,9 @@ The user guide is in the docs folder; start with docs/README.md (Installation, C
 Troubleshooting and more). The same guide for this version is online at
 @GUIDE_URL@
 
-LICENSE.md and THIRD-PARTY-NOTICES.md describe the terms; build-manifest.json identifies this build.
+The license terms depend on how you use KeysGateway:
+  LICENSE.md                             PolyForm Noncommercial License (noncommercial use) and PolyForm Free
+                                         Trial License (commercial evaluation for less than 32 days)
+  LICENSE-Commercial-Internal-Server.md  Internal Server license, once you have purchased it
+  LICENSE-Commercial-Public-Server.md    Public Server license, once you have purchased it
+THIRD-PARTY-NOTICES.md lists the third-party components; build-manifest.json identifies this build.

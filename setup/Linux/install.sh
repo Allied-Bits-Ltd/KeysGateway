@@ -1,10 +1,14 @@
 #!/bin/bash
 # install.sh: installs or upgrades KeysGateway from this bundle (the .deb or .rpm next to this script).
 #
-#   install.sh [--silent] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>]
-#              [--no-start] [--no-deps] [--upgrade]
+#   install.sh [--silent] [--license <type>] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>]
+#              [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
 #
 # Needs bash 4 or later, root, systemd, apt/dpkg or dnf/yum with rpm, and a machine that matches the bundled package.
+# First it asks which license applies to the use of KeysGateway (noncommercial use, commercial evaluation, a purchased
+# Internal Server license or a purchased Public Server license), shows the text of that license and asks for its
+# acceptance. --license <noncommercial|trial|internal|public> names the license instead and counts as accepting it;
+# --silent needs it (the texts are in licenses/ next to this script).
 # On a first installation (no /etc/keysgateway/appsettings.json yet) it asks the questions of the Windows installer and
 # writes the configuration with "config init" (or copies --config), installs the token pepper (--pepper-file, or a new
 # one from "pepper create"), validates the configuration and starts the service. An upgrade keeps the configuration,
@@ -36,6 +40,7 @@ readonly default_data_dir=/var/lib/keysgateway
 readonly dropin_dir=/etc/systemd/system/keysgateway.service.d
 readonly log_file=/var/log/keysgateway-install.log
 readonly unit=keysgateway.service
+readonly repository_url=https://github.com/Allied-Bits-Ltd/KeysGateway
 
 # ------------------------------------------------------------------------------------------------ output and log
 
@@ -97,6 +102,7 @@ usage_error() {
 original_args=("$@")
 silent=no
 language=
+license_type=
 data_dir=
 config_source=
 pepper_source=
@@ -132,13 +138,19 @@ while [ $# -gt 0 ]; do
         --no-deps) no_deps=yes ;;
         --upgrade) upgrade_only=yes ;;
         -h | --help) usage; exit 0 ;;
-        --lang | --data-dir | --config | --pepper-file)
+        --lang | --license | --data-dir | --config | --pepper-file)
             if [ $# -eq 0 ] || [ -z "$1" ]; then
                 problems+=("$(msg ShOptionNeedsValue Option="$option")")
                 continue
             fi
             case "$option" in
                 --lang) ;;
+                --license)
+                    case "$1" in
+                        noncommercial | trial | internal | public) license_type=$1 ;;
+                        *) problems+=("$(msg ShLicenseInvalid Value="$1")") ;;
+                    esac
+                    ;;
                 --data-dir) data_dir=$1 ;;
                 --config) config_source=$1 ;;
                 --pepper-file) pepper_source=$1 ;;
@@ -511,6 +523,70 @@ ask_file() {
     done
 }
 
+# The license types: the values of --license and the names of the texts in licenses/ next to this script.
+license_ids=(noncommercial trial internal public)
+license_messages=(CommonLicenseNoncommercial CommonLicenseTrial CommonLicenseInternal CommonLicensePublic)
+
+# show_license <file>: the text, through a pager when the output is a terminal ($PAGER, else less or more).
+show_license() {
+    local file=$1 pager=
+    if [ -t 1 ]; then
+        pager=${PAGER:-}
+        if [ -z "$pager" ] && command -v less > /dev/null 2>&1; then
+            pager='less'
+        elif [ -z "$pager" ] && command -v more > /dev/null 2>&1; then
+            pager='more'
+        fi
+    fi
+    if [ -n "$pager" ]; then
+        # shellcheck disable=SC2086 # $PAGER may carry options
+        $pager "$file" || true
+    else
+        cat "$file"
+    fi
+}
+
+# choose_license: which license applies to the use of KeysGateway, and its acceptance. --license names the license and
+# counts as accepting it (it is the only way in a silent run or with --upgrade, which have no one to ask). Otherwise the user chooses,
+# the text is shown, and the terms must be accepted. Sets license_type.
+choose_license() {
+    local choice i text
+    if [ -n "$license_type" ]; then
+        log "License type: $license_type (given with --license; its terms are accepted)."
+        return 0
+    fi
+    if [ "$silent" = yes ] || [ "$upgrade_only" = yes ]; then
+        warn ShLicenseRequired Directory="$here/licenses" Url="$repository_url"
+        exit 2
+    fi
+    if [ ! -t 0 ]; then
+        warn ShNeedsTerminal
+        exit 2
+    fi
+    echo
+    msg CommonLicenseTypePrompt
+    for i in "${!license_ids[@]}"; do
+        printf '  %d) %s\n' $((i + 1)) "$(msg "${license_messages[$i]}")"
+    done
+    while true; do
+        ask choice "$(msg ShBackendChoice)"
+        case "$choice" in
+            1 | 2 | 3 | 4) license_type=${license_ids[$((choice - 1))]}; break ;;
+        esac
+    done
+    text=$here/licenses/$license_type.txt
+    if [ ! -f "$text" ]; then
+        warn ShLicenseTextMissing Path="$text"
+        exit 1
+    fi
+    show_license "$text"
+    if ! ask_yes_no "$(msg ShLicenseAccept)" n; then
+        say ShLicenseDeclined
+        exit 1
+    fi
+    log "License type: $license_type (the user accepted its terms)."
+}
+
 backend=
 init_args=()
 certificate_files=()
@@ -671,6 +747,7 @@ fi
 if [ -n "$pepper_source" ] && (((8#$(stat -L -c %a "$pepper_source") & 8#044) != 0)); then
     warn ShPepperSourceReadable Path="$pepper_source" Target="$pepper_target"
 fi
+choose_license
 if [ "$configured" = no ] && [ "$upgrade_only" = no ] && [ -z "$config_source" ] && [ "$silent" = no ]; then
     ask_configuration
 fi
@@ -748,7 +825,7 @@ run systemctl daemon-reload || true
 installed_build=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/keysgateway/build-manifest.json 2> /dev/null || true)
 if [ -n "$installed_build" ]; then
     say CommonGuide Path=/usr/share/doc/keysgateway/guide/README.md \
-        Url="https://github.com/Allied-Bits-Ltd/KeysGateway/tree/v$installed_build/docs/guide"
+        Url="$repository_url/tree/v$installed_build/docs/guide"
 fi
 
 # ------------------------------------------------------------------------------------------------ configuration

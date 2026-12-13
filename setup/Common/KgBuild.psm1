@@ -19,6 +19,11 @@ $script:RepositoryUrl = 'https://github.com/Allied-Bits-Ltd/KeysGateway'
 # The folder of the stage (and of the XCOPY package and the Windows installation) that holds the user guide.
 $script:GuideFolder = 'docs'
 
+function Get-KgRepositoryUrl {
+    <# .SYNOPSIS The public repository, where the license texts and the user guide are. #>
+    return $script:RepositoryUrl
+}
+
 function Get-KgGuideUrl {
     <# .SYNOPSIS The online user guide of a version: the folder docs/guide at the release tag v<version> (GitHub shows its README). #>
     param([Parameter(Mandatory)][string] $Version)
@@ -137,6 +142,64 @@ function Invoke-KgPublish {
     Invoke-KgNative -File 'dotnet' -Arguments $arguments -WorkingDirectory $script:RepoRoot
 }
 
+# The texts of the two commercial licenses (repository root); every package carries them next to LICENSE.md.
+$script:CommercialLicenseFiles = @('LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md')
+
+function ConvertTo-KgLicenseText {
+    <# .SYNOPSIS Plain text of a Markdown license for a license page or a terminal: headings, emphasis, code marks and link brackets removed. #>
+    param([Parameter(Mandatory)][string] $Markdown)
+    $lines = foreach ($line in ($Markdown -split "`r?`n")) {
+        $text = $line
+        if ($text -match '^\s*-{3,}\s*$') { $text = '-' * 72 }
+        $text = $text -replace '^#{1,6}\s+', ''
+        $text = $text -replace '\*\*([^*]+)\*\*', '$1'
+        $text = $text -replace '(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])', '$1'
+        $text = $text -replace '`([^`]+)`', '$1'
+        $text = $text -replace '<(https?://[^>]+)>', '$1'
+        $text = $text -replace '\[([^\]]+)\]\((https?://[^)]+)\)', '$1 ($2)'
+        $text
+    }
+    return ($lines -join "`n").TrimEnd() + "`n"
+}
+
+function Export-KgLicenseTexts {
+    <#
+    .SYNOPSIS Writes the four license texts that an installer offers, one plain-text file each.
+    .DESCRIPTION The files are named after the license type that the installers use (/LICENSE= of the Windows installer,
+    --license of install.sh): noncommercial.txt (PolyForm Noncommercial License 1.0.0), trial.txt (PolyForm Free Trial
+    License 1.0.0), internal.txt (Internal Server license) and public.txt (Public Server license). The two PolyForm
+    texts are cut out of LICENSE.md, each with the copyright and the required notice that precede them there; a
+    LICENSE.md that does not have them fails the build. -Windows writes UTF-8 with a BOM and CRLF (Inno Setup's license
+    page), otherwise UTF-8 without a BOM and LF. Returns the four file names.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Destination,
+        [switch] $Windows
+    )
+    $markdown = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot 'LICENSE.md')).Replace("`r`n", "`n")
+    $notice = @($markdown -split "`n" | Where-Object { $_ -match '^(Copyright \(c\)|Required Notice:)' })
+    if ($notice.Count -ne 2) { throw 'LICENSE.md must hold one "Copyright (c)" line and one "Required Notice:" line before the licenses.' }
+    $texts = [ordered]@{}
+    foreach ($entry in @(
+            @{ Id = 'noncommercial'; Heading = 'PolyForm Noncommercial License 1.0.0' },
+            @{ Id = 'trial'; Heading = 'PolyForm Free Trial License 1.0.0' })) {
+        $pattern = '(?ms)^# ' + [regex]::Escape($entry.Heading) + '\s*$.*?(?=^---\s*$|\z)'
+        $match = [regex]::Match($markdown, $pattern)
+        if (-not $match.Success) { throw "LICENSE.md has no section '# $($entry.Heading)'." }
+        $texts[$entry.Id] = $notice[0] + "`n" + $notice[1] + "`n`n---`n`n" + $match.Value.TrimEnd() + "`n"
+    }
+    $texts['internal'] = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot $script:CommercialLicenseFiles[0]))
+    $texts['public'] = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot $script:CommercialLicenseFiles[1]))
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $encoding = [System.Text.UTF8Encoding]::new([bool] $Windows)
+    foreach ($id in $texts.Keys) {
+        $plain = ConvertTo-KgLicenseText $texts[$id]
+        if ($Windows) { $plain = $plain.Replace("`n", "`r`n") }
+        [System.IO.File]::WriteAllText((Join-Path $Destination "$id.txt"), $plain, $encoding)
+    }
+    return @($texts.Keys | ForEach-Object { "$_.txt" })
+}
+
 function New-KgStage {
     <# .SYNOPSIS Builds the stage directory from a publish directory: removes the excluded files, adds the license files and the user guide (docs). #>
     param(
@@ -153,7 +216,7 @@ function New-KgStage {
         ($script:ExcludedPatterns | Where-Object { $name -like $_ }) -or
         ($name -like 'appsettings*.json' -and $name -ne $script:ExampleConfig)
     } | Remove-Item -Force
-    foreach ($file in 'LICENSE.md', 'THIRD-PARTY-NOTICES.md') {
+    foreach ($file in @('LICENSE.md') + $script:CommercialLicenseFiles + 'THIRD-PARTY-NOTICES.md') {
         Copy-Item -LiteralPath (Join-Path $script:RepoRoot $file) -Destination $Stage -Force
     }
     Copy-KgGuide -Destination (Join-Path $Stage $script:GuideFolder) -Version $Version
@@ -239,6 +302,7 @@ function Assert-KgStage {
     $executable = if ($windows) { 'KeysGateway.Server.exe' } else { 'KeysGateway.Server' }
     $required = @($executable, 'KeysGateway.Server.dll', 'KeysGateway.Server.runtimeconfig.json', 'KeysGateway.Server.deps.json',
         'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'build-manifest.json', "$script:GuideFolder/README.md", "$script:GuideFolder/installation.md")
+    $required += $script:CommercialLicenseFiles
     foreach ($name in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $name))) { throw "Stage '$Stage' lacks $name." }
     }
@@ -458,4 +522,4 @@ function Wait-KgSshHost {
 }
 
 Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler,
-    Invoke-KgPublish, Get-KgGuideUrl, Copy-KgGuide, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost
+    Invoke-KgPublish, Get-KgRepositoryUrl, Get-KgGuideUrl, Copy-KgGuide, ConvertTo-KgLicenseText, Export-KgLicenseTexts, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost

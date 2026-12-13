@@ -30,6 +30,8 @@ expected_files='./opt/keysgateway/KeysGateway.Server
 ./usr/bin/keysgateway
 ./usr/lib/systemd/system/keysgateway.service
 ./usr/share/doc/keysgateway/LICENSE.md
+./usr/share/doc/keysgateway/LICENSE-Commercial-Internal-Server.md
+./usr/share/doc/keysgateway/LICENSE-Commercial-Public-Server.md
 ./usr/share/doc/keysgateway/THIRD-PARTY-NOTICES.md
 ./usr/share/doc/keysgateway/appsettings.example.json
 ./usr/share/doc/keysgateway/guide/README.md

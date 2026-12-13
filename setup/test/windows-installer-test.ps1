@@ -221,8 +221,10 @@ function Stop-CommandLineSampler($Sampler) {
     foreach ($l in @($lines)) { if ($l) { [void] $script:commandLines.Add([string] $l) } }
 }
 
-function Invoke-Installer([string] $Exe, [string[]] $Arguments) {
-    # Runs setup.exe silently with a log; returns the exit code.
+function Invoke-Installer([string] $Exe, [string[]] $Arguments, [switch] $WithoutLicense) {
+    # Runs setup.exe silently with a log; returns the exit code. A silent installation needs the license type: unless the
+    # arguments give /LICENSE= (or -WithoutLicense is set, to test the refusal), the noncommercial license is given.
+    if (-not $WithoutLicense -and -not ($Arguments | Where-Object { $_ -like '/LICENSE=*' })) { $Arguments += '/LICENSE=noncommercial' }
     $script:run++
     $log = Join-Path $work "setup-$script:run.log"
     $script:innoLogs.Add($log)
@@ -414,6 +416,16 @@ try {
     Check 'foreign installation folder: no service, no uninstall entry' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $uninstallKey))
     Remove-TestFolder $toolsDir
     Remove-TestFolder $root
+    Write-Host 'Scenario 0f: a silent installation without a license type, and with an unknown one'
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"")) -WithoutLicense
+    Check 'no /LICENSE=: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'no /LICENSE=: the log says that the license type is missing' ((Get-Content -LiteralPath $innoLogs[$innoLogs.Count - 1] -Raw) -match 'License type refused: none given')
+    Test-NothingInstalled 'no license type'
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/LICENSE=bogus'))
+    Check '/LICENSE=bogus: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check '/LICENSE=bogus: the log names the value' ((Get-Content -LiteralPath $innoLogs[$innoLogs.Count - 1] -Raw) -match 'License type refused: invalid value bogus')
+    Test-NothingInstalled 'unknown license type'
+    Remove-TestFolder $root
     # Exit code 11 (configuring failed after the files were copied) has no reliable trigger in this test: the folder
     # checks that could fail already run (and refuse) before any file is copied.
 
@@ -441,8 +453,12 @@ try {
     # ------------------------------------------------------------------ 2. fresh install
     Write-Host 'Scenario 2: fresh silent install with /NOSTART'
     New-TestCertificates (Join-Path $configDir 'certs')
-    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/NOSTART'))
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/NOSTART', '/LICENSE=internal'))
     Check 'fresh install: exit code 0' ($code -eq 0) "exit $code"
+    Check 'fresh install: the license type is recorded for the next upgrade' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'internal')
+    Check 'fresh install: the installer log names the license type' ((Get-Content -LiteralPath $innoLogs[$innoLogs.Count - 1] -Raw) -match 'License type: internal')
+    Check 'fresh install: LICENSE.md and the two commercial licenses are installed' (@('LICENSE.md', 'LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $appDir $_) }).Count -eq 3)
     $serviceSid = Get-ServiceSid
     $facts = Get-ServiceFacts
     Check '/NOSTART: the service was not started' ($facts -and $facts.State -eq 'Stopped') "$($facts.State)"
@@ -504,8 +520,10 @@ try {
     # A page that the newer version does not have (a removed or renamed page) must not stay behind.
     $stalePage = Join-Path $appDir 'docs' 'removed-page.md'
     Set-Content -LiteralPath $stalePage -Value 'a page of an earlier version'
-    $code = Invoke-Installer $builds[1].Setup @()
+    # No /LICENSE= : the license type of the installed version is kept.
+    $code = Invoke-Installer $builds[1].Setup @() -WithoutLicense
     Check 'upgrade: exit code 0' ($code -eq 0) "exit $code"
+    Check 'upgrade without /LICENSE=: the recorded license type is kept' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'internal')
     Check 'upgrade: a guide page the new version lacks is removed' (-not (Test-Path -LiteralPath $stalePage))
     Check 'upgrade: the guide is installed' (Test-Path -LiteralPath (Join-Path $appDir 'docs' 'README.md'))
     Check 'upgrade: version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $builds[1].Version)
@@ -521,8 +539,10 @@ try {
     Write-Host "Scenario 4: stopped and disabled, upgrade to $($builds[2].Version)"
     Stop-Service -Name KeysGateway
     Set-Service -Name KeysGateway -StartupType Disabled
+    # /LICENSE= given by Invoke-Installer (noncommercial): a changed license type replaces the recorded one.
     $code = Invoke-Installer $builds[2].Setup @()
     Check 'stopped upgrade: exit code 0' ($code -eq 0) "exit $code"
+    Check 'stopped upgrade: the license type was changed by /LICENSE=' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'noncommercial')
     $facts = Get-ServiceFacts
     Check 'stopped upgrade: still stopped' ($facts.State -eq 'Stopped') $facts.State
     Check 'stopped upgrade: still disabled' ($facts.StartMode -eq 'Disabled') $facts.StartMode
