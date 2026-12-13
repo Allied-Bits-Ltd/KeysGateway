@@ -39,7 +39,7 @@
   "LogVaultTokenHashUnreadable": "Konfiguriertes Vault-Token {TokenName} wurde übersprungen: Sein Hash ist nicht hexadezimal",
   "LogVaultTokensReplaced": "Vault-Token ersetzt: {Count} Token ({Names})",
   "LogVaultTransitRouted": "Vault-Transit-Anfrage {Method} {Path} weitergeleitet: Vorgang {Operation}, Mount {Mount} (Namespace {Namespace}), Endpunkt {Endpoint}, Schlüssel {Key}",
-  "LogVaultTransitBody": "Vault-Transit {Operation} {Mount}/{Key}, Anfrageinhalt: Felder [{Fields}], batch_input mit {BatchItems} Elementen und den Feldern [{ItemFields}]",
+  "LogVaultTransitBody": "Vault-Transit {Operation} {Mount}/{Key}, Anfrageinhalt: Felder [{Fields}], batch_input mit {BatchItems} Elementen und den Feldern [{ItemFields}]; Längen in Zeichen: Klartext {PlaintextChars}, Geheimtext {CiphertextChars}, Kontext {ContextChars}",
   "LogVaultTransitOutcome": "Vault-Transit {Operation} {Mount}/{Key}: {Items} Elemente, {Failed} fehlgeschlagen (Batch: {Batch}); mit {Status} beantwortet",
   "LogVaultTransitFieldRefused": "Vault-Transit {Operation} {Mount}/{Key} abgelehnt (400): Feld {Field}, Grund {Reason}"
 }

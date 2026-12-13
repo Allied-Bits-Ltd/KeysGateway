@@ -10,6 +10,7 @@ using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Core.Transit;
+using KeysGateway.Storage;
 using KeysGateway.TestUtilities;
 
 using Microsoft.AspNetCore.Builder;
@@ -38,6 +39,7 @@ public sealed class TransitApiTests : IAsyncLifetime
     private readonly Dictionary<string, string> tokens = new(StringComparer.Ordinal);
     private readonly DevelopmentKeyProtector protector = new();
     private readonly CollectingLoggerFactory logs = new();
+    private readonly OutageMaterialStore material = new(new InMemoryMaterialStore());
     private WebApplication app = null!;
     private HttpClient http = null!;
 
@@ -48,7 +50,7 @@ public sealed class TransitApiTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         NamespaceId ns = NamespaceId.Parse("pg-a");
-        NamespaceRegistry registry = new([new GatewayNamespace(ns, new InMemoryMetadataStore(), new InMemoryMaterialStore(), protector, new NamespaceOptions { AllowDestroy = true })]);
+        NamespaceRegistry registry = new([new GatewayNamespace(ns, new InMemoryMetadataStore(), material, protector, new NamespaceOptions { AllowDestroy = true })]);
         VaultApiOptions options = new() { TokenPepper = Pepper };
         options.Mounts.Add(new KvMount("secret", ns, KvWritePolicy.Versioned));
         options.TransitMounts.Add(new TransitMount("transit", ns));
@@ -483,6 +485,9 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"nonce\":\"AAAA\"}", "nonce")]
     [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"associated_data\":\"AAAA\"}", "associated_data")]
     [InlineData("/v1/transit/keys/k/config", "{\"exportable\":true}", "exportable")]
+    [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"padding_scheme\":\"oaep\"}", "padding_scheme")]
+    [InlineData("/v1/transit/decrypt/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\",\"padding_scheme\":\"pkcs1v15\"}]}", "padding_scheme")]
+    [InlineData("/v1/transit/datakey/plaintext/k", "{\"padding_scheme\":\"oaep\"}", "padding_scheme")]
     public async Task UnsupportedFields_400(string path, string body, string named)
     {
         await CreateAsync("k");
@@ -500,7 +505,7 @@ public sealed class TransitApiTests : IAsyncLifetime
             HttpMethod.Post,
             "/v1/transit/keys/k",
             Full,
-            "{\"type\":\"aes256-gcm96\",\"derived\":false,\"convergent_encryption\":false,\"exportable\":\"false\",\"allow_plaintext_backup\":false,\"auto_rotate_period\":\"0s\",\"key_size\":0}");
+            "{\"type\":\"aes256-gcm96\",\"padding_scheme\":\"\",\"derived\":false,\"convergent_encryption\":false,\"exportable\":\"false\",\"allow_plaintext_backup\":false,\"auto_rotate_period\":\"0s\",\"key_size\":0}");
 
         Assert.Equal(HttpStatusCode.NoContent, response.Status);
     }
@@ -731,9 +736,11 @@ public sealed class TransitApiTests : IAsyncLifetime
         await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"not base64!\"}");
 
         IReadOnlyList<CollectingLoggerFactory.LogEntry> entries = logs.Entries;
-        Assert.Contains(entries, e => e.EventId == 4200 && e.Level == LogLevel.Debug && e.Message.Contains("operation transit-encrypt", StringComparison.Ordinal)
+        Assert.Contains(entries, e => e.EventId == 4200 && e.Level == LogLevel.Trace && e.Message.Contains("operation transit-encrypt", StringComparison.Ordinal)
             && e.Message.Contains("mount transit", StringComparison.Ordinal) && e.Message.Contains("key k", StringComparison.Ordinal));
-        Assert.Contains(entries, e => e.EventId == 4201 && e.Level == LogLevel.Trace && e.Message.Contains("[plaintext, context]", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4201 && e.Level == LogLevel.Trace && e.Message.Contains("[plaintext, context]", StringComparison.Ordinal)
+            && e.Message.Contains($"plaintext {SecretBase64.Length}, ciphertext 0, context {context.Length}", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e.EventId == 4201 && e.Message.Contains($"plaintext 0, ciphertext {ciphertext.Length + "garbage".Length}, context 0", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 4201 && e.Message.Contains("batch_input 2 items with fields [ciphertext]", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 4202 && e.Level == LogLevel.Debug && e.Message.Contains("2 items, 1 failed", StringComparison.Ordinal)
             && e.Message.Contains("answered 400", StringComparison.Ordinal));
@@ -752,6 +759,70 @@ public sealed class TransitApiTests : IAsyncLifetime
         {
             Assert.DoesNotContain(secret, all, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public async Task Audit_UnservedMethodIsNotTheEndpointsClass()
+    {
+        await CreateAsync("k");
+
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/k/rotate", Full)).Status);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/k/config", Full)).Status);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await SendAsync(HttpMethod.Get, "/v1/transit/encrypt/k", Full)).Status);
+
+        string[] audit = [.. logs.For(RequestAudit.Category).Skip(1).Select(e => e.Message)];
+        Assert.Equal(3, audit.Length);
+        Assert.All(audit, m => Assert.Contains("operation=transit-unknown ", m, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Errors_BackendUnavailable_503()
+    {
+        await CreateAsync("k");
+        material.Down = true;
+
+        Response encrypt = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        Response create = await SendAsync(HttpMethod.Post, "/v1/transit/keys/other", Full, "{}");
+        Response rotate = await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+
+        foreach (Response response in (Response[])[encrypt, create, rotate])
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.Status);
+            Assert.Equal("backend temporarily unavailable", Error(response));
+        }
+
+        material.Down = false;
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}")).Status);
+    }
+
+    [Fact]
+    public async Task Errors_MalformedOrTamperedCiphertext_400NeverServerError()
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+        string payload = good["vault:v1:".Length..];
+        byte[] tag = Convert.FromBase64String(payload);
+        tag[^1] ^= 0x80;
+        (string Ciphertext, string Text)[] cases =
+        [
+            ("vault:v0:" + payload, "invalid ciphertext: version number could not be decoded"),
+            ("vault:v01:" + payload, "invalid ciphertext: version number could not be decoded"),
+            ("vault:v-1:" + payload, "invalid ciphertext: version number could not be decoded"),
+            ("vault:v1:" + Convert.ToBase64String(new byte[27]), "cipher: message authentication failed"),
+            ("vault:v1:" + Convert.ToBase64String(new byte[5]), "cipher: message authentication failed"),
+            ("vault:v1:not*base64", "invalid ciphertext: could not decode base64"),
+            ("vault:v1:" + Convert.ToBase64String(tag), "cipher: message authentication failed"),
+        ];
+
+        foreach ((string ciphertext, string text) in cases)
+        {
+            Assert.Equal(text, await DecryptErrorAsync("k", ciphertext));
+            Response rewrap = await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+            Assert.Equal(HttpStatusCode.BadRequest, rewrap.Status);
+            Assert.Equal(text, Error(rewrap));
+        }
+
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 4012);
     }
 
     [Fact]
@@ -823,4 +894,27 @@ public sealed class TransitApiTests : IAsyncLifetime
     }
 
     private sealed record Response(HttpStatusCode Status, JsonElement Json, string Text, string? ContentType);
+
+    /// <summary>A material store whose backend can be taken down: reads and writes then fail as unavailable.</summary>
+    private sealed class OutageMaterialStore(IMaterialStore inner) : IMaterialStore
+    {
+        public bool Down { get; set; }
+
+        public MaterialStoreCapabilities Capabilities => inner.Capabilities;
+
+        public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+            => Down ? throw new StorageUnavailableException("Simulated outage.") : inner.PutAsync(partition, id, record, cancellationToken);
+
+        public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => Down ? throw new StorageUnavailableException("Simulated outage.") : inner.GetAsync(partition, id, cancellationToken);
+
+        public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+            => inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+
+        public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.MarkDestroyedAsync(partition, id, cancellationToken);
+
+        public IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, CancellationToken cancellationToken) => inner.ListAsync(partition, cancellationToken);
+    }
 }

@@ -85,21 +85,25 @@ public sealed class TransitRequestHandler
     /// <param name="method">The HTTP method, upper case.</param>
     /// <param name="list">Whether the request lists.</param>
     /// <returns>The class, for example <c>transit-encrypt</c>.</returns>
-    internal static string Classify(string pathInMount, string method, bool list) => ParseRoute(pathInMount).Endpoint switch
+    internal static string Classify(string pathInMount, string method, bool list)
     {
-        Endpoint.KeyList when list => "transit-key-list",
-        Endpoint.Key when list => "transit-unknown",
-        Endpoint.Key when method is "POST" or "PUT" => "transit-key-create",
-        Endpoint.Key when method is "GET" => "transit-key-read",
-        Endpoint.Key when method is "DELETE" => "transit-key-delete",
-        Endpoint.Config => "transit-key-config",
-        Endpoint.Rotate => "transit-key-rotate",
-        Endpoint.Encrypt => "transit-encrypt",
-        Endpoint.Decrypt => "transit-decrypt",
-        Endpoint.Rewrap => "transit-rewrap",
-        Endpoint.DataKeyPlaintext or Endpoint.DataKeyWrapped => "transit-datakey",
-        _ => "transit-unknown",
-    };
+        // A method the endpoint does not serve (answered 405) is not counted as the endpoint's operation.
+        bool write = !list && method is "POST" or "PUT";
+        return ParseRoute(pathInMount).Endpoint switch
+        {
+            Endpoint.KeyList when list => "transit-key-list",
+            Endpoint.Key when write => "transit-key-create",
+            Endpoint.Key when !list && method is "GET" => "transit-key-read",
+            Endpoint.Key when !list && method is "DELETE" => "transit-key-delete",
+            Endpoint.Config when write => "transit-key-config",
+            Endpoint.Rotate when write => "transit-key-rotate",
+            Endpoint.Encrypt when write => "transit-encrypt",
+            Endpoint.Decrypt when write => "transit-decrypt",
+            Endpoint.Rewrap when write => "transit-rewrap",
+            Endpoint.DataKeyPlaintext or Endpoint.DataKeyWrapped when write => "transit-datakey",
+            _ => "transit-unknown",
+        };
+    }
 
     /// <summary>Handles one authenticated request to a Transit mount.</summary>
     /// <param name="context">The HTTP context.</param>
@@ -348,6 +352,7 @@ public sealed class TransitRequestHandler
     private async Task DataKeyAsync(Request r, bool includePlaintext)
     {
         JsonObject body = await ReadObjectAsync(r).ConfigureAwait(false);
+        RefusePaddingScheme(r, body);
         if (!string.IsNullOrEmpty(Str(r, body, FieldNonce)))
         {
             throw Unsupported(r, FieldNonce);
@@ -392,7 +397,16 @@ public sealed class TransitRequestHandler
             throw Unsupported(r, "associated_data");
         }
 
+        RefusePaddingScheme(r, body);
         (List<JsonObject> nodes, bool batch) = ItemNodes(r, body);
+        if (batch)
+        {
+            foreach (JsonObject node in nodes)
+            {
+                RefusePaddingScheme(r, node);
+            }
+        }
+
         int? partialFailureCode = Int(r, body, "partial_failure_response_code");
 
         // Items the handler already refused (bad Base64) carry their error text; the rest go to the service.
@@ -528,6 +542,15 @@ public sealed class TransitRequestHandler
         _ => !TransitCiphertext.TryParse(item.Ciphertext, out int version, out _, out _) || version != result.KeyVersion,
     };
 
+    // padding_scheme selects an RSA padding; no key type the gateway has uses one, and a value would change the result.
+    private void RefusePaddingScheme(Request r, JsonObject node)
+    {
+        if (!string.IsNullOrEmpty(Str(r, node, "padding_scheme")))
+        {
+            throw Unsupported(r, "padding_scheme");
+        }
+    }
+
     // The single item (the body) or the objects of batch_input.
     private (List<JsonObject> Nodes, bool Batch) ItemNodes(Request r, JsonObject body)
     {
@@ -629,10 +652,15 @@ public sealed class TransitRequestHandler
         if (logger.IsEnabled(LogLevel.Trace))
         {
             JsonArray? batch = body[FieldBatchInput] as JsonArray;
+            List<JsonObject> items = batch is null ? [body] : [.. batch.OfType<JsonObject>()];
             string itemFields = batch is null
                 ? string.Empty
-                : string.Join(", ", batch.OfType<JsonObject>().SelectMany(o => o.Select(p => p.Key)).Distinct(StringComparer.Ordinal));
-            logger.LogVaultTransitBody(r.Operation, r.Mount.Path, r.Key, string.Join(", ", body.Select(p => p.Key)), batch?.Count ?? -1, itemFields);
+                : string.Join(", ", items.SelectMany(o => o.Select(p => p.Key)).Distinct(StringComparer.Ordinal));
+
+            // Lengths only (characters of the Base64 or ciphertext text, summed over the items); never the values.
+            long Length(string field) => items.Sum(o => o[field] is JsonValue v && v.TryGetValue(out string? text) ? (long)text.Length : 0);
+            string fields = string.Join(", ", body.Select(p => p.Key));
+            logger.LogVaultTransitBody(r.Operation, r.Mount.Path, r.Key, fields, batch?.Count ?? -1, itemFields, Length(FieldPlaintext), Length(FieldCiphertext), Length(FieldContext));
         }
 
         return body;

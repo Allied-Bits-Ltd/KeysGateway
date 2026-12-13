@@ -220,18 +220,18 @@
   "LogVaultTransitRouted": "Vault Transit request {Method} {Path} routed: operation {Operation}, mount {Mount} (namespace {Namespace}), endpoint {Endpoint}, key {Key}",
   "@LogVaultTransitRouted": {
     "description": "Endpoint is the Transit endpoint (keys, encrypt, decrypt, rewrap, datakey) or the unsupported first path segment; Key is the key name, empty for the key list.",
-    "x-log-level": "Debug",
+    "x-log-level": "Trace",
     "x-log-event-id": 4200,
     "x-log-event-name": "LogTransitRouted",
     "placeholders": { "Method": { "type": "String" }, "Path": { "type": "String" }, "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Namespace": { "type": "String" }, "Endpoint": { "type": "String" }, "Key": { "type": "String" } }
   },
-  "LogVaultTransitBody": "Vault Transit {Operation} {Mount}/{Key} body: fields [{Fields}], batch_input {BatchItems} items with fields [{ItemFields}]",
+  "LogVaultTransitBody": "Vault Transit {Operation} {Mount}/{Key} body: fields [{Fields}], batch_input {BatchItems} items with fields [{ItemFields}]; lengths in characters: plaintext {PlaintextChars}, ciphertext {CiphertextChars}, context {ContextChars}",
   "@LogVaultTransitBody": {
-    "description": "Field names only, never values. BatchItems is -1 without batch_input; ItemFields is the union of the field names of the batch items.",
+    "description": "Field names and lengths only, never values. BatchItems is -1 without batch_input; ItemFields is the union of the field names of the batch items; the lengths are the characters of the Base64 or ciphertext text, summed over the items.",
     "x-log-level": "Trace",
     "x-log-event-id": 4201,
     "x-log-event-name": "LogTransitBody",
-    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Fields": { "type": "String" }, "BatchItems": { "type": "int" }, "ItemFields": { "type": "String" } }
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Fields": { "type": "String" }, "BatchItems": { "type": "int" }, "ItemFields": { "type": "String" }, "PlaintextChars": { "type": "long" }, "CiphertextChars": { "type": "long" }, "ContextChars": { "type": "long" } }
   },
   "LogVaultTransitOutcome": "Vault Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed (batch: {Batch}); answered {Status}",
   "@LogVaultTransitOutcome": {

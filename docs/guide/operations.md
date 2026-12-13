@@ -458,8 +458,8 @@ file of each project.
 | 4123 | Debug | `Vault token refused: it matches none of the {Count} configured tokens` | unknown token |
 | 4124 | Debug | `Configured Vault token {TokenName} was skipped: its hash is not hexadecimal` | unreadable configured hash |
 | 4125 | Debug | `Vault tokens replaced: {Count} tokens ({Names})` | token list reloaded |
-| 4200 | Debug | `Vault Transit request {Method} {Path} routed: operation ..., mount ... (namespace ...), endpoint ..., key ...` | the Transit route that matched |
-| 4201 | Trace | `Vault Transit {Operation} {Mount}/{Key} body: fields [...], batch_input {BatchItems} items with fields [...]` | Transit body shape; field names only, never values |
+| 4200 | Trace | `Vault Transit request {Method} {Path} routed: operation ..., mount ... (namespace ...), endpoint ..., key ...` | the Transit route that matched |
+| 4201 | Trace | `Vault Transit {Operation} {Mount}/{Key} body: fields [...], batch_input {BatchItems} items with fields [...]; lengths ...` | Transit body shape; field names and lengths of plaintext, ciphertext and context, never values |
 | 4202 | Debug | `Vault Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed (batch: ...); answered {Status}` | outcome of an encrypt, decrypt or rewrap request |
 | 4203 | Debug | `Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}` | a request field refused: `bad-base64`, `invalid-value`, `unsupported-field`, `missing-batch-input` |
 | 5010 | Debug | `Reconciliation cycle started: {Count} namespaces` | cycle start |
