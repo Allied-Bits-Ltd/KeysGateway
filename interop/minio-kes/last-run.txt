@@ -1,0 +1,16 @@
+# MinIO KES with the Vault keystore (quay.io/minio/kes:latest): blocker probe, 2026-12-14
+--    Setup: PKI, secrets, gateway configuration (image quay.io/minio/kes:latest)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (Vault :28202)
+--    KES: Vault keystore with AppRole
+PASS  image version
+PASS  KES with AppRole credentials does not start against the gateway
+--    KES: Vault keystore with a static token
+PASS  KES configuration with a token option is rejected
+--    Vault calls KES made (from the gateway log)
+PASS  the gateway answered KES's AppRole login with an error
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+
+Summary: 8 passed, 0 failed

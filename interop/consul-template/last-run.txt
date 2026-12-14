@@ -1,0 +1,28 @@
+# consul-template (hashicorp/consul-template:0.41), 2026-12-14
+--    Setup: PKI, secrets, gateway configuration (image hashicorp/consul-template:0.41)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (Vault :28204)
+PASS  secret kv/app written
+PASS  secret kv/other/db written
+--    consul-template: render once
+PASS  container created
+PASS  container started
+PASS  configuration and CA copied
+PASS  consul-template version
+PASS  render with -once
+PASS  rendered user
+PASS  rendered password
+PASS  rendered KV version 1
+PASS  listing of kv/metadata/other/ rendered
+PASS  wrong token: refused with 403
+--    consul-template: daemon mode picks up a new version
+PASS  daemon started
+PASS  a new KV version is written
+PASS  daemon renders version 2 (within 60 s)
+PASS  rendered KV version 2
+--    Vault calls consul-template made (from the gateway log)
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+
+Summary: 20 passed, 0 failed

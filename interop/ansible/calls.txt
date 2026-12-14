@@ -1,0 +1,12 @@
+# Vault calls made by community.hashi_vault against the gateway, 2026-12-14
+      1 ansible DELETE kv/data/written-by-ansible -> 204 (kv-data-delete)
+      3 ansible GET kv/data/app -> 200 (kv-data-read)
+      2 ansible GET kv/data/written-by-ansible -> 200 (kv-data-read)
+      1 ansible GET kv/data/written-by-ansible -> 404 (kv-data-read)
+      1 ansible GET kv/metadata/other -> 200 (kv-list)
+      1 ansible GET kv/metadata/written-by-ansible -> 200 (kv-metadata-read)
+      1 ansible POST kv/data/app -> 200 (kv-data-write)
+      1 ansible POST kv/data/other/db -> 200 (kv-data-write)
+      2 ansible POST kv/data/written-by-ansible -> 200 (kv-data-write)
+
+# requests the gateway refused or has no endpoint for

@@ -1,0 +1,68 @@
+# MariaDB hashicorp_key_management (kg-mariadb:11.8-hkm), 2026-12-14
+--    Setup: PKI, secrets, gateway configuration (image kg-mariadb:11.8-hkm)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (Vault :28200)
+PASS  keys 1 and 2 written as KV v2 secrets
+--    MariaDB: start-up with the plugin
+PASS  container created
+PASS  plugin configuration and CA installed
+PASS  mariadbd initialises and starts with the plugin
+PASS  mariadbd ready
+PASS  hashicorp_key_management plugin is ACTIVE
+--    MariaDB: encrypted data
+PASS  create encrypted table (innodb_encrypt_tables, key 1)
+PASS  table is encrypted with key id 1
+PASS  table uses key version 1
+PASS  table with ENCRYPTION_KEY_ID=2
+PASS  second table is encrypted with key id 2
+PASS  unencrypted control table
+PASS  Aria table is encrypted
+PASS  redo log encryption on
+PASS  binary log encryption on
+PASS  data readable
+PASS  flush so the files are on disk
+--    MariaDB: key rotation (a new KV version of keys 1 and 2)
+PASS  new versions of keys 1 and 2 written to the gateway
+PASS  the gateway holds version 2 of key 1
+PASS  background threads rotate secrets to key version 2
+PASS  background threads rotate second to key version 2
+PASS  data readable after rotation
+PASS  new rows after rotation
+--    MariaDB: restart reads the keys back from the gateway
+PASS  mariadbd restarts
+PASS  plugin is ACTIVE after restart
+PASS  data readable after restart
+PASS  second table readable
+PASS  Aria table readable
+PASS  no plaintext in the encrypted InnoDB files
+PASS  no plaintext in the encrypted Aria files
+PASS  plaintext visible in the unencrypted control table (the file check works)
+PASS  no plaintext in the redo log
+PASS  no plaintext in the binary logs (written with key versions 1 and 2)
+--    MariaDB: gateway restart
+PASS  gateway stops
+PASS  gateway restarts
+PASS  mariadbd restarts against the restarted gateway
+PASS  plugin is ACTIVE
+PASS  data readable
+--    MariaDB: gateway outage
+PASS  gateway stops
+PASS  encrypted data cannot be read while the gateway is down
+PASS  gateway back
+PASS  mariadbd recovers after the gateway returns
+PASS  mariadbd ready
+PASS  plugin is ACTIVE
+PASS  data intact after the outage
+--    MariaDB: wrong credential
+PASS  wrong Vault token: encrypted data refused
+PASS  gateway certificate not issued by the configured vault_ca: refused
+PASS  correct credential restored: mariadbd restarts
+PASS  mariadbd ready
+PASS  plugin is ACTIVE
+PASS  data readable
+--    Vault calls the plugin made (from the gateway log)
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper, development key or data encryption key
+
+Summary: 55 passed, 0 failed

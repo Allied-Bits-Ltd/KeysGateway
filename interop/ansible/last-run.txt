@@ -1,0 +1,21 @@
+# Ansible community.hashi_vault (kg-ansible:e2e), 2026-12-14
+--    Setup: PKI, secrets, gateway configuration (image kg-ansible:e2e)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (Vault :28205)
+PASS  secret kv/app written
+PASS  secret kv/other/db written
+--    Ansible: start
+PASS  container created
+PASS  container started
+PASS  playbook and CA copied
+--    Ansible: lookups and modules with a static token
+PASS  playbook runs: lookups, kv2_write, kv2_delete
+PASS  the gateway holds version 2 of the written secret
+PASS  the written secret was soft-deleted
+PASS  wrong token: refused (403)
+--    Vault calls Ansible made (from the gateway log)
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+
+Summary: 13 passed, 0 failed
