@@ -21,8 +21,14 @@ public sealed class MountConfiguration
     /// <summary>Gets or sets the namespace.</summary>
     public string Namespace { get; set; } = string.Empty;
 
-    /// <summary>Gets or sets the write policy: <c>WriteOnce</c> (default) or <c>Versioned</c>. Not for Transit mounts.</summary>
-    public string WritePolicy { get; set; } = "WriteOnce";
+    /// <summary>The write policy of a KV mount that sets none.</summary>
+    public const string DefaultWritePolicy = "WriteOnce";
+
+    /// <summary>
+    /// Gets or sets the write policy: <c>WriteOnce</c> (the default, when <see langword="null"/>) or <c>Versioned</c>.
+    /// Not for Transit mounts.
+    /// </summary>
+    public string? WritePolicy { get; set; }
 
     /// <summary>Gets or sets the maximum number of versions (0 = 10). Not for Transit mounts.</summary>
     public int MaxVersions { get; set; }

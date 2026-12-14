@@ -48,7 +48,7 @@ namespace KeysGateway.Vault;
 public sealed class VaultRequestHandler
 {
     private readonly KvService kv;
-    private readonly TransitRequestHandler transit;
+    private readonly TransitRequestHandler? transit;
     private readonly VaultTokenAuthenticator authenticator;
     private readonly VaultApiOptions options;
     private readonly ILogger<VaultRequestHandler> logger;
@@ -57,20 +57,23 @@ public sealed class VaultRequestHandler
 
     /// <summary>Initializes a new instance of the <see cref="VaultRequestHandler"/> class.</summary>
     /// <param name="kv">The KV service.</param>
-    /// <param name="transit">Serves the requests to Transit mounts.</param>
     /// <param name="authenticator">The token authenticator.</param>
     /// <param name="options">The options.</param>
     /// <param name="logger">The logger.</param>
     /// <param name="audit">Records one audit event per request, or <see langword="null"/> for none.</param>
     /// <param name="rateLimiter">The per-principal rate limit, or <see langword="null"/> for none.</param>
+    /// <param name="transit">
+    /// Serves the requests to Transit mounts, or <see langword="null"/> for a host without Transit: requests to a Transit
+    /// mount are then answered 404, like a path without an endpoint.
+    /// </param>
     public VaultRequestHandler(
         KvService kv,
-        TransitRequestHandler transit,
         VaultTokenAuthenticator authenticator,
         VaultApiOptions options,
         ILogger<VaultRequestHandler> logger,
         RequestAudit? audit = null,
-        PrincipalRateLimiter? rateLimiter = null)
+        PrincipalRateLimiter? rateLimiter = null,
+        TransitRequestHandler? transit = null)
     {
         this.kv = kv;
         this.transit = transit;
@@ -178,12 +181,14 @@ public sealed class VaultRequestHandler
             string? vaultNamespace = context.Request.Headers["X-Vault-Namespace"].FirstOrDefault();
             string nsPrefix = string.IsNullOrEmpty(vaultNamespace) ? string.Empty : vaultNamespace.Trim('/') + "/";
             (GatewayPrincipal Principal, VaultTokenEntry Entry)? identity = authenticator.Authenticate(token);
+            List<KvMount> mounts = identity is null ? [] : [.. authenticator.MountsFor(identity.Value.Entry)];
+            List<TransitMount> transitMounts = identity is null ? [] : [.. authenticator.TransitMountsFor(identity.Value.Entry)];
 
-            // The operation class depends on the type of the mount the path falls in (any configured mount: the class is
-            // known before the token is checked).
-            info.Operation = ResolveTransit(options.Mounts, options.TransitMounts, nsPrefix + path) is { } classified
-                ? TransitRequestHandler.Classify(classified.PathInMount, method, list)
-                : Classify(path, method, list);
+            // The operation class depends on the type of the mount the path falls in: among the token's own mounts once
+            // it is known (the same path can be a mount of another type in another namespace), else among all mounts.
+            info.Operation = identity is null
+                ? ClassifyRequest(options.Mounts, options.TransitMounts, nsPrefix + path, path, method, list)
+                : ClassifyRequest(mounts, transitMounts, nsPrefix + path, path, method, list);
             info.Principal = identity?.Principal.Id;
             info.Namespace = identity?.Principal.Namespace.Value ?? string.Empty;
             if (rateLimiter is not null && !rateLimiter.TryAcquire("vault", identity?.Principal.Id, remote))
@@ -212,8 +217,6 @@ public sealed class VaultRequestHandler
                 logger.LogVaultNamespaceHeader(vaultNamespace!, nsPrefix);
             }
 
-            List<KvMount> mounts = [.. authenticator.MountsFor(identity.Value.Entry)];
-            List<TransitMount> transitMounts = [.. authenticator.TransitMountsFor(identity.Value.Entry)];
             List<MountEntry> visibleMounts =
             [
                 .. mounts.Select(m => new MountEntry(m.Path, "kv", m.Description, "kv_")),
@@ -250,6 +253,15 @@ public sealed class VaultRequestHandler
             {
                 // The longest mount prefix among the token's mounts of both types is a Transit mount.
                 info.Target = nsPrefix + path;
+                if (transit is null)
+                {
+                    // A host built without the Transit engine: no endpoint serves the mount's paths.
+                    string area = transitTarget.PathInMount.Split('/')[0];
+                    logger.LogVaultUnsupportedPath(method, nsPrefix + path, transitTarget.Mount.Path, 404, area);
+                    await ErrorAsync(context, 404, list ? string.Empty : "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
+                    return;
+                }
+
                 await transit.HandleAsync(context, principal, transitTarget.Mount, transitTarget.PathInMount, method, list, ct).ConfigureAwait(false);
             }
             else
@@ -304,6 +316,11 @@ public sealed class VaultRequestHandler
             await TryErrorAsync(context, 500, "internal error").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
         }
     }
+
+    private static string ClassifyRequest(IEnumerable<KvMount> kvMounts, IEnumerable<TransitMount> transitMounts, string fullPath, string path, string method, bool list)
+        => ResolveTransit(kvMounts, transitMounts, fullPath) is { } target
+            ? TransitRequestHandler.Classify(target.PathInMount, method, list)
+            : Classify(path, method, list);
 
     private static bool ParseBool(string value) => value is "true" or "1" or "True" or "TRUE" or "t" or "T";
 

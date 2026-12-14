@@ -786,7 +786,7 @@ internal static class GatewayComposer
                 // The settings of a KV mount have no meaning for a Transit mount; refuse them rather than ignore them.
                 (bool IsSet, string Option)[] kvOnly =
                 [
-                    (!string.Equals(m.WritePolicy, "WriteOnce", StringComparison.Ordinal), nameof(m.WritePolicy)),
+                    (m.WritePolicy is not null, nameof(m.WritePolicy)),
                     (m.MaxVersions != 0, nameof(m.MaxVersions)),
                     (m.CasRequired, nameof(m.CasRequired)),
                 ];
@@ -808,9 +808,10 @@ internal static class GatewayComposer
                 continue;
             }
 
-            if (!Enum.TryParse(m.WritePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
+            string writePolicy = m.WritePolicy ?? MountConfiguration.DefaultWritePolicy;
+            if (!Enum.TryParse(writePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
             {
-                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(mountSetting, m.WritePolicy));
+                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(mountSetting, writePolicy));
                 continue;
             }
 

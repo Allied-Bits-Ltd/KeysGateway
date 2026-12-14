@@ -94,7 +94,7 @@ internal static class EffectiveConfigurationLog
             }
             else
             {
-                logger.LogEffectiveVaultMount(mount.Path, mount.Namespace, mount.WritePolicy, mount.MaxVersions, Flag(mount.CasRequired));
+                logger.LogEffectiveVaultMount(mount.Path, mount.Namespace, mount.WritePolicy ?? MountConfiguration.DefaultWritePolicy, mount.MaxVersions, Flag(mount.CasRequired));
             }
         }
 

@@ -26,6 +26,8 @@ has no matching heading and uses that section as the release notes.
 - Vault-compatible API: `Cache:TransitKeyTtl` (default 15 minutes, 0 to 24 hours) and `Cache:TransitKeyCapacity`
   (default 10,000, 0 to 1,000,000) set the cache of unwrapped Transit key versions. Two mounts of one namespace may
   not share a path, whatever their types.
+- For hosts that use the libraries: a host that wants Transit registers `TransitService` and `TransitRequestHandler`.
+  Without them, `VaultRequestHandler` serves KV as before and answers requests to Transit mounts 404.
 - Vault-compatible API: `auth/token/renew-self` answers like `lookup-self` (the tokens are configured, so there is
   nothing to renew).
 
@@ -33,8 +35,6 @@ has no matching heading and uses that section as the release notes.
 
 - Vault-compatible API: two mounts of one namespace can no longer have the same path. A configuration that has them is
   refused at start-up.
-- For hosts that use the libraries: the constructor of `VaultRequestHandler` now requires a `TransitRequestHandler`. A
-  host that builds the handler itself must also register `TransitService` and `TransitRequestHandler`.
 
 ## [1.0.0] - 2026-12-13
 

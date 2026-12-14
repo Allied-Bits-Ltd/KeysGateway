@@ -112,7 +112,9 @@ public sealed class GatewayComposerTests : IDisposable
         Assert.Equal("transit", mount.Path);
         Assert.Equal(KeysGateway.NamespaceId.Parse("pg-a"), mount.Namespace);
         Assert.Equal("database keys", mount.Description);
-        Assert.Equal("tde", Assert.Single(runtime.Vault.Mounts).Path);
+        KeysGateway.Core.Kv.KvMount kv = Assert.Single(runtime.Vault.Mounts);
+        Assert.Equal(("tde", KeysGateway.Core.Kv.KvWritePolicy.WriteOnce), (kv.Path, kv.WritePolicy)); // a KV mount without WritePolicy is WriteOnce
+        Assert.Contains(logs.Entries, e => e.EventId == 5319 && e.Message.Contains("Vault mount tde: namespace pg-a, write policy WriteOnce", StringComparison.Ordinal));
         Assert.Equal(["transit"], runtime.Vault.Tokens[0].Mounts);
         Assert.Contains(logs.Entries, e => e.EventId == 5332 && e.Message.Contains("Vault Transit mount /transit/: namespace pg-a", StringComparison.Ordinal));
         Dispose(runtime);
@@ -120,6 +122,7 @@ public sealed class GatewayComposerTests : IDisposable
 
     [Theory]
     [InlineData("WritePolicy", "Versioned")]
+    [InlineData("WritePolicy", "WriteOnce")]
     [InlineData("MaxVersions", "5")]
     [InlineData("CasRequired", "true")]
     public async Task A_transit_mount_refuses_the_settings_of_a_kv_mount(string option, string value)
