@@ -33,6 +33,15 @@ public enum GatewayPermissions
     /// <summary>Administrative operations.</summary>
     Admin = 1 << 7,
 
+    /// <summary>Encrypt data with a Transit key (Vault Transit encrypt, rewrap, datakey).</summary>
+    Encrypt = 1 << 8,
+
+    /// <summary>Decrypt data with a Transit key (Vault Transit decrypt, rewrap).</summary>
+    Decrypt = 1 << 9,
+
     /// <summary>The typical permissions of a database encryption client such as pg_tde: read, metadata, locate, create.</summary>
     DatabaseClient = Read | ReadMetadata | Locate | Create,
+
+    /// <summary>The typical permissions of a Transit client: encrypt, decrypt and read key metadata.</summary>
+    TransitClient = Encrypt | Decrypt | ReadMetadata,
 }

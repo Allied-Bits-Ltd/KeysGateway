@@ -10,6 +10,7 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 using KeysGateway.Health;
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Protection;
@@ -86,6 +87,16 @@ internal static class GatewayComposer
             if (config.Cache.PlaintextTtl < TimeSpan.Zero || config.Cache.PlaintextTtl > KeysGateway.Core.Storage.PlaintextCache.MaxTtl)
             {
                 errors.Add(ServerMessages.ConfigInvalidPlaintextTtl.Filled(nameof(config.Cache), nameof(config.Cache.PlaintextTtl)));
+            }
+
+            if (config.Cache.TransitKeyTtl < TimeSpan.Zero || config.Cache.TransitKeyTtl > TransitKeyCache.MaxTtl)
+            {
+                errors.Add(ServerMessages.ConfigInvalidTransitKeyTtl.Filled(nameof(config.Cache), nameof(config.Cache.TransitKeyTtl)));
+            }
+
+            if (config.Cache.TransitKeyCapacity < 0 || config.Cache.TransitKeyCapacity > TransitKeyCache.MaxCapacity)
+            {
+                errors.Add(ServerMessages.ConfigInvalidTransitKeyCapacity.Filled(nameof(config.Cache), nameof(config.Cache.TransitKeyCapacity)));
             }
 
             if (config.ReconcileInterval < TimeSpan.FromSeconds(10) || config.ReconcileInterval > TimeSpan.FromDays(1))
@@ -240,6 +251,16 @@ internal static class GatewayComposer
             disposables.Add(plaintextCache);
         }
 
+        TransitKeyCache? transitKeyCache = null;
+        if (config.Cache.TransitKeyTtl > TimeSpan.Zero && config.Cache.TransitKeyCapacity > 0)
+        {
+            transitKeyCache = new TransitKeyCache(config.Cache.TransitKeyTtl, TimeProvider.System, config.Cache.TransitKeyCapacity)
+            {
+                Logger = loggers.CreateLogger<TransitKeyCache>(),
+            };
+            disposables.Add(transitKeyCache);
+        }
+
         if (production)
         {
             // A new, empty database in Production usually means a volume that is not mounted or a mistyped path.
@@ -307,7 +328,7 @@ internal static class GatewayComposer
 
         logger.LogComposerBuilt(Stopwatch.GetElapsedTime(started).TotalMilliseconds, namespaces.Count, backups.Count, warnings.Count);
         Dictionary<string, IMaterialStore> materialStores = backends.ToDictionary(b => b.Key, b => b.Value.Store, StringComparer.Ordinal);
-        return new GatewayRuntime(new NamespaceRegistry(namespaces), kmip, vault, vaultCert, disposables, warnings, backups, metadataStores, materialStores, rateLimiter, plaintextCache);
+        return new GatewayRuntime(new NamespaceRegistry(namespaces), kmip, vault, vaultCert, disposables, warnings, backups, metadataStores, materialStores, rateLimiter, plaintextCache, transitKeyCache);
     }
 
     /// <summary>
@@ -745,13 +766,56 @@ internal static class GatewayComposer
                 continue;
             }
 
-            if (!Enum.TryParse(m.WritePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
+            string mountSetting = Setting(Vault, nameof(vault.Mounts), m.Path);
+            bool transit = string.Equals(m.Type, MountConfiguration.TransitType, StringComparison.Ordinal);
+            if (!transit && !string.Equals(m.Type, MountConfiguration.KvType, StringComparison.Ordinal))
             {
-                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(Setting(Vault, nameof(vault.Mounts), m.Path), m.WritePolicy));
+                errors.Add(ServerMessages.ConfigUnknownMountType.Filled(Setting(mountSetting, nameof(m.Type)), m.Type));
                 continue;
             }
 
-            options.Mounts.Add(new KvMount(path, ns, policy) { MaxVersions = m.MaxVersions, CasRequired = m.CasRequired });
+            // No two mounts of one namespace may share a path, whatever their types.
+            if (options.Mounts.Any(k => k.Namespace == ns && k.Path == path) || options.TransitMounts.Any(k => k.Namespace == ns && k.Path == path))
+            {
+                errors.Add(ServerMessages.ConfigDuplicateMountPath.Filled(mountSetting, ns.Value));
+                continue;
+            }
+
+            if (transit)
+            {
+                // The settings of a KV mount have no meaning for a Transit mount; refuse them rather than ignore them.
+                (bool IsSet, string Option)[] kvOnly =
+                [
+                    (m.WritePolicy is not null, nameof(m.WritePolicy)),
+                    (m.MaxVersions != 0, nameof(m.MaxVersions)),
+                    (m.CasRequired, nameof(m.CasRequired)),
+                ];
+                bool refused = false;
+                foreach ((bool isSet, string option) in kvOnly)
+                {
+                    if (isSet)
+                    {
+                        errors.Add(ServerMessages.ConfigTransitMountSetting.Filled(Setting(mountSetting, option), option));
+                        refused = true;
+                    }
+                }
+
+                if (!refused)
+                {
+                    options.TransitMounts.Add(new TransitMount(path, ns) { Description = m.Description });
+                }
+
+                continue;
+            }
+
+            string writePolicy = m.WritePolicy ?? MountConfiguration.DefaultWritePolicy;
+            if (!Enum.TryParse(writePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
+            {
+                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(mountSetting, writePolicy));
+                continue;
+            }
+
+            options.Mounts.Add(new KvMount(path, ns, policy) { MaxVersions = m.MaxVersions, CasRequired = m.CasRequired, Description = m.Description });
         }
 
         foreach (TokenConfiguration t in vault.Tokens)

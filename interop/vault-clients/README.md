@@ -1,8 +1,9 @@
 # Vault client interoperability
 
-Real Vault clients run one KV v2 scenario against the gateway's Vault-compatible API over HTTPS. Every client also
-passes the same scenario against reference HashiCorp Vault 2.2.2 and OpenBao 2.7.3 dev servers, so the scenario reflects
-real Vault behaviour, not the gateway's assumptions. These are test tools only; none of them is a gateway dependency.
+Real Vault clients run one KV v2 scenario and one Transit scenario against the gateway's Vault-compatible API over
+HTTPS. Every client also passes the same scenarios against reference HashiCorp Vault 2.2.2 and OpenBao 2.7.3 dev
+servers, so the scenarios reflect real Vault behaviour, not the gateway's assumptions. These are test tools only; none
+of them is a gateway dependency.
 
 | Client | Driver | Version tested |
 |---|---|---|
@@ -10,6 +11,13 @@ real Vault behaviour, not the gateway's assumptions. These are test tools only; 
 | OpenBao `bao` CLI | `bao_cli_interop.py` (runs `bao kv ...`, `bao read`, `bao token lookup`, `bao status`) | OpenBao 2.7.3 |
 | hvac (Python) | `hvac_interop.py` | hvac 2.4.0 |
 | VaultSharp (.NET) | `interop/vaultsharp` console tool | VaultSharp 1.17.5.1 |
+| Spring Vault (Java), Transit only | `interop/spring-vault` (container) | Spring Vault 4.1.2, vault-java-driver 5.1.0 |
+
+The Transit engine also has its own request-by-request reference comparison and known-answer vectors: see
+[transit-compare](transit-compare/README.md). Spring Vault runs in a container: see
+[spring-vault](../spring-vault/README.md). Two products that use Transit as their KMS run in containers too: Kubernetes
+Secrets encryption at rest through a KMS v2 plugin ([kubernetes-kms](../kubernetes-kms/README.md)) and Confluent
+client-side field-level encryption ([confluent-csfle](../confluent-csfle/README.md)).
 
 ## The scenario (21 steps)
 
@@ -26,6 +34,23 @@ real Vault behaviour, not the gateway's assumptions. These are test tools only; 
 
 Steps report only their name, pass/fail and a short, non-secret detail. Tokens are passed in the environment
 (`KG_VAULT_TOKEN`, `KG_VAULT_SCOPED_TOKEN`), never on a command line.
+
+## The Transit scenario
+
+On the mount `transit`, with a fresh key per run:
+
+| Client | Driver | Steps | Calls |
+|---|---|---|---|
+| `vault` and `bao` CLIs | `transit_cli_interop.py --bao <exe>` | 19 | `write -f transit/keys/k`, `read transit/keys/k`, `list transit/keys`, `write transit/encrypt/k plaintext=...` (also with `key_version=1`, sent as a string), `write transit/decrypt/k ciphertext=...`, `write -f transit/keys/k/rotate`, `write transit/rewrap/k ciphertext=...`, `write -f transit/datakey/plaintext/k`, `write transit/datakey/wrapped/k bits=512`, batches through `write transit/<op>/k -` (JSON on stdin), `write transit/keys/k/config ...`, `delete transit/keys/k` |
+| hvac | `transit_hvac_interop.py` | 24 | `create_key`, `read_key`, `list_keys` (HTTP LIST), `encrypt_data` (also auto-create and `key_version`), `decrypt_data` (also with a context), `rotate_key`, `rewrap_data` (also `key_version`), `generate_data_key` (`plaintext`, `wrapped`, `bits`), `update_key_configuration`, `delete_key`; `batch_input` for encrypt, decrypt and rewrap |
+| VaultSharp | `VaultSharpInterop --scenario transit` | 19 | the same through `V1.Secrets.Transit`; the key is read into `EncryptionKeyInfo` (`type` enum, numeric `auto_rotate_period`) |
+| Spring Vault | `interop/spring-vault` | 17 | `VaultTransitTemplate` (see its README) |
+
+Besides the round trips, every client checks the errors it sees: a tampered ciphertext (`cipher: message authentication
+failed`), a batch with a tampered item (400), a ciphertext below `min_decryption_version` (`... (too old)`), and a
+delete without `deletion_allowed`. The Python drivers also record, per step, the field names of the response `data`:
+they are the same for the gateway, Vault and OpenBao, except Vault's `key_usages` and `latest_version_type` and
+OpenBao's `soft_deleted` in the key information.
 
 ## Response diff
 
@@ -58,15 +83,22 @@ $env:KEYSGATEWAY_VAULTSHARP_CLIENT = "$PWD\interop\vaultsharp\bin\VaultSharpInte
 dotnet test --project tests\KeysGateway.Vault.Tests -- --filter-class "*VaultClientInteropTests"
 ```
 
+The test host serves the KV mounts `secret` and `tde` and the Transit mount `transit`. The Transit cases are
+`Vault_client_runs_the_transit_scenario_over_https` (hvac, bao, vault-cli, vaultsharp); a vault CLI call can take a minute
+on a slow machine, so they may run for several minutes.
+
 `KEYSGATEWAY_INTEROP_REPORT_DIR` saves each run's JSON lines. Without the variables, the cases are reported as skipped.
 
 Against the reference server directly:
 
 ```powershell
-. interop\vault-clients\openbao-dev.ps1          # OpenBao dev on 127.0.0.1:8210; sets KG_OPENBAO_*
+. interop\vault-clients\openbao-dev.ps1          # OpenBao dev on 127.0.0.1:8210 with secret/, tde/ and transit/; sets KG_OPENBAO_*
 # or: . interop\vault-clients\openbao-dev.ps1 -Port 8230 -Bao "$env:LOCALAPPDATA\Programs\vault\vault.exe"
 $env:KG_VAULT_TOKEN = $env:KG_OPENBAO_TOKEN; $env:KG_VAULT_SCOPED_TOKEN = $env:KG_OPENBAO_SCOPED_TOKEN
 interop\vault-clients\.venv\Scripts\python.exe -I interop\vault-clients\hvac_interop.py --addr $env:KG_OPENBAO_ADDR --target openbao
+interop\vault-clients\.venv\Scripts\python.exe -I interop\vault-clients\transit_hvac_interop.py --addr $env:KG_OPENBAO_ADDR --target openbao
+interop\vault-clients\.venv\Scripts\python.exe -I interop\vault-clients\transit_cli_interop.py --addr $env:KG_OPENBAO_ADDR --target openbao
+interop\vaultsharp\bin\VaultSharpInterop.exe --scenario transit --addr $env:KG_OPENBAO_ADDR --target openbao
 Stop-Process -Id $env:KG_OPENBAO_PID
 ```
 
@@ -91,3 +123,5 @@ Stop-Process -Id $env:KG_OPENBAO_PID
   lookup-self, `system` on `sys/mounts`, empty on the UI mounts endpoint. The gateway now matches all four.
 - **Not implemented (accepted in the diff):** Vault's actor attribution in metadata (`created_by`, `deleted_by`,
   `last_updated_by`). The gateway's log records the principal for KV reads, writes and metadata deletion, not in responses.
+- **Not run:** Ceph was not run against the gateway, here or in the
+  [Confluent CSFLE run](../confluent-csfle/README.md).

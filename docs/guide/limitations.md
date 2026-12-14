@@ -112,14 +112,19 @@ Only the following is implemented. Everything else gets a Vault-style error.
 | KV v2 metadata | `GET metadata/<path>`, `LIST` (method or `?list=true`), `POST`/`PUT metadata/<path>`, `DELETE metadata/<path>` |
 | KV v2 versions | `POST delete/<path>`, `undelete/<path>`, `destroy/<path>` |
 | KV v2 config | `GET config` only |
-| System | `GET sys/mounts`, `GET sys/mounts/<path>`, `GET sys/internal/ui/mounts[/<path>]`, `GET auth/token/lookup-self` |
+| Transit | `keys/<name>` (create, read, delete), `LIST keys`, `keys/<name>/config`, `keys/<name>/rotate`, `encrypt`, `decrypt`, `rewrap`, `datakey/plaintext` and `datakey/wrapped` (single and batch), with `aes256-gcm96` keys |
+| System | `GET sys/mounts`, `GET sys/mounts/<path>`, `GET sys/internal/ui/mounts[/<path>]`, `GET auth/token/lookup-self`, `POST`/`PUT auth/token/renew-self` |
 | Unauthenticated | `sys/health`, `sys/seal-status`, `sys/leader` |
 
 Not implemented:
 
 - **Auth methods** other than the static gateway tokens: no AppRole, certificate, Kubernetes, userpass or other methods.
-  Tokens cannot be created, renewed or revoked through the API; they live in the configuration.
-- **Policies, leases, response wrapping, transit, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
+  Tokens cannot be created or revoked through the API; `renew-self` is answered but renews nothing. Tokens live in the
+  configuration.
+- **Transit beyond encryption with `aes256-gcm96` keys:** no other key types (RSA, ECDSA, Ed25519, ChaCha20, HMAC keys),
+  no derived or convergent keys, no automatic rotation, and none of the endpoints `hmac`, `sign`, `verify`, `hash`,
+  `random`, `export`, `backup`, `restore`, `trim`, `cache-config` and `keys/<name>/import`.
+- **Policies, leases, response wrapping, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
 - **Mount management:** mounts come from the configuration (`Vault:Mounts`); they cannot be enabled, tuned or disabled
   through the API.
 - **`delete_version_after`** is reported as `0s` and not applied.
@@ -132,6 +137,36 @@ Not implemented:
   Secrets Manager and 18 KiB on Key Vault, including envelope overhead).
 
 One known status difference from HashiCorp Vault: malformed JSON gets 400 (as OpenBao does), where Vault answers 500.
+
+### Transit: deliberate differences from Vault
+
+The Transit engine was compared request by request with HashiCorp Vault 2.2.2 and OpenBao 2.7.3
+(`interop/vault-clients/transit-compare`). Statuses, error texts and response fields match, except:
+
+- **Features not implemented** are refused with 400 and a short reason, where Vault accepts them: key types other than
+  `aes256-gcm96`, `derived`, `exportable`, `allow_plaintext_backup`, a non-zero `auto_rotate_period` (also in
+  `keys/<name>/config`), a `nonce`, a non-empty `associated_data`, and an encrypt that would auto-create a derived key
+  (a context in its first item). Endpoints the gateway does not serve (`hmac`, `sign`, `export`, `backup` and the others)
+  answer 404 `unsupported path`.
+- **Ciphertext versions** must be written as Vault writes them: `vault:v0:` and versions with leading zeros
+  (`vault:v01:`) are refused, where Vault reads them as version 1.
+- **A batch item without its `plaintext` or `ciphertext`** fails on its own (400 with the item's error), where Vault and
+  OpenBao refuse the whole request with 500.
+- **Texts on which Vault and OpenBao disagree** keep the gateway's text: a ciphertext version that is negative
+  (`vault:v-1:`), not a number, or not followed by a colon (`invalid ciphertext: version number could not be decoded`),
+  and a `nonce` on a key that does not use one.
+- **A request with both `type` and `key_size`** is checked for `key_size` first, so the error text can differ from
+  Vault's.
+- **A request body with a duplicated field name** (in the body or in a batch item) is refused with 400 `invalid value in
+  request body`, where Vault uses the last value.
+- **Key information** has neither Vault's `key_usages` and `latest_version_type` nor OpenBao's `soft_deleted`.
+- **`config` with `min_decryption_version: 0`** sets 1 without the warning Vault adds.
+- **`renew-self`** answers like `lookup-self` (`data`, no `auth` block): tokens are configured, so there is nothing to
+  renew.
+- **Router errors** (`permission denied`, `unsupported path`, `unsupported operation`) are sent as the bare text, as on
+  KV mounts, without Vault's `1 error occurred:` wrapping.
+- **`sys/mounts`** entries have no plugin metadata (`plugin_version`, `running_plugin_version`, `running_sha256`,
+  `deprecation_status`) and no `uuid`, as for KV mounts.
 
 ## Destroy and deletion
 
@@ -159,8 +194,14 @@ One known status difference from HashiCorp Vault: malformed JSON gets 400 (as Op
   SQLite to a future PostgreSQL store.
 - **No KEK re-wrap job.** Records keep the KEK version they were wrapped with. AWS automatic rotation and Azure key
   versions keep old records readable; there is no tool to re-wrap them under a new key.
-- **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names and KV versions as they were created.
-  Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata, `max_versions`) are lost.
+- **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names, KV versions and Transit key versions
+  as they were created. Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata,
+  `max_versions`, the Transit settings `min_decryption_version`, `min_encryption_version` and `deletion_allowed`) are lost.
+- **Rebuild and deleted Transit keys.** Each Transit key version record carries the generation of its key (a deleted key
+  and a later key with the same name are different generations). When the records of a deleted key were never retired,
+  a rebuild restores only the newest generation of each name and reports the earlier generations' records as conflicts;
+  they remain in the material store as orphans. If the newest generation was itself deleted and retired, an earlier
+  generation whose records were never retired comes back.
 
 ## Security residuals
 
@@ -169,6 +210,8 @@ These are summarized here; details are in [security.md](security.md#accepted-ris
 - Rollback of non-destroy changes in the metadata store is not detected.
 - Caches are per instance: another instance can serve a copy cached before a Destroy until restart or eviction
   (ciphertext cache) or for at most 5 minutes (plaintext cache).
+- Transit keys are held unwrapped in process memory while they are cached (15 minutes by default). The key document is
+  read fresh for every request, so a rotation, a deletion or a raised `min_decryption_version` still applies at once.
 - Without `RootKeyCheck`, an Azure RSA KEK allows root-key substitution by someone with store-write access and the public
   key.
 - The KMIP client of pg_tde 2.3.0 does not verify the server certificate.

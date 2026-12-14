@@ -24,6 +24,12 @@ public sealed record ConsistencyReport
     /// <summary>Gets the number of KV versions across all containers.</summary>
     public int KvVersions { get; init; }
 
+    /// <summary>Gets the number of Transit key documents (one per key generation, deleted ones included).</summary>
+    public int TransitKeys { get; init; }
+
+    /// <summary>Gets the number of Transit key versions across all key documents.</summary>
+    public int TransitVersions { get; init; }
+
     /// <summary>Gets the number of material records listed in the material store.</summary>
     public int MaterialRecords { get; init; }
 

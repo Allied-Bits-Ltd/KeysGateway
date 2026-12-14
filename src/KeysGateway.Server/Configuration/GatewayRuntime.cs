@@ -29,6 +29,7 @@ namespace KeysGateway.Server.Configuration;
 /// <param name="MaterialStores">The material stores by backend name (for the admin commands).</param>
 /// <param name="RateLimiter">The per-principal rate limit, or <see langword="null"/> if disabled.</param>
 /// <param name="PlaintextCache">The plaintext cache, or <see langword="null"/> if disabled.</param>
+/// <param name="TransitKeyCache">The cache of unwrapped Transit key versions, or <see langword="null"/> if disabled.</param>
 internal sealed record GatewayRuntime(
     NamespaceRegistry Registry,
     KmipServerOptions? Kmip,
@@ -40,4 +41,5 @@ internal sealed record GatewayRuntime(
     IReadOnlyDictionary<string, IMetadataStore> MetadataStores,
     IReadOnlyDictionary<string, IMaterialStore> MaterialStores,
     KeysGateway.Core.Diagnostics.PrincipalRateLimiter? RateLimiter,
-    KeysGateway.Core.Storage.PlaintextCache? PlaintextCache);
+    KeysGateway.Core.Storage.PlaintextCache? PlaintextCache,
+    KeysGateway.Core.Transit.TransitKeyCache? TransitKeyCache);

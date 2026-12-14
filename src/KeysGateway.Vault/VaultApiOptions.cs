@@ -3,6 +3,7 @@ using System.Text;
 
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Security;
+using KeysGateway.Core.Transit;
 
 namespace KeysGateway.Vault;
 
@@ -13,6 +14,9 @@ public sealed class VaultApiOptions
 {
     /// <summary>Gets the KV v2 mounts.</summary>
     public IList<KvMount> Mounts { get; } = [];
+
+    /// <summary>Gets the Transit mounts.</summary>
+    public IList<TransitMount> TransitMounts { get; } = [];
 
     /// <summary>Gets the access tokens (stored only as keyed hashes).</summary>
     public IList<VaultTokenEntry> Tokens { get; } = [];

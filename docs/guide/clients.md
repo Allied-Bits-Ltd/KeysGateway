@@ -5,7 +5,7 @@ KeysGateway speaks two protocols:
 | Protocol | Default endpoint | Client authentication | Typical client |
 |---|---|---|---|
 | KMIP 1.0–1.4 and 2.0 (TTLV over TLS) | TCP 5696 | TLS client certificate, matched by a client rule; optional username and password as a second factor | pg_tde KMIP provider, MySQL and MongoDB keyrings, PyKMIP, SecureBlackbox |
-| Vault-compatible KV v2 API | `https://0.0.0.0:8200` | Vault token (`X-Vault-Token` or `Authorization: Bearer`) | pg_tde Vault v2 provider, MySQL and MongoDB keyrings, `vault` and `bao` CLIs, hvac, VaultSharp |
+| Vault-compatible API (KV v2 and Transit) | `https://0.0.0.0:8200` | Vault token (`X-Vault-Token` or `Authorization: Bearer`) | pg_tde Vault v2 provider, MySQL and MongoDB keyrings, `vault` and `bao` CLIs, hvac, VaultSharp, Spring Vault, a Kubernetes KMS plugin, Confluent field encryption |
 
 Each client identity (client rule or token) belongs to exactly one namespace. A client sees only the keys and secrets of
 its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.md](configuration.md) for every setting.
@@ -24,8 +24,18 @@ its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.
 | OpenBao `bao` CLI | 2.7.3 | Vault KV v2 | 21 of 21 steps |
 | hvac (Python) | 2.4.0 | Vault KV v2 | 21 of 21 steps |
 | VaultSharp (.NET) | 1.17.5.1 | Vault KV v2 | 21 of 21 steps |
+| HashiCorp `vault` CLI | 2.2.2 | Vault Transit | 19 of 19 steps |
+| OpenBao `bao` CLI | 2.7.3 | Vault Transit | 19 of 19 steps |
+| hvac (Python) | 2.4.0 | Vault Transit | 24 of 24 steps |
+| VaultSharp (.NET) | 1.17.5.1 | Vault Transit | 19 of 19 steps |
+| Spring Vault (Java, `VaultTransitTemplate`) | 4.1.2 | Vault Transit | 17 of 17 steps |
+| vault-kubernetes-kms plugin (tag `v1.4.0`, commit `a4ce7ca04aa211fefa6610dd2d695b89f9c65a32`) with Kubernetes KMS v2, in kind 0.33.0 (Kubernetes 1.37.0) | v1.4.0 | Vault Transit | every step passed: Secrets encrypted in etcd, key rotation, rewrite of all Secrets (`interop/kubernetes-kms`) |
+| Confluent client-side field encryption (Python client `confluent-kafka` with the `ENCRYPT` rule and the Vault KMS driver) | 2.16.2 | Vault Transit | every step passed, with a real Kafka 4.4.0; its Schema Registry was the client's in-memory one (`mock://`), not a Schema Registry server (`interop/confluent-csfle`) |
 
-All of these runs used the SQLite stores and the development key protector. In addition, pg_tde 2.2.2 has been run end
+All of these runs used the SQLite stores and the development key protector, except that the Kubernetes KMS and Confluent runs
+used in-memory stores. Every Transit client except the last two also passes the same scenario against HashiCorp Vault 2.2.2 and OpenBao
+2.7.3 dev servers, and the Transit engine was compared with both request by request (see
+[Transit: deliberate differences from Vault](limitations.md#transit-deliberate-differences-from-vault)). In addition, pg_tde 2.2.2 has been run end
 to end against gateways that use the live cloud services: with the AWS backend (KMS and Secrets Manager) and with the
 Azure backend (Key Vault keys and secrets), 72 of 72 checks each (all except the SQLite backup check). The MySQL,
 MongoDB and other client runs have not been repeated against the cloud backends. See
@@ -111,10 +121,12 @@ See [cli.md](cli.md) for the exact output.
 }
 ```
 
-- A mount is a KV v2 engine at a path. `WriteOnce` (the default) refuses a second write to a path whose latest version
+- A mount is a KV v2 engine (the default) or a Transit engine (`"Type": "Transit"`, see
+  [Transit](#transit-encryption-as-a-service)) at a path. `WriteOnce` (the default) refuses a second write to a path whose latest version
   exists and is not destroyed, also after a soft delete. Use it for database keys, which must never change. `Versioned`
   gives standard Vault semantics.
-- A token may use every mount of its namespace, or only the mounts listed in its `Mounts`.
+- A token may use every mount of its namespace, KV and Transit mounts alike, or only the mounts listed in its `Mounts`.
+  List the mounts in every token.
 - Paths resolve to the mount with the longest matching prefix. A pg_tde mount path such as `tde/data/global-key`
   therefore works with a mount named `tde`.
 - `X-Vault-Namespace` is supported: its value is put in front of the request path before the mount is looked up, and
@@ -465,6 +477,7 @@ All paths are under `/v1/`.
 | `sys/health` | GET, HEAD | no |
 | `sys/seal-status`, `sys/leader` | GET | no |
 | `auth/token/lookup-self` | GET | yes |
+| `auth/token/renew-self` | POST, PUT | yes |
 | `sys/mounts`, `sys/mounts/<mount>` | GET | yes |
 | `sys/internal/ui/mounts`, `sys/internal/ui/mounts/<path>` | GET | yes |
 | `<mount>/config` | GET | yes |
@@ -472,6 +485,11 @@ All paths are under `/v1/`.
 | `<mount>/metadata/<path>` | GET, POST and PUT (`max_versions`, `cas_required`, `custom_metadata`), DELETE | yes |
 | `<mount>/metadata/<folder>/` | LIST, or GET with `?list=true` | yes |
 | `<mount>/delete/<path>`, `<mount>/undelete/<path>`, `<mount>/destroy/<path>` | POST, PUT (`versions`) | yes |
+| Transit: `<mount>/keys/<name>` | POST, PUT (create), GET (read), DELETE | yes |
+| Transit: `<mount>/keys` | LIST, or GET with `?list=true` | yes |
+| Transit: `<mount>/keys/<name>/config`, `<mount>/keys/<name>/rotate` | POST, PUT | yes |
+| Transit: `<mount>/encrypt/<name>`, `decrypt/<name>`, `rewrap/<name>` | POST, PUT (single, or `batch_input`) | yes |
+| Transit: `<mount>/datakey/plaintext/<name>`, `datakey/wrapped/<name>` | POST, PUT | yes |
 
 Notes:
 
@@ -482,7 +500,8 @@ Notes:
 - Mounts cannot be created or changed through the API; they come from the configuration.
 - Request bodies are limited to 1 MiB.
 - Metadata responses do not contain Vault's `created_by`, `deleted_by` and `last_updated_by` fields.
-- The gateway does not issue, renew or revoke tokens, and has no auth methods other than configured tokens.
+- `auth/token/renew-self` answers like `lookup-self`: tokens are configured, so there is nothing to renew.
+- The gateway does not issue or revoke tokens, and has no auth methods other than configured tokens.
 
 ### Command-line clients (vault, bao)
 
@@ -520,6 +539,116 @@ hvac's `patch` reads the secret and writes it back with check-and-set, so it nee
 Create the client with `TokenAuthMethodInfo` and use `V1.Secrets.KeyValue.V2` with `mountPoint: "<mount>"`. To trust
 a private CA, validate the server certificate against it in `PostProcessHttpClientHandlerAction`. See
 `interop/vaultsharp/Program.cs` for the tested code.
+
+### Transit (encryption as a service)
+
+Add a Transit mount and give the application a token that may encrypt and decrypt:
+
+```json
+"Mounts": [ { "Path": "transit", "Namespace": "app-a", "Type": "Transit" } ],
+"Tokens": [
+  { "Name": "app-1", "Namespace": "app-a", "TokenHash": "<64-hex-characters-from-token-create>",
+    "Permissions": [ "TransitClient" ], "Mounts": [ "transit" ] }
+]
+```
+
+`TransitClient` is `Encrypt`, `Decrypt` and `ReadMetadata`. What each request needs:
+
+| Request | Permissions |
+|---|---|
+| `encrypt`, `datakey` | `Encrypt` |
+| `decrypt` | `Decrypt` |
+| `rewrap` | `Encrypt` and `Decrypt` |
+| read a key (`latest_version`, versions, settings) | `ReadMetadata` |
+| list keys | `Locate` |
+| create a key; `encrypt` to a name that does not exist yet (it creates the key) | `Create` |
+| `rotate`, `config` | `Lifecycle` |
+| delete a key | `Destroy`, with `AllowDestroy` on the namespace and `deletion_allowed` set on the key |
+
+Let an administrator create and rotate the keys, so that the applications need `TransitClient` and nothing else. A key
+is created with `vault write -f transit/keys/<name>`; its type is `aes256-gcm96`.
+
+The gateway reads requests as Vault does, so clients that send more or less than the documentation shows still work:
+POST or PUT, no body on create and rotate, `key_version` as a number or a string, `null` fields, any or no `Content-Type`,
+an empty `context`, and a non-empty `context` on a key that is not derived (it is ignored, so a client that sends one on
+every call works). The ciphertext has the form `vault:v<N>:` followed by padded base64. Plaintext and ciphertext are
+never written to the log.
+
+The examples use the mount `transit` and a key `<key>`.
+
+#### Command-line clients
+
+```sh
+export VAULT_ADDR=https://<gateway-host>:8200
+export VAULT_CACERT=<path-to-ca.pem>
+export VAULT_TOKEN=<token>
+
+vault write -f transit/keys/<key>
+vault write transit/encrypt/<key> plaintext=$(printf '%s' 'hello' | base64)
+vault write transit/decrypt/<key> ciphertext=<vault:v1:...>
+vault write -f transit/keys/<key>/rotate
+vault write transit/rewrap/<key> ciphertext=<vault:v1:...>
+vault write -f transit/datakey/plaintext/<key>
+vault read transit/keys/<key>
+vault list transit/keys
+```
+
+For `bao`, use `BAO_ADDR`, `BAO_CACERT` and `BAO_TOKEN`. The tested commands also include `key_version=1`, batches (JSON on
+standard input with `-`), `datakey/wrapped` with `bits=512`, `transit/keys/<key>/config` and `delete`.
+
+#### hvac (Python)
+
+```python
+import base64, hvac
+client = hvac.Client(url="https://<gateway-host>:8200", token="<token>", verify="<path-to-ca.pem>")
+t = client.secrets.transit
+t.create_key(name="<key>", key_type="aes256-gcm96", mount_point="transit")
+ct = t.encrypt_data(name="<key>", plaintext=base64.b64encode(b"hello").decode(), mount_point="transit")["data"]["ciphertext"]
+t.decrypt_data(name="<key>", ciphertext=ct, mount_point="transit")["data"]["plaintext"]
+```
+
+`rotate_key`, `rewrap_data`, `generate_data_key`, `update_key_configuration`, `delete_key` and `batch_input` were run too.
+hvac's `update_key_configuration` refuses, on the client side, to set `min_encryption_version` equal to
+`min_decryption_version`.
+
+#### VaultSharp (.NET)
+
+Use `vaultClient.V1.Secrets.Transit` with `mountPoint: "transit"`, for example `EncryptAsync(key, new
+EncryptRequestOptions { Base64EncodedPlainText = ... }, "transit")`. VaultSharp sends every field of its request models,
+with the default values (`exportable: false`, `auto_rotate_period: 0`, `min_decryption_version: 0`); the gateway accepts
+them. See `interop/vaultsharp/TransitScenario.cs` for the tested code.
+
+#### Spring Vault (Java)
+
+```java
+VaultTransitOperations transit = vaultTemplate.opsForTransit("transit");
+String ciphertext = transit.encrypt("<key>", "hello");
+String plaintext = transit.decrypt("<key>", ciphertext);
+```
+
+Spring Vault sends `key_version` as a JSON string, which the gateway accepts. A batch with a failed item gets 400 from the
+gateway, as from Vault, which `VaultTransitTemplate` raises as an exception instead of returning per-item results. See
+`interop/spring-vault` for the tested code.
+
+#### Kubernetes KMS (Secrets encryption at rest)
+
+The community vault-kubernetes-kms plugin (tag `v1.4.0`; the commit is in `interop/kubernetes-kms/README.md`) wraps the
+data-encryption-key seeds of kube-apiserver with a Transit key, through Kubernetes KMS v2. Point the plugin at the gateway
+and at the mount and key (the tested run used `transit` and `kms`). It authenticates with a token, calls
+`auth/token/lookup-self` at start-up, and then sends `PUT` to `encrypt` and `decrypt` and reads `latest_version` from
+`GET keys/<key>` as the KMS key ID. Its token needs `Encrypt`, `Decrypt` and `ReadMetadata` on the mount, which is
+`TransitClient`. After a `rotate` the plugin reports the new key ID and kube-apiserver wraps new seeds with the new
+version; Secrets wrapped earlier still read, and rewriting all Secrets moves them to the new version. Rotating the key
+needs `Lifecycle`: give it to an administrator's token, not to the plugin's.
+
+#### Confluent client-side field encryption
+
+Confluent's `ENCRYPT` rule with the `hcvault` KMS driver uses a Transit key as the key-encryption key: it sends
+`POST transit/encrypt/<key>` to wrap each new data key and `POST transit/decrypt/<key>` to unwrap it, with an empty
+`context`. The key must exist already (the client never creates one), and the token needs `Encrypt` and `Decrypt`. The
+KEK's key ID in the schema registry is the key's URL, `https://<gateway-host>:8200/transit/keys/<key>`, so the gateway
+certificate must carry that host name. The tested run used the Python client (`confluent-kafka` 2.16.2) with a real Kafka
+and the client's in-memory Schema Registry, not a Schema Registry server, and the mount `transit`.
 
 ## What clients see on errors
 
@@ -560,7 +689,7 @@ Errors use Vault's format, `{"errors":["<message>"]}`, and every response has `C
 | 403 | `permission denied` | missing or unknown token, a mount outside the token's scope, or a missing permission |
 | 403 | `preflight capability check returned 403, ...` | `sys/internal/ui/mounts/<path>` for a path the token cannot use (the CLIs' preflight) |
 | 404 | (empty `errors`) | secret, version or folder not found; an empty list; a deleted or destroyed version (with the full envelope and `data.data` null) |
-| 404 | `unsupported path` | a path under a mount that is not a KV v2 endpoint |
+| 404 | `unsupported path` | a path under a mount that is not an endpoint of the mount's type (KV v2 or Transit) |
 | 405 | `unsupported operation` | method not supported on that path |
 | 409 | `concurrent modification; retry the request` | too many concurrent writes to one secret |
 | 413 | `request body too large` | body over 1 MiB |
@@ -568,5 +697,18 @@ Errors use Vault's format, `{"errors":["<message>"]}`, and every response has `C
 | 429 | `request path "<path>": rate limit quota exceeded` | rate limit; the response has `Retry-After: 1` |
 | 500 | `internal error` | integrity failure, for example a KEK that refuses to unwrap or a `RootKeyCheck` mismatch |
 | 503 | `backend temporarily unavailable` | material store or KEK service unavailable |
+
+Transit errors use the same format and, for the requests the gateway serves, Vault's texts, for example:
+
+| Status | Example messages | Cause |
+|---|---|---|
+| 400 | `cipher: message authentication failed` | a ciphertext that was changed, cut short, or made by another key |
+| 400 | `ciphertext or signature version is disallowed by policy (too old)` | the version is below the key's `min_decryption_version` |
+| 400 | `invalid ciphertext: version is too new`, `invalid ciphertext: no prefix` | a ciphertext that is not from this key |
+| 400 | `error deleting policy <name>: deletion is not allowed for this key` | delete of a key whose `deletion_allowed` is false |
+| 403 | `permission denied` | a missing permission, also an `encrypt` that would have to create the key without `Create` |
+
+A batch with a failed item gets 400 (a rewrap batch gets 200), with a `batch_results` entry for every item and an `error`
+in each failed one; `partial_failure_response_code` in the request sets the status when only some items fail.
 
 For pg_tde's own messages and what to do about them, see [troubleshooting.md](troubleshooting.md).

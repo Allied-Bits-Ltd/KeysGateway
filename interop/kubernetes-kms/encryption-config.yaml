@@ -1,0 +1,14 @@
+# kube-apiserver encryption configuration: Secrets are encrypted with KMS v2 through the vault-kubernetes-kms plugin.
+# Secrets written before encryption was enabled stay readable through the identity provider until they are rewritten.
+kind: EncryptionConfiguration
+apiVersion: apiserver.config.k8s.io/v1
+resources:
+  - resources:
+      - secrets
+    providers:
+      - kms:
+          apiVersion: v2
+          name: vault-kubernetes-kms
+          endpoint: unix:///opt/kms/vaultkms.socket
+          timeout: 10s
+      - identity: {}

@@ -18,6 +18,22 @@ The first release.
 
 - KMIP server: KMIP 1.0–1.4 and 2.0 over TTLV, with mutual TLS.
 - Vault-compatible KV v2 API, with the `sys` calls that Vault clients make.
+- Vault-compatible API: a Transit secrets engine. A `Vault:Mounts` entry with `Type: Transit` serves `aes256-gcm96` keys
+  with versions: `encrypt`, `decrypt`, `rewrap` and `datakey` (single and batch), and key create, read, list, rotate,
+  config and delete. Requests and answers follow Vault's, and the differences are listed in the limitations guide. Tested
+  with the `vault` and `bao` CLIs, hvac, VaultSharp, Spring Vault, the vault-kubernetes-kms plugin with Kubernetes KMS v2,
+  and Confluent client-side field encryption.
+- New permissions `Encrypt` and `Decrypt` (`rewrap` needs both), and `TransitClient`, a preset of `Encrypt`, `Decrypt` and
+  `ReadMetadata`.
+- Operations: Transit events 1500-1599 (core) and 4200-4299 (Vault API), the Transit operation classes in metrics and
+  audit events, the `retire-transit` reconciler step, and Transit keys in `admin check` and `admin rebuild-metadata`.
+- Vault-compatible API: `Vault:Mounts` entries take a `Type` (`Kv`, the default, or `Transit`) and a `Description`;
+  `sys/mounts` lists Transit mounts with the type `transit`. Two mounts of one namespace may not share a path, whatever
+  their types.
+- Vault-compatible API: `Cache:TransitKeyTtl` (default 15 minutes, 0 to 24 hours) and `Cache:TransitKeyCapacity`
+  (default 10,000, 0 to 1,000,000) set the cache of unwrapped Transit key versions.
+- Vault-compatible API: `auth/token/renew-self` answers like `lookup-self` (the tokens are configured, so there is
+  nothing to renew).
 - AWS backend: KMS key protector and Secrets Manager material store.
 - Azure backend: Key Vault key protector and Key Vault secrets material store.
 - SQLite metadata and material stores, and a development key protector (refused in Production mode).

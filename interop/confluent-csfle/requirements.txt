@@ -1,0 +1,1 @@
+confluent-kafka[avro,schemaregistry,rules]==2.16.2

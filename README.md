@@ -3,7 +3,7 @@
 [![CI](https://github.com/Allied-Bits-Ltd/KeysGateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Allied-Bits-Ltd/KeysGateway/actions/workflows/ci.yml)
 
 KeysGateway is a key-management gateway. It gives databases and applications a **KMIP server** and a
-**HashiCorp-Vault-compatible KV v2 API**, and keeps the keys in cloud key-management services:
+**HashiCorp-Vault-compatible API** (KV v2 secrets and a Transit encryption engine), and keeps the keys in cloud key-management services:
 
 - **AWS:** KMS wraps the keys; Secrets Manager stores them.
 - **Azure:** Key Vault keys wrap them; Key Vault secrets store them.
@@ -12,6 +12,10 @@ KeysGateway is a key-management gateway. It gives databases and applications a *
 
 Its first target client is [Percona pg_tde](https://docs.percona.com/pg-tde/) (Transparent Data Encryption for
 PostgreSQL), which can use either protocol.
+
+The Vault API also serves a **Transit engine**: encryption as a service, with versioned AES-256-GCM keys that never
+leave the gateway (encrypt, decrypt, rewrap, data keys, batches). See
+[Transit keys](docs/guide/concepts.md#transit-keys-vault).
 
 KeysGateway is written in C# for .NET 10. It uses the official AWS and Azure SDKs, Microsoft's .NET and ASP.NET Core
 libraries (including `Microsoft.Data.Sqlite` with SQLite), and the Allied Bits Tlumach library for message
@@ -44,6 +48,7 @@ Version 1.0.0, released on 13 December 2026.
 |---|---|
 | KMIP 1.0–1.4 and 2.0 over TTLV, mutual TLS | Implemented; OASIS test vectors and a whole-engine fuzzer |
 | Vault KV v2 API and the `sys` calls clients make | Implemented |
+| Vault Transit engine (`aes256-gcm96` keys) | Implemented; tested with the `vault` and `bao` CLIs, hvac, VaultSharp, Spring Vault, a Kubernetes KMS v2 plugin and Confluent client-side field encryption, and compared request by request with HashiCorp Vault and OpenBao |
 | pg_tde 2.2.2 and 2.3.0 | End-to-end tested: KMIP and Vault providers, WAL encryption, rotation, standby, outage |
 | Vault clients | Tested with hvac, VaultSharp and the `vault` and `bao` CLIs, and compared with OpenBao and HashiCorp Vault |
 | Percona Server for MySQL 8.4 | End-to-end tested: KMIP and Vault keyrings, encrypted tablespaces, redo, undo and binary logs, master key rotation, outage |

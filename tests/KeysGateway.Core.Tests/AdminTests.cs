@@ -6,8 +6,11 @@ using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 using KeysGateway.Storage;
+using KeysGateway.TestUtilities;
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace KeysGateway.Core.Tests;
@@ -178,6 +181,154 @@ public sealed class AdminTests
         Assert.Equal(newer.Uid, Assert.Single((await service.LocateAsync(env.Admin, new LocateQuery { Name = "shared" }, Ct)).Ids).Value);
     }
 
+    [Fact]
+    public async Task Check_CountsTransitRecordsAsReferenced()
+    {
+        using Env env = new();
+        using TransitService transit = env.NewTransit();
+        await env.CreateTransitKeyAsync(transit, "orders", rotations: 1);
+        await env.CreateTransitKeyAsync(transit, "gone", deletionAllowed: true);
+        await transit.DeleteKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "gone", Ct);
+
+        ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: true, Ct);
+
+        Assert.Empty(report.Findings);
+        Assert.Equal(2, report.TransitKeys);
+        Assert.Equal(3, report.TransitVersions);
+        Assert.Equal(3, report.MaterialRecords);
+        Assert.Equal(2, report.MaterialVerified); // the deleted key's version is not live
+    }
+
+    [Fact]
+    public async Task Check_ReportsMissingTransitRecord()
+    {
+        using Env env = new();
+        using TransitService transit = env.NewTransit();
+        await env.CreateTransitKeyAsync(transit, "orders", rotations: 1);
+        MaterialRecordInfo first = (await env.RecordsAsync())[0];
+        await env.Fixture.Material.ScheduleDeletionAsync(new MaterialPartition(env.Id), first.Id, DeletionMode.Purge, Ct);
+
+        ConsistencyReport report = await MetadataConsistencyChecker.CheckAsync(env.Namespace, deep: false, Ct);
+
+        ConsistencyFinding missing = Assert.Single(report.Findings);
+        Assert.Equal("MATERIAL_MISSING", missing.Code);
+        Assert.Equal(FindingSeverity.Error, missing.Severity);
+        Assert.StartsWith(MetadataLayout.TransitPrefix, missing.Subject, StringComparison.Ordinal);
+        Assert.Matches("#v[12]$", missing.Subject);
+    }
+
+    [Fact]
+    public async Task Rebuild_RestoresTransitKey()
+    {
+        using Env env = new();
+        using TransitService transit = env.NewTransit();
+        await env.CreateTransitKeyAsync(transit, "orders", rotations: 1, deletionAllowed: true);
+        await transit.ConfigureKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "orders", new TransitKeyConfigChange { MinDecryptionVersion = 1, MinEncryptionVersion = 2 }, Ct);
+        string ciphertext;
+        using (KeyMaterial plaintext = KeyMaterial.CopyFrom(Encoding.UTF8.GetBytes("payload")))
+        {
+            TransitItemResult encrypted = Assert.Single(await transit.EncryptAsync(
+                env.TransitAdmin, env.Fixture.TransitMount, "orders", [new TransitItem { Plaintext = plaintext, KeyVersion = 2 }], null, Ct));
+            ciphertext = encrypted.Ciphertext!;
+        }
+
+        await env.CreateTransitKeyAsync(transit, "gone", deletionAllowed: true);
+        await transit.DeleteKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "gone", Ct);
+
+        GatewayNamespace target = env.Namespace with { Metadata = new InMemoryMetadataStore() };
+        using CollectingLoggerFactory logs = new();
+        RebuildReport report = await new MetadataRebuilder(env.Fixture.Clock, logs.CreateLogger("rebuild")) { ListingPassDelay = TimeSpan.Zero }.RebuildAsync(target, Ct);
+
+        CollectingLoggerFactory.LogEntry restored = Assert.Single(logs.Entries, e => e.EventId == 1598);
+        Assert.Equal(LogLevel.Information, restored.Level);
+        Assert.Contains("orders", restored.Message, StringComparison.Ordinal);
+        Assert.Contains("mount transit", restored.Message, StringComparison.Ordinal);
+        CollectingLoggerFactory.LogEntry[] chosen = [.. logs.Entries.Where(e => e.EventId == 1599)];
+        Assert.Equal(2, chosen.Length); // one per version
+        Assert.All(chosen, e => Assert.Equal(LogLevel.Debug, e.Level));
+        Assert.All(chosen, e => Assert.Contains("transit/orders", e.Message, StringComparison.Ordinal));
+
+        Assert.Empty(report.FailedVerification);
+        Assert.Empty(report.Conflicts);
+        Assert.Empty(report.Objects); // not as KMIP objects
+        Assert.Single(report.SkippedDestroyed.Concat(report.SkippedPendingDeletion)); // the deleted key stays deleted
+        RecoveredTransitKey recovered = Assert.Single(report.TransitKeys);
+        Assert.Equal("transit", recovered.Mount);
+        Assert.Equal("orders", recovered.Name);
+        Assert.Equal([1, 2], recovered.Versions);
+
+        using TransitService rebuilt = new(new NamespaceRegistry([target]), env.Fixture.Clock, NullLogger<TransitService>.Instance);
+        TransitKeyInfo? info = await rebuilt.ReadKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "orders", Ct);
+        Assert.NotNull(info);
+        Assert.Equal("aes256-gcm96", info.Type);
+        Assert.Equal(2, info.LatestVersion);
+        Assert.Equal([1, 2], info.Versions.Select(v => v.Version));
+        Assert.Equal(0, info.MinEncryptionVersion); // settings are not recoverable: defaults
+        Assert.False(info.DeletionAllowed);
+        Assert.Null(await rebuilt.ReadKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "gone", Ct));
+        Assert.Equal(["orders"], await rebuilt.ListKeysAsync(env.TransitAdmin, env.Fixture.TransitMount, Ct));
+
+        TransitItemResult decrypted = Assert.Single(await rebuilt.DecryptAsync(
+            env.TransitAdmin, env.Fixture.TransitMount, "orders", [new TransitItem { Ciphertext = ciphertext }], Ct));
+        Assert.Equal("payload", Encoding.UTF8.GetString(decrypted.Plaintext!.Span));
+        decrypted.Plaintext.Dispose();
+
+        ConsistencyReport check = await MetadataConsistencyChecker.CheckAsync(target, deep: true, Ct);
+        Assert.Equal(0, check.Errors);
+        Assert.Equal(1, check.TransitKeys);
+    }
+
+    [Fact]
+    public async Task Rebuild_RestoresTheLiveGenerationOfATransitKey_NotTheUnretiredRecordsOfADeletedOne()
+    {
+        // The deleted key's records were never retired (the store ignores the retirement), so both generations' records
+        // are in the material store, and version 1 exists in both.
+        using Env env = new(new NonRetiringMaterialStore(new InMemoryMaterialStore()));
+        using TransitService transit = env.NewTransit();
+        await env.CreateTransitKeyAsync(transit, "orders", rotations: 2, deletionAllowed: true);
+        await transit.DeleteKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "orders", Ct);
+        await env.CreateTransitKeyAsync(transit, "orders");
+        string ciphertext = await EncryptAsync(transit, env, "payload");
+
+        GatewayNamespace target = env.Namespace with { Metadata = new InMemoryMetadataStore() };
+        using CollectingLoggerFactory logs = new();
+        RebuildReport report = await new MetadataRebuilder(env.Fixture.Clock, logs.CreateLogger("rebuild")) { ListingPassDelay = TimeSpan.Zero }.RebuildAsync(target, Ct);
+
+        RecoveredTransitKey recovered = Assert.Single(report.TransitKeys);
+        Assert.Equal([1], recovered.Versions);
+        RebuildIssue older = Assert.Single(report.Conflicts);
+        Assert.Equal("transit/orders@g1", older.Subject);
+        CollectingLoggerFactory.LogEntry skipped = Assert.Single(logs.Entries, e => e.EventId == 1589);
+        Assert.Equal(LogLevel.Debug, skipped.Level);
+        Assert.Contains("generation 2", skipped.Message, StringComparison.Ordinal);
+        Assert.Contains("3 records of earlier generations", skipped.Message, StringComparison.Ordinal);
+
+        using TransitService rebuilt = new(new NamespaceRegistry([target]), env.Fixture.Clock, NullLogger<TransitService>.Instance);
+        TransitItemResult decrypted = Assert.Single(await rebuilt.DecryptAsync(
+            env.TransitAdmin, env.Fixture.TransitMount, "orders", [new TransitItem { Ciphertext = ciphertext }], Ct));
+        Assert.Equal("payload", Encoding.UTF8.GetString(decrypted.Plaintext!.Span));
+        decrypted.Plaintext.Dispose();
+
+        // The earlier generation's records are left to the operator as orphans, as after any rebuild.
+        ConsistencyReport check = await MetadataConsistencyChecker.CheckAsync(target, deep: true, Ct);
+        Assert.Equal(0, check.Errors);
+        Assert.Equal(3, check.Findings.Count(f => f.Code == "MATERIAL_ORPHANED"));
+
+        // The rebuilt key keeps its generation, so versions added after the rebuild are restored by a later rebuild.
+        await rebuilt.RotateKeyAsync(env.TransitAdmin, env.Fixture.TransitMount, "orders", Ct);
+        GatewayNamespace again = env.Namespace with { Metadata = new InMemoryMetadataStore() };
+        RebuildReport second = await new MetadataRebuilder(env.Fixture.Clock, NullLogger.Instance) { ListingPassDelay = TimeSpan.Zero }.RebuildAsync(again, Ct);
+        Assert.Equal([1, 2], Assert.Single(second.TransitKeys).Versions);
+    }
+
+    private static async Task<string> EncryptAsync(TransitService transit, Env env, string text)
+    {
+        using KeyMaterial plaintext = KeyMaterial.CopyFrom(Encoding.UTF8.GetBytes(text));
+        TransitItemResult encrypted = Assert.Single(await transit.EncryptAsync(
+            env.TransitAdmin, env.Fixture.TransitMount, "orders", [new TransitItem { Plaintext = plaintext }], null, Ct));
+        return encrypted.Ciphertext!;
+    }
+
     private sealed class Env : IDisposable
     {
         public Env(IMaterialStore? material = null)
@@ -199,6 +350,38 @@ public sealed class AdminTests
         public NamespaceId Id => Fixture.Namespace;
 
         public GatewayNamespace Namespace => Fixture.Registry.GetNamespace(Fixture.Namespace);
+
+        public GatewayPrincipal TransitAdmin => Admin with
+        {
+            Permissions = GatewayPermissions.TransitClient | GatewayPermissions.Create | GatewayPermissions.Locate | GatewayPermissions.Lifecycle | GatewayPermissions.Destroy,
+        };
+
+        public TransitService NewTransit() => new(Fixture.Registry, Fixture.Clock, NullLogger<TransitService>.Instance);
+
+        public async Task CreateTransitKeyAsync(TransitService transit, string name, int rotations = 0, bool deletionAllowed = false)
+        {
+            Assert.True(await transit.CreateKeyAsync(TransitAdmin, Fixture.TransitMount, name, new TransitKeySettings(), Ct));
+            for (int i = 0; i < rotations; i++)
+            {
+                await transit.RotateKeyAsync(TransitAdmin, Fixture.TransitMount, name, Ct);
+            }
+
+            if (deletionAllowed)
+            {
+                await transit.ConfigureKeyAsync(TransitAdmin, Fixture.TransitMount, name, new TransitKeyConfigChange { DeletionAllowed = true }, Ct);
+            }
+        }
+
+        public async Task<List<MaterialRecordInfo>> RecordsAsync()
+        {
+            List<MaterialRecordInfo> list = [];
+            await foreach (MaterialRecordInfo info in Fixture.Material.ListAsync(new MaterialPartition(Fixture.Namespace), Ct))
+            {
+                list.Add(info);
+            }
+
+            return list;
+        }
 
         // 4 objects (one activated, one destroyed) and 2 KV secrets with 3 versions in all.
         public async Task<(ManagedObject Named, ManagedObject Destroyed)> PopulateAsync()
@@ -224,6 +407,29 @@ public sealed class AdminTests
             Kv.Dispose();
             Fixture.Dispose();
         }
+    }
+
+    /// <summary>Ignores the retirement of records (tagging and deletion), as if it had failed every time.</summary>
+    private sealed class NonRetiringMaterialStore(IMaterialStore inner) : IMaterialStore
+    {
+        public MaterialStoreCapabilities Capabilities => inner.Capabilities;
+
+        public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+            => inner.PutAsync(partition, id, record, cancellationToken);
+
+        public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.GetAsync(partition, id, cancellationToken);
+
+        public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+            => Task.FromResult<DateTimeOffset?>(null);
+
+        public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, CancellationToken cancellationToken)
+            => inner.ListAsync(partition, cancellationToken);
     }
 
     /// <summary>Flips the last byte of chosen records on read.</summary>

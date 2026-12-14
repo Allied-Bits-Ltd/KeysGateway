@@ -88,7 +88,14 @@ internal static class EffectiveConfigurationLog
         logger.LogEffectiveVault(Flag(vault.Enabled), vault.Url, vault.Mounts.Count, vault.Tokens.Count, List(vault.Tokens.Select(t => t.Name)), Text(vault.TokenPepperFile), vault.TokenPepperEnvironmentVariable);
         foreach (MountConfiguration mount in vault.Mounts)
         {
-            logger.LogEffectiveVaultMount(mount.Path, mount.Namespace, mount.WritePolicy, mount.MaxVersions, Flag(mount.CasRequired));
+            if (string.Equals(mount.Type, MountConfiguration.TransitType, StringComparison.Ordinal))
+            {
+                logger.LogEffectiveVaultTransitMount(mount.Path, mount.Namespace);
+            }
+            else
+            {
+                logger.LogEffectiveVaultMount(mount.Path, mount.Namespace, mount.WritePolicy ?? MountConfiguration.DefaultWritePolicy, mount.MaxVersions, Flag(mount.CasRequired));
+            }
         }
 
         foreach (TokenConfiguration token in vault.Tokens)
@@ -97,7 +104,7 @@ internal static class EffectiveConfigurationLog
         }
 
         logger.LogEffectiveHealth(Flag(config.Health.Enabled), Text(config.Health.Url), Duration(config.Health.Interval));
-        logger.LogEffectiveLimits(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst, Duration(config.Cache.PlaintextTtl), Duration(config.ReconcileInterval));
+        logger.LogEffectiveLimits(config.RateLimit.PermitsPerSecond, config.RateLimit.Burst, Duration(config.Cache.PlaintextTtl), Duration(config.Cache.TransitKeyTtl), config.Cache.TransitKeyCapacity, Duration(config.ReconcileInterval));
         logger.LogEffectiveLocalization(Text(config.Localization.Culture), Flag(config.Localization.LocalizeProtocolMessages));
     }
 

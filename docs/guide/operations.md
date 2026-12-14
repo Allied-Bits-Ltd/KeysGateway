@@ -63,7 +63,10 @@ Metrics use the .NET `Meter` named `KeysGateway`. There is no built-in exporter.
 
 - `protocol` is `kmip` or `vault`.
 - `operation` is the KMIP operation name, or a fixed Vault class such as `kv-data-read`, `kv-data-write`, `kv-list`,
-  `kv-metadata-read`, `sys-mounts`, `sys-health` or `token-lookup-self`.
+  `kv-metadata-read`, `sys-mounts`, `sys-health`, `token-lookup-self` or `token-renew-self`. Transit requests have
+  the classes `transit-key-create`, `transit-key-read`, `transit-key-list`, `transit-key-config`, `transit-key-rotate`,
+  `transit-key-delete`, `transit-encrypt`, `transit-decrypt`, `transit-rewrap`, `transit-datakey`, and
+  `transit-unknown` for paths the gateway does not serve.
 - `outcome` is one of `success`, `denied`, `not_found`, `rejected`, `rate_limited`, `unavailable`, `error`.
 
 Tags never contain names, identifiers, paths or principals.
@@ -84,7 +87,7 @@ audit protocol=<kmip|vault> principal=<rule-or-token-name> remote=<address> name
 |---|---|---|
 | `principal` | client rule name, or `(unmatched certificate)` | token name, or `(unauthenticated)` |
 | `operation` | KMIP operation | operation class, as in the metrics |
-| `target` | the object's unique identifier (requested, or returned by Register and Create) | mount and secret path |
+| `target` | the object's unique identifier (requested, or returned by Register and Create) | mount and secret path; for Transit, mount, endpoint and key name (`transit/encrypt/orders`) |
 | `detail` | `Success` or the KMIP result reason | the HTTP status |
 
 - KMIP: one event per batch item. A refused message (unmatched certificate, failed header credential, rate limit) gets
@@ -120,7 +123,7 @@ and that no two messages share an ID:
 
 | Range | Project | Messages |
 |---|---|---|
-| 1000–1999 | `KeysGateway.Core` | objects, namespaces, KV, metadata rebuild |
+| 1000–1999 | `KeysGateway.Core` | objects, namespaces, KV, Transit, metadata rebuild |
 | 2000–3999 | `KeysGateway.Kmip` | KMIP operations (2xxx) and connections (3xxx) |
 | 4000–4999 | `KeysGateway.Vault` | Vault API |
 | 5000–6999 | `KeysGateway.Server` | reconciler, backup, readiness, start-up (5xxx); configuration reload (6xxx) |
@@ -144,6 +147,12 @@ The events logged today:
 | 1101, 1102 | Information | `KV read ...`, `KV write ...` | none |
 | 1103 | Warning | `KV metadata deleted in {Mount} by {Principal}` | expected only for deliberate deletions |
 | 1104 | Warning | `KV material cleanup in {Mount} deferred: {Reason}` | the reconciler retries |
+| 1510, 1511 | Information | `Transit key {Key} created in {Mount} ...`, `Transit key {Key} in {Mount} rotated to version {Version} ...` | none |
+| 1512 | Information | `Transit key {Key} in {Mount} configured by {Principal}: {Changes}` | none; lists each changed setting as old -> new |
+| 1513 | Warning | `Transit material cleanup in {Mount} deferred: {Reason}` | an unused key version record from a lost race was left in the material store; no key is affected |
+| 1590 | Information | `Transit key {Key} deleted in {Mount} by {Principal}: ...` | expected only for deliberate deletions; ciphertext under the key can no longer be decrypted |
+| 1592 | Warning | `Transit material retirement in {Mount} deferred: {Reason}` | the reconciler retries |
+| 1598 | Information | `Rebuild of {Namespace}: recovered Transit key {Key} in mount {Mount} ...` | written by `admin rebuild-metadata`; the key has default settings, set them again |
 | 1201–1205 | Warning, Information | metadata rebuild steps | written by `admin rebuild-metadata` |
 | 2002 | Warning | `Denied {Count} batch items from unknown client {Remote}` | add or fix a client rule |
 | 2003 | Information | `KMIP {Operation} by {Principal} failed: {Reason}` | client-side error |
@@ -162,7 +171,7 @@ The events logged today:
 | 4001 | Warning | `Vault request from {Remote} denied: invalid or missing token` | check the client's token |
 | 4010 | Warning | `Vault request of {Principal} from {Remote} refused: rate limit exceeded` | see rate limiting |
 | 4012 | Error | `Vault request failed unexpectedly: {ExceptionType}` | report it |
-| 5001–5004 | Information, Warning | `Reconciler ...` | see the reconciler |
+| 5001–5005 | Information, Warning | `Reconciler ...` | see the reconciler |
 | 5101 | Information | `Material database backed up to {File}` | none |
 | 5102 | Error | `Backup of the material database {Database} FAILED ({Error}); it holds the only copy of the keys` | fix at once |
 | 5201, 5202 | Information, Error | `Readiness check {Check} ({Component}) ...` | see readiness |
@@ -333,6 +342,52 @@ file of each project.
 | 1400 | Debug | Rate limit: refused {Permits} permits for {Principal} over {Protoco... | Rate limit refused (principal or remote host, protocol, bucket) |
 | 1401 | Debug | Rate limit: refused {Permits} permits for {Principal} over {Protoco... | Rate limit refused: more permits than the burst |
 | 1402 | Trace | Rate limit: {Permits} permits granted to {Principal} over {Protocol} | Rate limit permit granted |
+| 1500 | Trace | Transit key cache hit: record {RecordId} in {Namespace} | Transit key cache hit |
+| 1501 | Trace | Transit key cache miss: record {RecordId} in {Namespace} | Transit key cache miss |
+| 1502 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} e... | Transit key cache entry expired |
+| 1503 | Trace | Transit key cache: stored record {RecordId} in {Namespace} for {Ttl... | Transit key cache entry stored, with its lifetime |
+| 1504 | Debug | Transit key cache at its capacity of {Capacity} entries: {Expired} ... | Transit key cache at capacity: expired and evicted counts |
+| 1505 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} w... | Transit key cache entry evicted (oldest first) |
+| 1506 | Trace | Transit key cache: the entry for record {RecordId} in {Namespace} w... | Transit key cache entry removed |
+| 1507 | Debug | Transit key cache cleared: {Count} entries zeroed | Transit key cache cleared on dispose |
+| 1520 | Debug | Transit {Operation} by {Principal}: mount {Mount} in namespace {Na... | Transit operation started (mount, namespace, key, backends) |
+| 1521 | Debug | Transit {Operation} by {Principal} on mount {Mount}, key {Key} refu... | Transit operation refused; error code and reason |
+| 1522 | Debug | Transit {Operation} by {Principal} refused: permission-missing {Mi... | Transit refusal: missing permission |
+| 1523 | Debug | Transit {Operation} by {Principal} refused: the client is bound to... | Transit refusal: mount of another namespace |
+| 1524 | Debug | Transit {Operation} {Mount}/{Key}: key-not-found | Transit key not found |
+| 1525 | Debug | Transit create {Mount}/{Key}: the key exists (latest version {Vers... | Transit create of an existing key; left unchanged |
+| 1526 | Debug | Transit {Operation} {Mount}/{Key}: version {Version} stored as mat... | Transit key version stored (record id, material length) |
+| 1527 | Debug | Transit {Operation} {Mount}/{Key} refused: unsupported-field {Field} | Transit refusal: a setting the gateway does not implement |
+| 1528 | Debug | Transit rotate {Mount}/{Key} refused: too-many-versions ({Versions... | Transit refusal: version cap reached |
+| 1529 | Debug | Transit config {Mount}/{Key} refused: {Reason} ({Field} {Value}; l... | Transit config refused: negative, above-latest, below-min-decryption |
+| 1530 | Debug | Transit list {Mount}: {Count} keys | Transit list result count |
+| 1531 | Debug | Transit config {Mount}/{Key}: nothing changed | Transit config without changes |
+| 1532 | Debug | Transit {Mount}: material record {RecordId} purged ({Reason}) | Transit record of a lost race purged |
+| 1540 | Trace | Transit {Mount}/{Key}: live generation {Generation}, latest versio... | Transit key document loaded |
+| 1541 | Trace | Transit {Mount}/{Key}: no live key ({Generations} earlier generati... | Transit key document absent |
+| 1542 | Trace | Transit {Operation} {Mount}/{Key}: lost a compare-and-swap to a co... | Transit compare-and-swap retry |
+| 1550 | Debug | Transit {Operation} {Mount}/{Key}: version {Version} used (request... | Transit key version chosen (requested, latest, min decrypt/encrypt); once per version and request |
+| 1551 | Debug | Transit {Operation} {Mount}/{Key} refused: {Reason} (version {Vers... | Transit item refused, with its reason code; logged for single-item requests only (a batch logs its refused items at Trace as 1552 and the counts at Debug as 1553) |
+| 1552 | Trace | Transit {Operation} {Mount}/{Key}: batch item {Index}: {Outcome} (... | Transit batch item outcome (ok or reason code); batches only |
+| 1553 | Debug | Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed ... | Transit request outcome: items, failed items by reason, duration |
+| 1554 | Debug | Transit {Mount}/{Key}: version {Version} taken from the key cache | Transit key version taken from the key cache |
+| 1555 | Debug | Transit {Mount}/{Key}: version {Version} not in the key cache; rea... | Transit key version not in the key cache |
+| 1556 | Debug | Transit {Mount}/{Key}: the cached copy of version {Version} does n... | Transit cached key version did not match the key document; discarded |
+| 1557 | Debug | Transit {Mount}/{Key}: version {Version} unwrapped from material r... | Transit key version unwrapped, with duration |
+| 1558 | Debug | Transit encrypt {Mount}/{Key}: the key does not exist; creating it... | Transit encrypt auto-creates a missing key |
+| 1559 | Debug | Transit encrypt {Mount}/{Key}: the key does not exist and is not c... | Transit encrypt does not auto-create a missing key: permission-missing, not-requested |
+| 1560 | Debug | Transit {Operation} {Mount}/{Key} refused: batch-too-large ({Items... | Transit refusal: batch-too-large |
+| 1561 | Debug | Transit datakey {Mount}/{Key} refused: invalid-bits {Bits} | Transit datakey refused: invalid-bits |
+| 1562 | Debug | Transit datakey {Mount}/{Key}: {Length}-byte data key encrypted un... | Transit data key generated (length, version, plaintext returned) |
+| 1563 | Trace | Transit {Operation} {Mount}/{Key}: {Items} items; {PlaintextBytes}... | Transit request shape: item count, lengths of plaintext, ciphertext and context |
+| 1589 | Debug | Rebuild of {Namespace}: Transit {Mount}/{Key} restored from gener... | Rebuild: a Transit key restored from its newest generation, and how many records of earlier generations were left out |
+| 1591 | Debug | Transit delete {Mount}/{Key} refused: {Reason} | Transit delete refused: deletion-not-allowed, destruction-disabled |
+| 1593 | Debug | Transit {Mount}/{Key} version {Version}: material record {RecordI... | Transit retirement: record tagged destroyed |
+| 1594 | Debug | Transit {Mount}/{Key} version {Version}: deletion of material rec... | Transit retirement: backend deletion requested |
+| 1595 | Debug | Transit {Mount}/{Key} version {Version}: deletion of material rec... | Transit retirement: deletion not yet due |
+| 1596 | Debug | Transit {Mount}/{Key} version {Version}: material record {RecordI... | Transit retirement: record already gone |
+| 1597 | Debug | Transit retirement in namespace {Namespace}: {Keys} keys pending,... | Transit retirement pass summary, with saves lost to a concurrent change |
+| 1599 | Debug | Rebuild of {Namespace}: Transit {Mount}/{Key} version {Version} h... | Rebuild: record chosen for a Transit key version, and how many different materials claimed it |
 
 #### KMIP
 
@@ -404,12 +459,16 @@ file of each project.
 | 4123 | Debug | `Vault token refused: it matches none of the {Count} configured tokens` | unknown token |
 | 4124 | Debug | `Configured Vault token {TokenName} was skipped: its hash is not hexadecimal` | unreadable configured hash |
 | 4125 | Debug | `Vault tokens replaced: {Count} tokens ({Names})` | token list reloaded |
+| 4200 | Trace | `Vault Transit request {Method} {Path} routed: operation ..., mount ... (namespace ...), endpoint ..., key ...` | the Transit route that matched |
+| 4201 | Trace | `Vault Transit {Operation} {Mount}/{Key} body: fields [...], batch_input {BatchItems} items with fields [...]; lengths ...` | Transit body shape; field names and lengths of plaintext, ciphertext and context, never values |
+| 4202 | Debug | `Vault Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed (batch: ...); answered {Status}` | outcome of an encrypt, decrypt or rewrap request |
+| 4203 | Debug | `Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}` | a request field refused: `bad-base64`, `invalid-value`, `unsupported-field`, `missing-batch-input`, `context-in-some-items` (a batch with a context in some items only) |
 | 5010 | Debug | `Reconciliation cycle started: {Count} namespaces` | cycle start |
 | 5011 | Debug | `Reconciled namespace {Namespace} in {ElapsedMs} ms: ...` | per-namespace result |
 | 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |
 | 5013 | Debug | `Namespace {Namespace} skipped by the reconciler ...` | skipped namespace |
 | 5014 | Debug | `Reconciliation cycle completed in {ElapsedMs} ms ...` | cycle end |
-| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration |
+| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration; the steps are `lookup`, `abandon-registrations`, `retire-objects`, `retire-kv` and `retire-transit` |
 | 5110 | Debug | `Material store backup of backend {Backend} scheduled ...` | backup schedule |
 | 5111 | Debug | `Material store backup of backend {Backend} written to {File} in {ElapsedMs} ms` | backup succeeded |
 | 5112 | Debug | `Material store backup of backend {Backend} failed at step {Step} ...` | which step failed |
@@ -429,6 +488,7 @@ file of each project.
 | 5329 | Trace | `Backend {Backend} built: store {StoreClass}, protector {ProtectorClass} ...` | component classes |
 | 5330 | Trace | `Reloadable settings built ...` | reload build |
 | 5331 | Debug | `The configuration was rejected after {ElapsedMs} ms with {Count} problems; no components were built` | the configuration check before building failed |
+| 5332 | Debug | `Vault Transit mount {Mount}: namespace {Namespace}` | effective configuration of a Transit mount |
 | 5380, 5381 | Debug | `Admin command {Command} started ...`, `... finished with exit code ...` | admin commands |
 | 6010, 6011 | Debug | `Configuration reload triggered: ...` | reload trigger (configuration, or certificate/CA/pepper file) |
 | 6012–6014 | Trace | file poll, debounce, restart fingerprint (short hash prefixes) | reload internals |
@@ -577,10 +637,13 @@ they match.
 - the MAC of every metadata document, and that each document sits under the key its content implies;
 - the stored index fields against the documents;
 - that every name has an index entry, no name is held by two live objects, and no name entry points at nothing;
-- that every live object and KV version has its material record, not destroyed or pending deletion;
+- that every live object, KV version and Transit key version has its material record, not destroyed or pending
+  deletion;
 - with `--deep`, that every live material record decrypts and matches its MAC. This costs one KEK call per record.
 
-Findings never contain key material, secret values or names. The check only reads.
+Findings never contain key material, secret values or names. The check only reads. Its report counts the Transit key
+documents (one per key generation, deleted ones included) and the Transit key versions next to the objects and KV
+secrets; the summary line that `admin check` prints does not show these two counts yet.
 
 | Code | Severity | Meaning |
 |---|---|---|
@@ -590,11 +653,12 @@ Findings never contain key material, secret values or names. The check only read
 | `KEY_MISMATCH` | error | a document sits under the wrong key |
 | `INDEX_MISMATCH` | error | stored index fields differ from the document; Locate or LIST may be wrong |
 | `NAME_INDEX_MISSING`, `NAME_DANGLING`, `NAME_GENERATIONS`, `DUPLICATE_NAME` | error | name index problems |
-| `MATERIAL_POINTER` | error | an object or KV version has no valid material pointer |
+| `MATERIAL_POINTER` | error | an object, KV version or Transit key version has no valid material pointer |
 | `MATERIAL_MISSING` | error | a live object's material record is missing |
 | `MATERIAL_DELETED` | error | a live object's material record is destroyed or scheduled for deletion |
 | `MATERIAL_INTEGRITY` | error | `--deep`: a record does not decrypt or does not match |
 | `KV_VERSIONS` | error | a KV container has duplicate or impossible versions |
+| `TRANSIT_VERSIONS` | error | a Transit key document has duplicate versions or versions above its latest version |
 | `MATERIAL_ORPHANED` | warning | a material record that no metadata refers to, for example from an interrupted request |
 | `UNKNOWN_KEY` | warning | a metadata key that no gateway component writes |
 | `EMPTY` | info | the namespace has no metadata yet |
@@ -626,8 +690,11 @@ document is refused too, instead of a new root key being created. A malformed va
 re-creates one namespace's metadata from the material records, into a new SQLite file.
 
 What you get back: each object with its original identifier, its creation-time state, names and groups, marked
-Recovered; each KV secret with its versions. What is lost: every later change (activation, revocation, attribute and
-name changes), soft deletions, KV settings (`max_versions`, `cas_required` and custom metadata return to defaults).
+Recovered; each KV secret with its versions; each Transit key with its versions and key type. What is lost: every
+later change (activation, revocation, attribute and name changes), soft deletions, KV settings (`max_versions`,
+`cas_required` and custom metadata return to defaults) and Transit key settings (`min_decryption_version`,
+`min_encryption_version` and `deletion_allowed` return to defaults).
+The rebuild report lists the recovered Transit keys; the summary line that `admin rebuild-metadata` prints does not count them yet.
 Destroyed and pending-deletion records are skipped and never come back. If two objects claim one name, the newest gets
 it. The rebuild creates a new root key.
 
@@ -695,14 +762,17 @@ For a KMIP object:
 
 The reconciler runs in every instance every `ReconcileInterval` (default 5 minutes). In each namespace it abandons
 interrupted registrations and removes their orphaned material, and it advances the material retirement of destroyed
-objects and destroyed KV versions; if the backend was unavailable at destroy time, it retries. The work is idempotent.
-Logs: 5001 (`Reconciler abandoned ...`), 5003 and 5004 (`Reconciler advanced the material retirement ...` of objects
-and of KV versions), 5002 (`Reconciler failed in namespace ...`).
+objects, destroyed KV versions and the versions of deleted Transit keys; if the backend was unavailable at destroy time,
+it retries. The work is idempotent. The step `retire-transit` advances the retirement of the material records of deleted Transit
+keys, as `retire-kv` does for KV (events 1593-1597 at Debug show each record). Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
+the material retirement ...` of objects, of KV versions and of Transit key versions), 5002 (`Reconciler failed in
+namespace ...`).
 
 On AWS, tagging a record destroyed needs the `secretsmanager:UpdateSecretVersionStage` permission.
 
 For Vault, destroying versions and deleting metadata need the same permission and `AllowDestroy`. Soft delete and
-undelete need only `Lifecycle`.
+undelete need only `Lifecycle`. Deleting a Transit key needs both too, and the key's `deletion_allowed`; all its
+versions are destroyed under the destroy policy, like the versions of a deleted KV secret.
 
 ## Upgrading
 

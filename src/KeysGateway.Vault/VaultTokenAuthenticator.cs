@@ -3,6 +3,7 @@ using System.Text;
 
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Security;
+using KeysGateway.Core.Transit;
 using KeysGateway.Vault.Translations;
 
 using Microsoft.Extensions.Logging;
@@ -107,13 +108,26 @@ public sealed class VaultTokenAuthenticator
         return (new GatewayPrincipal(match.Name, match.Namespace, match.Permissions, "vault-token"), match);
     }
 
-    /// <summary>Returns the mounts a token may use.</summary>
+    /// <summary>Returns the KV mounts a token may use.</summary>
     /// <param name="entry">The token entry.</param>
     /// <returns>The mounts.</returns>
     public IEnumerable<KvMount> MountsFor(VaultTokenEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
         return options.Mounts.Where(m => m.Namespace == entry.Namespace
+            && (entry.Mounts.Count == 0 || entry.Mounts.Contains(m.Path, StringComparer.Ordinal)));
+    }
+
+    /// <summary>
+    /// Returns the Transit mounts a token may use. A token's mount list names mounts of either type; an empty list
+    /// covers every mount of the token's namespace, of both types.
+    /// </summary>
+    /// <param name="entry">The token entry.</param>
+    /// <returns>The mounts.</returns>
+    public IEnumerable<TransitMount> TransitMountsFor(VaultTokenEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        return options.TransitMounts.Where(m => m.Namespace == entry.Namespace
             && (entry.Mounts.Count == 0 || entry.Mounts.Contains(m.Path, StringComparer.Ordinal)));
     }
 }
