@@ -28,8 +28,9 @@ for ($i = 0; $i -lt 50; $i++) {
 }
 if ($LASTEXITCODE -ne 0) { Stop-Process -Id $proc.Id; throw "Dev server did not start; see $log" }
 
-# The dev server already mounts secret/ as KV v2. Add tde/ (KV v2) and a token that may use only tde/.
+# The dev server already mounts secret/ as KV v2. Add tde/ (KV v2), transit/ (Transit) and a token that may use only tde/.
 & $Bao secrets enable -path=tde -version=2 kv | Out-Null
+& $Bao secrets enable transit | Out-Null
 'path "tde/*" { capabilities = ["create", "read", "update", "delete", "list"] }' | & $Bao policy write kg-scoped - | Out-Null
 $scoped = (& $Bao token create -policy=kg-scoped -format=json | ConvertFrom-Json).auth.client_token
 Remove-Item Env:BAO_TOKEN, Env:VAULT_TOKEN

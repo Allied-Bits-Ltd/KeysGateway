@@ -1,7 +1,8 @@
-// Vault KV v2 interoperability check with VaultSharp (a test tool, never a gateway dependency).
+// Vault interoperability check with VaultSharp (a test tool, never a gateway dependency).
 //
-// The same scenario as interop/vault-clients/hvac_interop.py. Tokens come from KG_VAULT_TOKEN / KG_VAULT_SCOPED_TOKEN;
-// nothing secret is printed. With --cacert, the server certificate must chain to that CA and match the host name.
+// The KV v2 scenario of interop/vault-clients/hvac_interop.py, or with --scenario transit the Transit scenario of
+// interop/vault-clients/transit_hvac_interop.py (TransitScenario.cs). Tokens come from KG_VAULT_TOKEN /
+// KG_VAULT_SCOPED_TOKEN (the Transit scenario needs only the first); nothing secret is printed. With --cacert, the server certificate must chain to that CA and match the host name.
 //
 // Output: one JSON object per line per step, then a summary line.
 
@@ -18,6 +19,7 @@ using VaultSharp.V1.SecretsEngines.KeyValue.V2;
 
 string? addr = null, caCert = null, target = null;
 string prefix = "vaultsharp";
+string scenario = "kv";
 for (int i = 0; i < args.Length - 1; i += 2)
 {
     switch (args[i])
@@ -26,13 +28,14 @@ for (int i = 0; i < args.Length - 1; i += 2)
         case "--cacert": caCert = args[i + 1]; break;
         case "--target": target = args[i + 1]; break;
         case "--prefix": prefix = args[i + 1]; break;
+        case "--scenario": scenario = args[i + 1]; break;
         default: Console.Error.WriteLine("unknown option " + args[i]); return 2;
     }
 }
 
-if (addr is null || target is not ("gateway" or "openbao" or "vault"))
+if (addr is null || target is not ("gateway" or "openbao" or "vault") || scenario is not ("kv" or "transit"))
 {
-    Console.Error.WriteLine("usage: VaultSharpInterop --addr <url> --target gateway|openbao|vault [--cacert <pem>] [--prefix <p>]");
+    Console.Error.WriteLine("usage: VaultSharpInterop --addr <url> --target gateway|openbao|vault [--cacert <pem>] [--prefix <p>] [--scenario kv|transit]");
     return 2;
 }
 
@@ -49,6 +52,12 @@ IVaultClient Client(string token) => new VaultClient(new VaultClientSettings(add
 });
 
 IVaultClient client = Client(Environment.GetEnvironmentVariable("KG_VAULT_TOKEN") ?? throw new InvalidOperationException("KG_VAULT_TOKEN"));
+JsonSerializerOptions json = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+if (scenario == "transit")
+{
+    return Report(await TransitScenario.RunAsync(client, prefix));
+}
+
 IVaultClient scoped = Client(Environment.GetEnvironmentVariable("KG_VAULT_SCOPED_TOKEN") ?? throw new InvalidOperationException("KG_VAULT_SCOPED_TOKEN"));
 IKeyValueSecretsEngineV2 kv = client.V1.Secrets.KeyValue.V2;
 const string Mount = "secret";
@@ -207,25 +216,29 @@ await Step("write_once_mount", async () =>
     return "second write refused";
 }, gatewayOnly: true);
 
-JsonSerializerOptions json = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-foreach (Dictionary<string, object> r in results)
-{
-    Console.WriteLine(JsonSerializer.Serialize(r, json));
-}
+return Report(results);
 
-var executed = results.Where(r => !r.ContainsKey("skipped")).ToList();
-bool passed = executed.All(r => (bool)r["passed"]);
-string version = typeof(VaultClient).Assembly.GetName().Version?.ToString() ?? "?";
-Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object>
+int Report(List<Dictionary<string, object>> stepResults)
 {
-    ["summary"] = true,
-    ["client"] = "VaultSharp " + version,
-    ["target"] = target,
-    ["passed"] = passed,
-    ["steps"] = executed.Count,
-    ["skipped"] = results.Count - executed.Count,
-}, json));
-return passed ? 0 : 1;
+    foreach (Dictionary<string, object> r in stepResults)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(r, json));
+    }
+
+    var executed = stepResults.Where(r => !r.ContainsKey("skipped")).ToList();
+    bool passed = executed.All(r => (bool)r["passed"]);
+    string version = typeof(VaultClient).Assembly.GetName().Version?.ToString() ?? "?";
+    Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object>
+    {
+        ["summary"] = true,
+        ["client"] = "VaultSharp " + version,
+        ["target"] = target,
+        ["passed"] = passed,
+        ["steps"] = executed.Count,
+        ["skipped"] = stepResults.Count - executed.Count,
+    }, json));
+    return passed ? 0 : 1;
+}
 
 async Task Step(string name, Func<Task<string>> body, bool gatewayOnly = false)
 {

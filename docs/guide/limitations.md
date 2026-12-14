@@ -142,7 +142,7 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 - **Features not implemented** are refused with 400 and a short reason, where Vault accepts them: key types other than
   `aes256-gcm96`, `derived`, `exportable`, `allow_plaintext_backup`, a non-zero `auto_rotate_period` (also in
   `keys/<name>/config`), a `nonce`, a non-empty `associated_data`, and an encrypt that would auto-create a derived key
-  (a context in its first item). Endpoints outside the first version (`hmac`, `sign`, `export`, `backup` and the others)
+  (a context in its first item). Endpoints the gateway does not serve (`hmac`, `sign`, `export`, `backup` and the others)
   answer 404 `unsupported path`.
 - **Ciphertext versions** must be written as Vault writes them: `vault:v0:` and versions with leading zeros
   (`vault:v01:`) are refused, where Vault reads them as version 1.
