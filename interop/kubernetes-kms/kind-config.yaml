@@ -1,0 +1,24 @@
+# kind cluster for the Kubernetes KMS v2 interop run. Test tool only.
+#
+# The cluster starts without encryption at rest: the API server only gets the two host directories it needs later
+# (the encryption configuration and the plugin's socket). run.sh then loads the plugin image, starts the plugin as a
+# static pod and adds --encryption-provider-config to the API server's manifest, as for an existing cluster.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraVolumes:
+            - name: kms-config
+              hostPath: /etc/kubernetes/kms
+              mountPath: /etc/kubernetes/kms
+              readOnly: true
+              pathType: DirectoryOrCreate
+            - name: kms-socket
+              hostPath: /opt/kms
+              mountPath: /opt/kms
+              pathType: DirectoryOrCreate

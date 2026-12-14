@@ -15,7 +15,9 @@ of them is a gateway dependency.
 
 The Transit engine also has its own request-by-request reference comparison and known-answer vectors: see
 [transit-compare](transit-compare/README.md). Spring Vault runs in a container: see
-[spring-vault](../spring-vault/README.md).
+[spring-vault](../spring-vault/README.md). Two products that use Transit as their KMS run in containers too: Kubernetes
+Secrets encryption at rest through a KMS v2 plugin ([kubernetes-kms](../kubernetes-kms/README.md)) and Confluent
+client-side field-level encryption ([confluent-csfle](../confluent-csfle/README.md)).
 
 ## The scenario (21 steps)
 
