@@ -71,6 +71,48 @@ function Get-DockerArguments([string[]] $Arguments) {
 }
 function Invoke-Docker([string[]] $Arguments) { Invoke-KgNative -File $docker -Arguments (Get-DockerArguments $Arguments) }
 
+# When the engine is reached over ssh, the ssh destination (user@host) and port, else $null. 'docker cp' sends its data
+# through a pipe, and the Windows ssh client sends from a pipe at about 1 MB/s (from a file or with scp: 6-25 MB/s), so
+# large files are uploaded with scp and copied into the container by the docker CLI on the host itself.
+function Get-SshEngine {
+    $uri = $DockerHost
+    if ($DockerContext) {
+        $uri = "$(& $docker @('context', 'inspect', $DockerContext, '--format', '{{.Endpoints.docker.Host}}') 2>$null)".Trim()
+    }
+    if ($uri -and $uri -match '^ssh://(?<destination>([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+)(:(?<port>[0-9]{1,5}))?/?$') {
+        return [pscustomobject]@{ Destination = $Matches['destination']; Port = $Matches['port'] }
+    }
+    return $null
+}
+$sshEngine = Get-SshEngine
+
+# Copies files into a directory of the container (the directory exists).
+function Copy-ToContainer([string] $Container, [string[]] $Files, [string] $Directory) {
+    if (-not $sshEngine) {
+        foreach ($file in $Files) { Invoke-Docker @('cp', $file, "${Container}:$Directory/") }
+        return
+    }
+    $sshArguments = @('-o', 'BatchMode=yes') + $(if ($sshEngine.Port) { @('-p', $sshEngine.Port) } else { @() })
+    $scpArguments = @('-o', 'BatchMode=yes', '-q') + $(if ($sshEngine.Port) { @('-P', $sshEngine.Port) } else { @() })
+    # In the home directory, not in /tmp: a snap-packaged Docker cannot read files in /tmp.
+    $remote = "$(& ssh -n @sshArguments $sshEngine.Destination 'mktemp -d "$HOME/kgtest-upload.XXXXXX"')".Trim()
+    if ($LASTEXITCODE -ne 0 -or $remote -notmatch '^/[A-Za-z0-9._/-]+/kgtest-upload\.[A-Za-z0-9]+$') { throw "Could not create a temporary directory on $($sshEngine.Destination)." }
+    try {
+        Write-Host "> scp $(($Files | ForEach-Object { Split-Path -Leaf $_ }) -join ' ') $($sshEngine.Destination):$remote/"
+        & scp @scpArguments @Files "$($sshEngine.Destination):$remote/"
+        if ($LASTEXITCODE -ne 0) { throw "Uploading to $($sshEngine.Destination) with scp failed." }
+        foreach ($file in $Files) {
+            $leaf = Split-Path -Leaf $file
+            Write-Host "> docker cp $leaf ${Container}:$Directory/ (on $($sshEngine.Destination))"
+            & ssh -n @sshArguments $sshEngine.Destination "docker cp '$remote/$leaf' '${Container}:$Directory/'"
+            if ($LASTEXITCODE -ne 0) { throw "docker cp of $leaf into $Container failed on $($sshEngine.Destination)." }
+        }
+    }
+    finally {
+        & ssh -n @sshArguments $sshEngine.Destination "rm -rf -- '$remote'" *> $null
+    }
+}
+
 function Find-Installer([string] $Dir) {
     $found = @(Get-ChildItem -LiteralPath (Join-Path $Dir 'packages') -Filter "keysgateway-*-linux-$Arch-installer.tar.gz" -File -ErrorAction SilentlyContinue)
     if ($found.Count -ne 1) { throw "Expected one keysgateway-*-linux-$Arch-installer.tar.gz in $Dir/packages (found $($found.Count)); run the build with -Packages linux." }
@@ -123,9 +165,7 @@ foreach ($distribution in $Distributions) {
         }
         if (-not $ready) { throw "systemd did not start in $name (state '$systemState')." }
         Invoke-Docker @('exec', $name, 'mkdir', '-p', '/root/kgtest-in/scripts/lib')
-        Invoke-Docker @('cp', $installerN, "${name}:/root/kgtest-in/")
-        Invoke-Docker @('cp', $installerN1, "${name}:/root/kgtest-in/")
-        Invoke-Docker @('cp', (Join-Path $PSScriptRoot 'linux-package-test.sh'), "${name}:/root/kgtest-in/")
+        Copy-ToContainer $name @($installerN, $installerN1, (Join-Path $PSScriptRoot 'linux-package-test.sh')) '/root/kgtest-in'
         $testArguments = @('exec', '-e', 'KG_TEST_DESTRUCTIVE=1', $name, 'bash', '/root/kgtest-in/linux-package-test.sh',
             "/root/kgtest-in/$(Split-Path -Leaf $installerN)", "/root/kgtest-in/$(Split-Path -Leaf $installerN1)")
         if ($ScriptsFromSource) {
