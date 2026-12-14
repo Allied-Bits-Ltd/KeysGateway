@@ -158,6 +158,11 @@ public sealed class VaultClientInteropTests
         {
             // It exited in the meantime.
         }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            // It cannot be stopped (access denied, or it is exiting); the caller's failure, such as the timeout, is
+            // what the test reports.
+        }
     }
 
     [Theory]

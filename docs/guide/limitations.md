@@ -157,6 +157,8 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
   and a `nonce` on a key that does not use one.
 - **A request with both `type` and `key_size`** is checked for `key_size` first, so the error text can differ from
   Vault's.
+- **A request body with a duplicated field name** (in the body or in a batch item) is refused with 400 `invalid value in
+  request body`, where Vault uses the last value.
 - **Key information** has neither Vault's `key_usages` and `latest_version_type` nor OpenBao's `soft_deleted`.
 - **`config` with `min_decryption_version: 0`** sets 1 without the warning Vault adds.
 - **`renew-self`** answers like `lookup-self` (`data`, no `auth` block): tokens are configured, so there is nothing to
@@ -195,9 +197,11 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 - **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names, KV versions and Transit key versions
   as they were created. Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata,
   `max_versions`, the Transit settings `min_decryption_version`, `min_encryption_version` and `deletion_allowed`) are lost.
-- **Rebuild and deleted Transit keys.** A rebuild cannot tell generations apart when old records were never retired (the
-  same as for KV): the version records of a deleted key and of a later key with the same name are merged, and for a
-  version number that both have, the earliest record is kept and a conflict is reported.
+- **Rebuild and deleted Transit keys.** Each Transit key version record carries the generation of its key (a deleted key
+  and a later key with the same name are different generations). When the records of a deleted key were never retired,
+  a rebuild restores only the newest generation of each name and reports the earlier generations' records as conflicts;
+  they remain in the material store as orphans. If the newest generation was itself deleted and retired, an earlier
+  generation whose records were never retired comes back.
 
 ## Security residuals
 

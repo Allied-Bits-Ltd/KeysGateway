@@ -57,7 +57,7 @@ them for anything else.
 
 ## Findings
 
-Run against Vault 2.2.2 and OpenBao 2.7.3. The gateway now matches both in:
+Run against Vault 2.2.2 and OpenBao 2.7.3. The gateway matches both in:
 
 - **Create** answers 200 with the key's information (not 204), also for a key that exists.
 - **Key information** lists only the versions from `min_decryption_version` up (older versions are archived).

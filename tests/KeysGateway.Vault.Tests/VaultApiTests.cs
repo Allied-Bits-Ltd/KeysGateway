@@ -388,6 +388,10 @@ public sealed class VaultApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Post, "/v1/secret/data/shape", adminToken, "{\"data\":[1,2]}")).Status);
         // A duplicated key is accepted with the last value, as Go's JSON decoder in Vault and OpenBao does.
         Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/secret/data/shape", adminToken, "{\"data\":{\"a\":\"1\",\"a\":\"2\"}}")).Status);
+
+        // The Trace body summary ran for that request (counting the duplicated data fields must not change the answer).
+        Assert.Contains(logs.Entries, e => e.EventId == 4115 && e.Level == LogLevel.Trace
+            && e.Message.Contains("top-level fields [data], -1 fields in data", StringComparison.Ordinal));
         Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Post, "/v1/secret/metadata/shape", adminToken, "{\"custom_metadata\":{\"k\":1}}")).Status);
         Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Post, "/v1/secret/metadata/shape", adminToken, "{\"cas_required\":\"yes\"}")).Status);
         (HttpStatusCode status, JsonElement error) = await SendAsync(HttpMethod.Post, "/v1/secret/metadata/shape", adminToken, "{\"max_versions\":{\"x\":1}}");

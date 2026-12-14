@@ -914,6 +914,18 @@ public sealed class TransitApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Errors_DuplicatedFieldName_400()
+    {
+        await CreateAsync("k");
+
+        // A documented difference: Vault uses the last value.
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"plaintext\":\"{SecretBase64}\"}}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("invalid value in request body", Error(response));
+    }
+
+    [Fact]
     public async Task Errors_BackendUnavailable_503()
     {
         await CreateAsync("k");
