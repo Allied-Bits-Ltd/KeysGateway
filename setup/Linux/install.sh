@@ -301,10 +301,12 @@ strip_slashes() {
 }
 
 # check_data_dir <dir>: the data directory must be safe to give to the service: not a system directory, every existing
-# parent owned by root and writable by nobody else (so no other user can replace it), and an existing directory must
-# be empty or hold KeysGateway data. Prints the problem and returns 1 when it cannot be used.
+# parent owned by root and writable by nobody else (so no other user can replace it), an existing directory not
+# writable by its group or others, everything in it owned by root or keysgateway, writable by nobody else and not a
+# link (so no other user can have planted or still change a store or a backup), and an existing directory other than
+# the default must be empty or hold KeysGateway data. Prints the problem and returns 1 when it cannot be used.
 check_data_dir() {
-    local dir=$1 parent owner mode entry
+    local dir=$1 parent owner mode entry service_uid
     if ! is_safe_path "$dir"; then
         warn ShDataDirInvalid Path="$dir"
         return 1
@@ -335,6 +337,21 @@ check_data_dir() {
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
         warn ShDataDirInvalid Path="$dir"
         return 1
+    fi
+    if [ -d "$dir" ]; then
+        mode=$(stat -c %a "$dir") || return 1
+        if (((8#$mode & 8#022) != 0)); then
+            warn ShDataDirWritable Path="$dir" Mode="$mode"
+            return 1
+        fi
+        # The service user may not exist yet (first installation): then only root may own the entries.
+        service_uid=$(id -u keysgateway 2> /dev/null) || service_uid=0
+        entry=$(find "$dir" -mindepth 1 \( -type l -o \( ! -uid 0 ! -uid "$service_uid" \) -o -perm /022 \) -print -quit) \
+            || return 1
+        if [ -n "$entry" ]; then
+            warn ShDataDirForeignEntry Path="$dir" Entry="$entry"
+            return 1
+        fi
     fi
     if [ -d "$dir" ] && [ "$dir" != "$default_data_dir" ]; then
         owner=$(stat -c %U "$dir") || return 1

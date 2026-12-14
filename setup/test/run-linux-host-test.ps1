@@ -10,7 +10,7 @@
 
     Build the two bundles first, both with -Packages linux for the host's architecture:
       pwsh setup/build.ps1 -Targets linux-x64 -Packages linux -DockerContext <name> -ArtifactsDir <dir N>
-      pwsh setup/build.ps1 -Targets linux-x64 -Packages linux -DockerContext <name> -ArtifactsDir <dir N+1> -VersionOverride <higher version>
+      pwsh setup/build.ps1 -Targets linux-x64 -Packages linux -DockerContext <name> -ArtifactsDir <dir N+1> -VersionOverride <higher version> -SkipSigning
     The output is also written to <ArtifactsDir>/logs/linux-host-test-<arch>.log.
 .PARAMETER Host
     The SSH destination, user@host (or a host alias from the SSH configuration).

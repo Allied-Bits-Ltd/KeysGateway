@@ -64,6 +64,42 @@ Steps:
 
 1. Unpack the package. On Linux, `tar -xzf` keeps the permissions (directories and programs 0755, other files 0644,
    owner root). Restrict `data/` to the account that runs the server, because it holds key material (`chmod 700 data`).
+
+   On Windows every file inherits the permissions of its folder, and the defaults are not safe: a folder under
+   `C:\ProgramData` lets every local user read it and create files in it, and one directly under a drive root lets
+   every signed-in user change it. Any local user could then read the private keys and the data, replace the program,
+   or add `config\appsettings.Production.json`, which the server loads as configuration (and reloads while it runs).
+   A folder that you create first and lock afterwards is not safe either: in the moment between, another user can
+   open it, keep it open after the lock, and later move it away and put their own folder in its place. **Before you
+   unpack**, create the folder already locked to you and the administrators. Paste this whole block into PowerShell
+   (Windows PowerShell 5.1 or PowerShell 7); it stops at the first error:
+
+   ```powershell
+   & {
+   $ErrorActionPreference = 'Stop'
+   $path = 'D:\KeysGateway'
+   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   if (Test-Path -LiteralPath $path) { throw "$path already exists: choose a new folder." }
+   # You, SYSTEM (SY) and the Administrators (BA) get full control (FA), nobody else any access, and nothing is inherited (P).
+   $security = New-Object System.Security.AccessControl.DirectorySecurity
+   $security.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$me)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+   $folder = New-Object System.IO.DirectoryInfo $path
+   if ($PSVersionTable.PSVersion.Major -ge 6) { [System.IO.FileSystemAclExtensions]::Create($folder, $security) } else { $folder.Create($security) }
+   # Create does nothing to a folder or link that someone else created a moment before.
+   $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+   $isLink = (Get-Item -LiteralPath $path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint
+   if ($isLink -or @($me, 'S-1-5-32-544') -notcontains $owner -or (Get-ChildItem -LiteralPath $path -Force)) { throw "$path was created by someone else: delete it and choose a new folder." }
+   Write-Host "$path created and locked."
+   }
+   ```
+
+   The folder has these permissions from the moment it exists, so nobody else can add anything to it, or move or
+   replace it. If the block stops because the folder exists, choose a new one: an existing folder may belong to
+   someone else. Then unpack the package into this folder, so that every file inherits its permissions. If you have
+   already unpacked it elsewhere, copy it in only now. When a service account runs the server, give that account read
+   and execute on the package folder and modify on `data` and `logs` (with `icacls`, using full paths), or create the
+   folders as in [Run as a Windows service](deployment.md#run-as-a-windows-service). `icacls D:\KeysGateway\config`
+   must list no `BUILTIN\Users`, `Authenticated Users` or `Everyone` entry.
 2. Create the token pepper, then the configuration. Put the certificates into `config/certs`. Mind the two starting
    points of relative paths:
 
@@ -84,10 +120,9 @@ Steps:
 
    `config help` lists the options and the other backends. See [config init](cli.md#config-init).
 
-   On Linux and other Unix systems `pepper create` writes the pepper readable by its owner only. On Windows the file
-   inherits the permissions of its folder: restrict `config\secrets` to the account that runs the server and the
-   administrators, for example `icacls config\secrets /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
-   (in `cmd.exe`).
+   On Linux and other Unix systems `pepper create` writes the pepper readable by its owner only.
+
+   On Windows, create these files only in a folder locked as in step 1, so that they inherit its permissions.
 3. Check it: `KeysGateway.Server config validate --contentRoot config` ([config validate](cli.md#config-validate)).
 4. Start it with `run.cmd` or `./run.sh`. Stop it with Ctrl+C. With the Development backend, set the environment
    variable named in the configuration (`KEYSGATEWAY_DEVELOPMENT_KEY`) to a base64 key of exactly 32 bytes first. That
@@ -117,9 +152,9 @@ administrator rights. There is an installer for x64 and one for arm64.
 | Configuration | `C:\ProgramData\KeysGateway\config\appsettings.json`; `config\secrets\token-pepper`; `config\certs\` |
 | Data | `C:\ProgramData\KeysGateway\data` (you can choose another folder) |
 | Logs | `C:\ProgramData\KeysGateway\logs`; the installer's own log is `setup.log` there |
-| Service | `KeysGateway`, running as the virtual account `NT SERVICE\KeysGateway`, delayed automatic start, restart on failure |
+| Service | `KeysGateway`, running as the virtual account `NT SERVICE\KeysGateway`, delayed automatic start, restart on failure; only the privileges `SeChangeNotifyPrivilege` and `SeCreateGlobalPrivilege` (no `SeImpersonatePrivilege`) |
 | Event Log source | `KeysGateway` (Application log) |
-| Firewall rule | `KeysGateway`, for the ports that listen beyond this computer |
+| Firewall rule | `KeysGateway`, for the ports that listen beyond this computer, on Domain and Private networks (Public too with `/FIREWALLPUBLIC`). When every connected network is a Public network, as on many cloud virtual machines, the rule applies to none of them: setup says so on its last page and in `setup.log`. Install with `/FIREWALLPUBLIC` (an upgrade or repair with it also works), or make the network Private |
 
 The configuration points `Logging:File:Path` at `C:\ProgramData\KeysGateway\logs\keysgateway.log`. A service has no
 console, so that file is where its Information events, the audit trail included, go. Warnings and errors also go to the
@@ -198,6 +233,7 @@ KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /
 | `/CONFIG=<file>` | an `appsettings.json` to install |
 | `/PEPPERFILE=<file>` | a token pepper file to install |
 | `/NOFIREWALL` | do not create the firewall rule |
+| `/FIREWALLPUBLIC` | let the firewall rule apply on Public networks too (by default it applies to Domain and Private networks only); an upgrade keeps the choice. Needed for remote clients when the computer is connected to Public networks only, as many cloud virtual machines are (often with a cloud firewall or security group in front) |
 | `/NOSTART` | do not start the service |
 | `/PURGECONFIG` | at uninstall: also delete the configuration and logs |
 
@@ -251,7 +287,7 @@ it copies a file:
 |---|---|
 | Upgrade (run a newer setup) | stops the service, replaces the programs, keeps the configuration, pepper, data and start type, and starts the service again only if it was running |
 | Repair (run the same setup again) | the same, and re-creates a service that was deleted by hand (stopped) |
-| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent). It never deletes the data directory. With an evaluation configuration (Development backend), the development key is deleted with the service, so a later installation cannot open the kept data; the uninstaller says so ([Evaluation mode](#evaluation-mode)) |
+| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent); before it deletes them, it ends any process that still runs as the service account, and if one cannot be ended it keeps them and says so. It never deletes the data directory. With an evaluation configuration (Development backend), the development key is deleted with the service, so a later installation cannot open the kept data; the uninstaller says so ([Evaluation mode](#evaluation-mode)) |
 
 An upgrade or repair **resets** the service account (`NT SERVICE\KeysGateway`), the service SID type, the failure
 actions and the folder ACLs to the values above. Changes an administrator made to those are lost; the configuration is
@@ -278,8 +314,9 @@ stops with exit code 1 when it is older than 248; the packages themselves do not
 
 The package creates the system user and group `keysgateway`. The service runs as that user, with the pepper given
 through `LoadCredential=` (so the pepper file stays readable by root only) and with systemd's sandboxing (no new
-privileges, no capabilities, a private `/tmp`, a read-only file system except the data directory). It cannot listen on
-ports below 1024. The unit does not start while `/etc/keysgateway/appsettings.json` or
+privileges, no capabilities, a private `/tmp` and `/dev`, a read-only file system except the data directory, only its
+own processes in `/proc`, no namespaces, realtime scheduling or set-user-ID files, and system calls limited to systemd's
+`@system-service` set). It cannot listen on ports below 1024. The unit does not start while `/etc/keysgateway/appsettings.json` or
 `/etc/keysgateway/secrets/token-pepper` is missing. A configuration made only of environment variables (as in a
 container) is not possible with this unit.
 

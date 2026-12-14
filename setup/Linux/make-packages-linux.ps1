@@ -13,6 +13,10 @@
                  bash, tar, dpkg-deb and rpmbuild, optionally lintian, systemd-analyze and shellcheck; no root. The
                  work directory (mktemp -d) is removed afterwards.
     The builder also checks install.sh, uninstall.sh and lib/messages.sh (bash -n, shellcheck when installed).
+    The builder is not trusted with what is signed: before anything is signed, every returned package is read here
+    (PayloadCheck.psm1, with bsdtar) and compared with SHA-256 hashes computed from the local stage, pack/ and the
+    installer messages before the bundle was sent: the same files with the same contents, owners and modes, and the
+    maintainer scripts of pack/. A difference fails the build.
     The packages are copied to -PackagesDir, followed by keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz per
     architecture: install.sh, uninstall.sh, lib/, messages/, the .deb and the .rpm (with their .asc signatures when
     signed) and SHA256SUMS over the two packages. Work files are in <ArtifactsDir>/work/linux.
@@ -25,6 +29,11 @@
     before the files go to -PackagesDir. Without the variable signing is skipped with a
     message (an error with -RequireSigning). -SignChecksums signs and verifies <PackagesDir>/SHA256SUMS the same way
     (SHA256SUMS.asc); build.ps1 calls it after writing the checksums.
+    The signing command (a path, or a name found on PATH) is refused when accounts other than SYSTEM, Administrators,
+    TrustedInstaller and the current user can change it, and so is a PATH with a folder they can write to (a signing
+    script calls gpg by name). It runs in its own folder with NoDefaultCurrentDirectoryInExePath=1. When this packager
+    signs, it is a signing build (KEYSGATEWAY_SIGNING_BUILD=1): docker, ssh, scp and bsdtar are run by full paths that
+    such accounts cannot change, and the folders the Docker CLI loads its plug-ins from are checked the same way.
 #>
 [CmdletBinding()]
 param(
@@ -48,14 +57,19 @@ $script:SshOptions = @('-o', 'BatchMode=yes')
 # remote command has ended and returns only when a key is pressed.
 
 function Get-DockerCommand {
+    # A full path, checked in a signing build (Resolve-KgTool), together with the folders the Docker CLI loads its
+    # plug-ins from (Assert-KgSafeDockerPlugins).
     $docker = $env:KEYSGATEWAY_DOCKER
     if ($docker) {
         if (-not (Test-Path -LiteralPath $docker -PathType Leaf)) { throw "KEYSGATEWAY_DOCKER names '$docker', which does not exist." }
-        return $docker
+        $command = Resolve-KgTool -Name ([System.IO.Path]::GetFullPath($docker)) -What 'The Docker CLI (KEYSGATEWAY_DOCKER)'
     }
-    $command = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $command) { throw 'The Docker CLI was not found (install it, put docker on PATH or set KEYSGATEWAY_DOCKER), or use -LinuxBuild remote.' }
-    return $command.Source
+    else {
+        $command = Resolve-KgTool -Name 'docker' -Optional -What 'The Docker CLI'
+        if (-not $command) { throw 'The Docker CLI was not found (install it, put docker on PATH or set KEYSGATEWAY_DOCKER), or use -LinuxBuild remote.' }
+    }
+    if (Test-KgSigningBuild) { Assert-KgSafeDockerPlugins }
+    return $command
 }
 
 function Get-DockerArguments([string[]] $Arguments) {
@@ -118,25 +132,28 @@ function Invoke-Builder {
     if ($target -notmatch '^([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+$') { throw "'$target' is not a valid [user@]host." }
     # The host may have gone down since the build started: probe it, and wait for the operator if it does not answer.
     Wait-KgSshHost -Hosts @{ $target = "linux-$Arch build host" }
+    # ssh and scp by full path, checked in a signing build.
+    $ssh = Resolve-KgTool -Name 'ssh' -What 'ssh'
+    $scp = Resolve-KgTool -Name 'scp' -What 'scp'
     Write-Host "> ssh $target mktemp -d"
-    $remote = "$(& ssh -n @script:SshOptions $target 'mktemp -d')".Trim()
+    $remote = "$(& $ssh -n @script:SshOptions $target 'mktemp -d')".Trim()
     if ($LASTEXITCODE -ne 0 -or $remote -notmatch '^/[A-Za-z0-9._/-]+$') { throw "Could not create a work directory on $target ('$remote')." }
     try {
-        Invoke-KgNative -File 'scp' -Arguments ($script:SshOptions + @('-q', $Bundle, "${target}:$remote/kgpack.tar.gz"))
-        Invoke-KgNative -File 'ssh' -Arguments (@('-n') + $script:SshOptions + @($target, "cd '$remote' && tar -xzf kgpack.tar.gz && bash kgpack/run.sh"))
+        Invoke-KgNative -File $scp -Arguments ($script:SshOptions + @('-q', $Bundle, "${target}:$remote/kgpack.tar.gz"))
+        Invoke-KgNative -File $ssh -Arguments (@('-n') + $script:SshOptions + @($target, "cd '$remote' && tar -xzf kgpack.tar.gz && bash kgpack/run.sh"))
         if ($FetchTo) {
             New-Item -ItemType Directory -Path $FetchTo -Force | Out-Null
-            $names = @(& ssh -n @script:SshOptions $target "cd '$remote/out' && ls -1")
+            $names = @(& $ssh -n @script:SshOptions $target "cd '$remote/out' && ls -1")
             if ($LASTEXITCODE -ne 0) { throw "Could not list the results on $target." }
             foreach ($file in $names) {
                 if ($file -notmatch '^[A-Za-z0-9._~+-]+$') { throw "Unexpected result file name '$file' on $target." }
-                Invoke-KgNative -File 'scp' -Arguments ($script:SshOptions + @('-q', "${target}:$remote/out/$file", (Join-Path $FetchTo $file)))
+                Invoke-KgNative -File $scp -Arguments ($script:SshOptions + @('-q', "${target}:$remote/out/$file", (Join-Path $FetchTo $file)))
             }
         }
     }
     finally {
         Write-Host "> ssh $target rm -rf $remote"
-        & ssh -n @script:SshOptions $target "rm -rf -- '$remote'" 2>&1 | ForEach-Object { Write-Host "$_" }
+        & $ssh -n @script:SshOptions $target "rm -rf -- '$remote'" 2>&1 | ForEach-Object { Write-Host "$_" }
         if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove $remote on $target." }
     }
 }
@@ -216,12 +233,15 @@ function Get-SigningCommand {
         Write-Host 'Linux packages are not signed (-SkipSigning).'
         return $null
     }
-    $command = $env:KEYSGATEWAY_SIGN_LINUX_CMD
+    # A full path, refused when other local accounts can change it; a PATH they can write to is refused as well (a
+    # signing script calls gpg by name).
+    $command = Get-KgLinuxSigningCommand
     if (-not $command) {
         if ($RequireSigning) { throw 'KEYSGATEWAY_SIGN_LINUX_CMD is not set, and -RequireSigning needs signed Linux packages.' }
         Write-Host 'Linux packages are not signed: KEYSGATEWAY_SIGN_LINUX_CMD is not set.'
         return $null
     }
+    Assert-KgSafePath
     $key = Get-ReleaseKeyPath
     if (-not (Test-Path -LiteralPath $key -PathType Leaf)) { throw "The release public key $key is missing; signatures cannot be verified." }
     return $command
@@ -246,8 +266,17 @@ function Invoke-Signing {
     $before = @(Get-ChildItem -LiteralPath $Directory -File | ForEach-Object { $_.Name })
     Write-Host "> KEYSGATEWAY_SIGN_LINUX_CMD $Directory"
     $global:LASTEXITCODE = 0
-    & $Command $Directory 2>&1 | ForEach-Object { Write-Host "$_" }
-    if ($LASTEXITCODE -ne 0) { throw "The Linux signing command failed (exit code $LASTEXITCODE)." }
+    # The signer's output is never shown, also not on failure: a signing tool can echo a passphrase, a key file path
+    # with its contents or an agent's diagnostics. Only the exit code and the number of lines are reported; run the
+    # command by hand to see its messages.
+    $output = @(Invoke-KgSigningCommand -Command $Command -Arguments @($Directory))
+    $exitCode = $LASTEXITCODE
+    $lines = $output.Count
+    $output = $null
+    if ($exitCode -ne 0) {
+        throw "The Linux signing command failed (exit code $exitCode, $lines lines of output not shown; run it by hand to see them)."
+    }
+    Write-Host "The signing command finished ($lines lines of output not shown)."
     foreach ($name in $before) {
         if ($name -notlike '*.rpm' -and -not (Test-Path -LiteralPath (Join-Path $Directory "$name.asc"))) {
             throw "The signing command wrote no $name.asc."
@@ -263,9 +292,13 @@ function Invoke-Signing {
     Remove-Item -LiteralPath $bundleDir -Recurse -Force
 }
 
+$savedSigningBuild = $env:KEYSGATEWAY_SIGNING_BUILD
 try {
+    # When this packager signs, it is a signing build: every program it runs by name is checked (Resolve-KgTool).
+    if (-not $SkipSigning -and $env:KEYSGATEWAY_SIGN_LINUX_CMD) { $env:KEYSGATEWAY_SIGNING_BUILD = '1' }
     Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..' 'Localization' 'SetupMessages.psm1') -Force
+    Import-Module (Join-Path $PSScriptRoot 'PayloadCheck.psm1') -Force
     $script:BuilderImage = $null
     $script:Work = Join-Path ([System.IO.Path]::GetFullPath($ArtifactsDir)) 'work' 'linux'
     $packagesFull = [System.IO.Path]::GetFullPath($PackagesDir)
@@ -289,6 +322,7 @@ try {
             Copy-Item -LiteralPath (Join-Path $signDir 'SHA256SUMS.asc') -Destination $packagesFull -Force
             Write-Host "Signed: $(Join-Path $packagesFull 'SHA256SUMS.asc')"
         }
+        $env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
         exit 0
     }
 
@@ -296,6 +330,8 @@ try {
     Assert-KgVersionText $Version
     if ($Version -match '-.*-') { throw "The version '$Version' has more than one '-'; Linux package versions allow one suffix (1.2.0-rc.1)." }
     $packageVersion = $Version.Replace('-', '~')
+    # Fails early when the packages cannot be checked here.
+    [void] (Get-KgBsdTar)
     $made = [System.Collections.Generic.List[string]]::new()
     foreach ($rid in $Rids) {
         $arch = $rid.Split('-')[1]
@@ -308,8 +344,10 @@ try {
         $root = Join-Path $ridWork 'kgpack'
         New-Item -ItemType Directory -Path $root -Force | Out-Null
         Copy-Item -LiteralPath $stage -Destination (Join-Path $root 'stage') -Recurse
-        [void] (Export-ShellMessages -OutDir $root)
+        $messagesDir = Export-ShellMessages -OutDir $root
         Copy-InstallerScripts -Destination (Join-Path $root 'installer')
+        # What the packages must contain, from the local files, before anything is sent to the builder.
+        $expected = Get-KgExpectedPayload -Stage $stage -MessagesDir $messagesDir
         $bundle = New-Bundle -Directory $ridWork -RunScript (
             "bash kgpack/pack/pack.sh kgpack/stage '$Version' '$arch' out kgpack/messages`nbash kgpack/pack/validate.sh out`n" +
             $script:InstallerCheck)
@@ -321,6 +359,8 @@ try {
         $rpmArch = if ($arch -eq 'x64') { 'x86_64' } else { 'aarch64' }
         foreach ($name in "keysgateway_$packageVersion-1_$debArch.deb", "keysgateway-$packageVersion-1.$rpmArch.rpm") {
             if (-not (Test-Path -LiteralPath (Join-Path $results $name))) { throw "The builder did not return $name." }
+            Assert-KgPackagePayload -Package (Join-Path $results $name) -Expected $expected -Version $Version `
+                -GuideUrl (Get-KgGuideUrl -Version $Version) -WorkDir $ridWork
             $made.Add((Join-Path $results $name))
         }
     }
@@ -345,6 +385,8 @@ try {
 }
 catch {
     Write-Host "LINUX PACKAGING FAILED: $($_.Exception.Message)"
+    $env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
     exit 1
 }
+$env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
 exit 0

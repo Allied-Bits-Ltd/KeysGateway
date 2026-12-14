@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 using KeysGateway.Vault.Translations;
 
@@ -13,7 +12,13 @@ namespace KeysGateway.Vault;
 /// </summary>
 internal static class VaultHttp
 {
-    private static readonly JsonWriterOptions WriterOptions = new() { Indented = false };
+    // The body buffer's first size at most; it grows with the bytes actually received.
+    private const int InitialBodyBuffer = 4096;
+
+    // The least free space the body buffer offers to each read; it doubles when less is left.
+    private const int BodyReadChunk = 1024;
+
+    internal static readonly JsonWriterOptions WriterOptions = new() { Indented = false };
 
     /// <summary>Writes a JSON response with <c>Content-Type: application/json</c> exactly.</summary>
     /// <param name="context">The HTTP context.</param>
@@ -104,53 +109,116 @@ internal static class VaultHttp
             w.WriteEndObject();
         });
 
+    /// <summary>The first size of the body buffer: small, whatever <c>Content-Length</c> claims.</summary>
+    /// <param name="contentLength">The declared body length, if any.</param>
+    /// <param name="max">The maximum body size in bytes.</param>
+    /// <returns>The capacity.</returns>
+    internal static int InitialBodyCapacity(long? contentLength, int max) => (int)Math.Min(Math.Min(contentLength ?? InitialBodyBuffer, InitialBodyBuffer), max) + 1;
+
     /// <summary>
-    /// Reads the request body as JSON, whatever its content type, into a buffer that is zeroed as it grows and when done.
+    /// Reads the request body into a buffer that is zeroed as it grows and when disposed. It starts small and grows with
+    /// the bytes actually received: sizing it from <c>Content-Length</c> would let a client pin up to the maximum body
+    /// size per request without sending a byte.
     /// </summary>
     /// <param name="context">The HTTP context.</param>
     /// <param name="max">The maximum body size in bytes; a larger body fails with 413.</param>
-    /// <param name="logger">Logs the body shape (field names only) at Trace.</param>
-    /// <returns>The parsed body, or <see langword="null"/> when it is empty.</returns>
-    public static async Task<JsonNode?> ReadBodyAsync(HttpContext context, int max, ILogger logger)
+    /// <returns>The buffer; the caller disposes it.</returns>
+    public static async Task<ZeroingBufferWriter> ReadBufferAsync(HttpContext context, int max)
     {
         if (context.Request.ContentLength > max)
         {
             throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
         }
 
-        // The body carries secret values: read straight into a buffer that is zeroed as it grows and when done.
-        using ZeroingBufferWriter buffer = new((int)Math.Min(context.Request.ContentLength ?? 4096, max) + 1);
-        int read;
-        while ((read = await context.Request.Body.ReadAsync(buffer.GetMemory(16 * 1024), context.RequestAborted).ConfigureAwait(false)) > 0)
+        ZeroingBufferWriter buffer = new(InitialBodyCapacity(context.Request.ContentLength, max));
+        try
         {
-            buffer.Advance(read);
-            if (buffer.WrittenCount > max)
+            int read;
+            while ((read = await context.Request.Body.ReadAsync(buffer.GetMemory(BodyReadChunk), context.RequestAborted).ConfigureAwait(false)) > 0)
             {
-                throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
+                buffer.Advance(read);
+                if (buffer.WrittenCount > max)
+                {
+                    throw new BadHttpRequestException(VaultMessages.BodyExceedsLimit.CurrentValue, StatusCodes.Status413PayloadTooLarge);
+                }
             }
-        }
 
-        JsonNode? body = buffer.WrittenCount == 0 ? null : JsonNode.Parse(buffer.WrittenMemory.Span, documentOptions: new JsonDocumentOptions { MaxDepth = 32 });
-        if (logger.IsEnabled(LogLevel.Trace))
+            return buffer;
+        }
+        catch
         {
-            // Field names only; of data (the secret), only the number of fields.
-            JsonObject? fields = body as JsonObject;
-            int dataFields = -1;
-            try
-            {
-                dataFields = fields?["data"] is JsonObject data ? data.Count : -1;
-            }
-            catch (ArgumentException)
-            {
-                // A duplicated key in data: counting must not change the answer (it is accepted, with the last value).
-            }
-
-            logger.LogVaultBody(
-                buffer.WrittenCount,
-                fields is null ? string.Empty : string.Join(", ", fields.Select(p => p.Key)),
-                dataFields);
+            buffer.Dispose();
+            throw;
         }
+    }
 
-        return body;
+    /// <summary>
+    /// Reads the request body as JSON, whatever its content type, into a buffer that is zeroed as it grows and when the
+    /// body is disposed. The document reads the buffer in place: a <c>JsonNode</c> would copy every value, plaintext
+    /// included, into strings that cannot be zeroed.
+    /// </summary>
+    /// <param name="context">The HTTP context.</param>
+    /// <param name="max">The maximum body size in bytes; a larger body fails with 413.</param>
+    /// <param name="logger">Logs the body shape (field names only) at Trace.</param>
+    /// <returns>The body; the caller disposes it when the request is done.</returns>
+    public static async Task<JsonBody> ReadJsonBodyAsync(HttpContext context, int max, ILogger logger)
+    {
+        ZeroingBufferWriter? buffer = await ReadBufferAsync(context, max).ConfigureAwait(false);
+        JsonBody? body = null;
+        try
+        {
+            int length = buffer.WrittenCount;
+            body = new JsonBody(buffer, length == 0 ? null : JsonDocument.Parse(buffer.WrittenMemory, new JsonDocumentOptions { MaxDepth = 32 }));
+            buffer = null; // the body owns it now
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                // Field names only; of data (the secret), only the number of fields.
+                JsonElement? fields = body.Root is { ValueKind: JsonValueKind.Object } root ? root : null;
+                logger.LogVaultBody(
+                    length,
+                    fields is { } f ? string.Join(", ", f.EnumerateObject().Select(p => p.Name)) : string.Empty,
+                    fields is { } o && o.TryGetProperty("data", out JsonElement data) && data.ValueKind == JsonValueKind.Object ? data.EnumerateObject().Count() : -1);
+            }
+
+            JsonBody result = body;
+            body = null;
+            return result;
+        }
+        finally
+        {
+            body?.Dispose();
+            buffer?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Sets the audit outcome and detail of the request, for a handler whose status code does not say what happened
+    /// (a status the client chose).
+    /// </summary>
+    /// <param name="context">The HTTP context.</param>
+    /// <param name="outcome">The outcome, one of <see cref="KeysGateway.Core.Diagnostics.RequestOutcome"/>.</param>
+    /// <param name="detail">The audit detail.</param>
+    public static void SetOutcome(HttpContext context, string outcome, string detail)
+        => context.Features.Set(new HandlerOutcome(outcome, detail));
+
+    /// <summary>An audit outcome set by a handler.</summary>
+    /// <param name="Outcome">The outcome.</param>
+    /// <param name="Detail">The audit detail.</param>
+    internal sealed record HandlerOutcome(string Outcome, string Detail);
+
+    /// <summary>A request body: the zeroed buffer it was read into and the document that reads it in place.</summary>
+    /// <param name="buffer">The buffer.</param>
+    /// <param name="document">The document, or <see langword="null"/> for an empty body.</param>
+    internal sealed class JsonBody(ZeroingBufferWriter buffer, JsonDocument? document) : IDisposable
+    {
+        /// <summary>Gets the root value, or <see langword="null"/> for an empty body.</summary>
+        public JsonElement? Root => document?.RootElement;
+
+        /// <summary>Releases the document and zeroes the buffer.</summary>
+        public void Dispose()
+        {
+            document?.Dispose();
+            buffer.Dispose();
+        }
     }
 }

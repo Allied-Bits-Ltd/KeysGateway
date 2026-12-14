@@ -112,6 +112,7 @@ deleted, every key it protects is lost.
 | `secretsmanager:UpdateSecretVersionStage` | the secrets under the prefix | the `KG_DESTROYED` staging label on destroyed records; the `KG_PURGED` label just before a purge |
 | `secretsmanager:DeleteSecret` | the secrets under the prefix | the destroy policy; removing orphaned records of interrupted writes (force delete) |
 | `secretsmanager:RestoreSecret` | the secrets under the prefix | cancelling a scheduled deletion |
+| `secretsmanager:DescribeSecret` | the secrets under the prefix | checking whether a record whose deletion or destroyed mark Secrets Manager refused is already scheduled for deletion |
 | `secretsmanager:ListSecrets` | `*` | start-up and readiness checks; `admin check` and `admin rebuild-metadata` |
 
 An IAM policy for one backend with the default prefix `keysgateway`:
@@ -135,7 +136,8 @@ An IAM policy for one backend with the default prefix `keysgateway`:
         "secretsmanager:TagResource",
         "secretsmanager:UpdateSecretVersionStage",
         "secretsmanager:DeleteSecret",
-        "secretsmanager:RestoreSecret"
+        "secretsmanager:RestoreSecret",
+        "secretsmanager:DescribeSecret"
       ],
       "Resource": "arn:aws:secretsmanager:<region>:<account-id>:secret:keysgateway/*"
     },
@@ -181,7 +183,9 @@ The server checks all of this at start-up and for readiness.
 The live test used an RSA 3072 key with `RSA-OAEP-256`, and the key permitted only `wrapKey` and `unwrapKey`. That
 is enough. `A256KW` with an `oct-HSM` key was not tested against a live vault. After a key rotation, if `KeyId` names
 no version, the next readiness check (every `Health:Interval`, 30 seconds by default) moves new wraps to the new
-version. Keys wrapped by older versions still unwrap. The readiness checks run whether or not the health endpoints are
+version, and logs a warning (event 8160). Keys wrapped by older versions still unwrap. We recommend a versioned
+`KeyId`, so that a principal who can create or import key versions cannot choose the key new data keys are wrapped
+under (see [Configuration](configuration.md)). The readiness checks run whether or not the health endpoints are
 served, so this also holds for a KMIP-only gateway. The same check refuses new wraps while the key is disabled or
 deleted (see [Limitations](limitations.md#live-cloud-services)).
 
@@ -364,13 +368,20 @@ an XCOPY package or a build of your own.
 The server integrates with the Windows service manager under the service name `KeysGateway`. Outside a service manager
 the integration does nothing, so the same binary also runs in a console.
 
-Suggested layout:
+Suggested layout, with the permissions the Windows installer sets:
 
-| Path | Contents | Rights for the service account |
+| Path | Contents | Who has access |
 |---|---|---|
-| `C:\Program Files\KeysGateway` | the published files | read and execute |
-| `C:\ProgramData\KeysGateway` | `appsettings.json`, certificates | read |
-| `D:\KeysGatewayData` (any local disk) | SQLite databases and backups | modify |
+| `C:\Program Files\KeysGateway` | the published files | `SYSTEM` and Administrators full control; Users and the service account read and execute |
+| `C:\ProgramData\KeysGateway` | `appsettings.json`, certificates | `SYSTEM` and Administrators full control; the service account read and execute; nobody else |
+| `D:\KeysGatewayData` (any local disk) | SQLite databases and backups | `SYSTEM` and Administrators full control; the service account modify; nobody else |
+
+**Do not keep the inherited permissions.** A folder created under `C:\ProgramData` inherits read access for every local
+user and the right to create files in it; a folder created directly under a drive root such as `D:\` inherits modify
+access for Authenticated Users. With those rights any local user can read the server's private keys and the databases,
+and can create `appsettings.Production.json` in the configuration directory. The server loads that file as
+configuration and applies changes to it while it runs, so a local user could add a trusted client CA and a client rule
+of their own and read every key. Remove inheritance and grant exactly the rights above, as the commands below do.
 
 A Windows service starts in `C:\Windows\System32`, so pass the configuration directory with `--contentRoot`.
 Relative paths in the configuration resolve against it; the examples here use absolute paths.
@@ -381,23 +392,75 @@ Create the service with a virtual service account (run in an elevated PowerShell
 sc.exe create KeysGateway binPath= '"C:\Program Files\KeysGateway\KeysGateway.Server.exe" --contentRoot "C:\ProgramData\KeysGateway"' start= auto obj= "NT SERVICE\KeysGateway"
 sc.exe description KeysGateway "KeysGateway KMIP server and Vault-compatible KV v2 API"
 sc.exe failure KeysGateway reset= 86400 actions= restart/60000
-
-icacls "C:\ProgramData\KeysGateway" /grant "NT SERVICE\KeysGateway:(OI)(CI)R"
-icacls "D:\KeysGatewayData" /grant "NT SERVICE\KeysGateway:(OI)(CI)M"
 ```
+
+Then create the folders, already locked, in the same elevated PowerShell (Windows PowerShell 5.1 or PowerShell 7).
+Paste the whole block: it stops at the first error.
+
+```powershell
+& {
+$ErrorActionPreference = 'Stop'
+# The account NT SERVICE\KeysGateway exists once the service does.
+$service = ([System.Security.Principal.NTAccount] 'NT SERVICE\KeysGateway').Translate([System.Security.Principal.SecurityIdentifier]).Value
+# Owner: the Administrators (BA). No inherited entries (P). Full control (FA) for SYSTEM (SY) and the Administrators;
+# read and execute (0x1200a9) or modify (0x1301bf) for the Users (BU) and the service account. Everything created in
+# a folder inherits its entries (OICI).
+$folders = [ordered]@{
+    'C:\Program Files\KeysGateway' = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;$service)"
+    'C:\ProgramData\KeysGateway'   = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;$service)"
+    'D:\KeysGatewayData'           = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$service)"
+}
+foreach ($path in $folders.Keys) {
+    if (Test-Path -LiteralPath $path) { throw "$path already exists (see below)." }
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetSecurityDescriptorSddlForm($folders[$path])
+    $folder = New-Object System.IO.DirectoryInfo $path
+    # The folder has these permissions from the moment it exists.
+    if ($PSVersionTable.PSVersion.Major -ge 6) { [System.IO.FileSystemAclExtensions]::Create($folder, $security) } else { $folder.Create($security) }
+    # Create does nothing to a folder or link that someone else created a moment before.
+    $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $isLink = (Get-Item -LiteralPath $path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint
+    if ($isLink -or $owner -ne 'S-1-5-32-544' -or (Get-ChildItem -LiteralPath $path -Force)) { throw "$path was created by someone else: delete it and start again." }
+    Write-Host "$path created and locked."
+}
+}
+```
+
+Create the folders after `sc.exe create`: the account `NT SERVICE\KeysGateway` exists only once the service does.
+Then copy the program, the configuration, certificates and keys into them; every file inherits the locked permissions.
+
+Why this way: any local user can create `C:\ProgramData\KeysGateway` or `D:\KeysGatewayData` before you. A folder made
+with `New-Item` and locked afterwards has, for a moment, the inherited rights (modify for Authenticated Users below
+`D:\`). In that moment another user can open it, keep the handle after the lock, later move the folder away and put
+their own in its place. A folder created with its permissions has no such moment, and nobody else can move or
+replace it afterwards.
+
+If the block stops because a folder already exists, find out who created it. A folder you did not create: delete it
+and start again. A folder that an earlier installation of yours left behind: rename it (for example to
+`KeysGateway.old`), run the block again, and copy back only the files you need after checking them (in `cmd.exe`,
+`dir /q /s /a` shows each owner). Check the result with `icacls "C:\ProgramData\KeysGateway"`: it must list no
+`BUILTIN\Users`, `Authenticated Users` or `Everyone` entry, and no entry marked `(I)` (inherited). For a log folder
+(`Logging:File:Path`) outside these folders, add it to the list with the data folder's entries (modify for the
+service account).
 
 Give the service the token pepper in a file, not in the service's `Environment` registry value: that registry key is
 readable by `BUILTIN\Users`, so every local user could read the pepper there. Put the file in a directory that only
 `SYSTEM`, the Administrators and `NT SERVICE\KeysGateway` can read, and point `Vault:TokenPepperFile` at it:
 
 ```powershell
-$dir = "C:\ProgramData\KeysGateway\secrets"
-New-Item -ItemType Directory -Force $dir | Out-Null
-icacls $dir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "NT SERVICE\KeysGateway:(OI)(CI)R"
-& "C:\Program Files\KeysGateway\KeysGateway.Server.exe" pepper create --out "$dir\token-pepper"
+& {
+$ErrorActionPreference = 'Stop'
+# Inside the locked configuration folder, which nobody else can add to.
+$dir = 'C:\ProgramData\KeysGateway\secrets'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "NT SERVICE\KeysGateway:(OI)(CI)R"
+if ($LASTEXITCODE -ne 0) { throw "icacls failed on $dir." }
+& 'C:\Program Files\KeysGateway\KeysGateway.Server.exe' pepper create --out "$dir\token-pepper"
+if ($LASTEXITCODE -ne 0) { throw 'pepper create failed.' }
+}
 ```
 
-Create the file after the directory ACL is set, so it inherits it. Then set `"Vault": { "TokenPepperFile": "C:\\ProgramData\\KeysGateway\\secrets\\token-pepper" }`
+Create the file after the directory ACL is set, so it inherits it; the block stops at the first error. Then set `"Vault": { "TokenPepperFile": "C:\\ProgramData\\KeysGateway\\secrets\\token-pepper" }`
 in `appsettings.json`, and the same file for `"Kmip": { "CredentialPepperFile": ... }` if a client rule has a credential
 (the two settings do not share a default, so set both). Instead of `appsettings.json` you can pass
 `--KeysGateway:Vault:TokenPepperFile=...` and `--KeysGateway:Kmip:CredentialPepperFile=...` in the service's command
@@ -504,17 +567,24 @@ The image is defined in `src/KeysGateway.Server/Dockerfile`.
 
 | Property | Value |
 |---|---|
-| Base image | `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled`: no shell, no package manager |
+| Base image | `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled`, pinned by digest: no shell, no package manager |
 | User | `app`, UID 1654 (not root) |
 | Server | `/app`, started with `dotnet /app/KeysGateway.Server.dll` |
 | Content root | `/etc/keysgateway`: mount the configuration directory here, read-only |
-| Data volume | `/var/lib/keysgateway`, owned by UID 1654 |
+| Data volume | `/var/lib/keysgateway`, owned by UID 1654, mode 0700 (a new named volume takes both; give a bind-mounted directory the same) |
 | Exposed ports | 5696 (KMIP), 8200 (Vault), 8201 (health, if `Health:Url` uses it) |
 | `HEALTHCHECK` | none (no shell or curl); use the orchestrator's HTTP probes |
 
 `ASPNETCORE_HTTP_PORTS` is cleared, because the gateway binds its own endpoints. `ASPNETCORE_CONTENTROOT` and
 `DOTNET_CONTENTROOT` are both set to `/etc/keysgateway`, so the server and the `admin` commands read the same
 configuration.
+
+**Released images** on `ghcr.io/allied-bits-ltd/keysgateway` carry a signed build-provenance attestation; the release
+notes list the digest of the image index and of each platform image. Pull by digest and verify before use:
+
+```sh
+gh attestation verify oci://ghcr.io/allied-bits-ltd/keysgateway:<version> --repo Allied-Bits-Ltd/KeysGateway
+```
 
 **Build** from the repository root (the build needs the solution-wide files):
 
@@ -656,7 +726,7 @@ What the code does support:
 
 With more than one instance serving the same namespace, note that another instance may still serve a copy of a
 destroyed object's material from its cache: until it restarts (ciphertext cache), or for at most `Cache:PlaintextTtl`
-(plaintext cache). See [Limitations](limitations.md).
+(plaintext cache; zeroed in memory within a quarter TTL more). See [Limitations](limitations.md).
 
 ## Backups and upgrades
 

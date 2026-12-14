@@ -55,7 +55,8 @@ try {
             "/DGuideUrl=$(Get-KgGuideUrl -Version $Version)", "/DRepositoryUrl=$(Get-KgRepositoryUrl)")
         if ($manifest.signed) {
             # $f is the quoted file name, $q a quote (Inno Setup's SignTool syntax).
-            $pwsh = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
+            # Inno Setup runs this pwsh while the signing token is present.
+            $pwsh = Resolve-KgTool -Name 'pwsh' -Trusted
             $sign = Join-Path $PSScriptRoot '..' 'sign.ps1' | Resolve-Path | Select-Object -ExpandProperty Path
             $arguments += @('/DSign=1', "/Skgsign=`$q$pwsh`$q -NoProfile -NonInteractive -File `$q$sign`$q -Require -Files `$f")
             Write-Host "Signing the $rid installer with setup/sign.ps1."

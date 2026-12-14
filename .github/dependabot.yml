@@ -34,9 +34,24 @@ updates:
     cooldown:
       default-days: 14
 
+  # The base images are pinned by tag and digest; Dependabot updates both. Each directory with a Dockerfile that a
+  # release uses: the server image and the Linux package builder (setup/Linux/Dockerfile.builder).
   - package-ecosystem: docker
-    directory: /src/KeysGateway.Server
+    directories:
+      - /src/KeysGateway.Server
+      - /setup/Linux
     schedule:
       interval: weekly
     cooldown:
       default-days: 14
+
+  # The .NET SDK in global.json (feature bands and patches; a new major version is a deliberate change).
+  - package-ecosystem: dotnet-sdk
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

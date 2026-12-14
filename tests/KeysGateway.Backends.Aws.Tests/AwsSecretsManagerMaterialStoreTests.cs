@@ -155,7 +155,8 @@ public sealed class AwsSecretsManagerMaterialStoreTests : IDisposable
         Assert.NotNull(date);
         Assert.Null(await store.GetAsync(PartA, id, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<StorageConflictException>(() => store.PutAsync(PartA, id, Record(), TestContext.Current.CancellationToken));
-        await Assert.ThrowsAsync<StorageConflictException>(() => store.MarkDestroyedAsync(PartA, id, TestContext.Current.CancellationToken));
+        // A record scheduled for deletion needs no destroyed mark: a retirement pass that lost its save can repeat it.
+        await store.MarkDestroyedAsync(PartA, id, TestContext.Current.CancellationToken);
 
         // Scheduling again keeps the existing schedule.
         Assert.Null(await store.ScheduleDeletionAsync(PartA, id, DeletionMode.Window(10), TestContext.Current.CancellationToken));
@@ -425,7 +426,7 @@ public sealed class AwsSecretsManagerMaterialStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task Health_is_healthy_or_degraded()
+    public async Task Health_is_healthy_degraded_or_unsafe()
     {
         using AwsSecretsManagerMaterialStore store = Store();
         BackendHealth healthy = await store.CheckHealthAsync(TestContext.Current.CancellationToken);
@@ -436,6 +437,10 @@ public sealed class AwsSecretsManagerMaterialStoreTests : IDisposable
         BackendHealth degraded = await store.CheckHealthAsync(TestContext.Current.CancellationToken);
         Assert.Equal(BackendHealthStatus.Degraded, degraded.Status);
         Assert.NotEmpty(degraded.Problems);
+
+        fake.NextFailure = FakeSecretsManager.AccessDenied();
+        BackendHealth denied = await store.CheckHealthAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(BackendHealthStatus.Unsafe, denied.Status); // the store's checks cannot run
     }
 
     [Fact]

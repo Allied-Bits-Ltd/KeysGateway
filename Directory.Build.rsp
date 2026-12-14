@@ -1,0 +1,2 @@
+# Empty on purpose. MSBuild reads the first Directory.Build.rsp it finds in the project's folder or a folder above
+# it; this one ends that search at the repository root, so that no file above the checkout adds switches to a build.

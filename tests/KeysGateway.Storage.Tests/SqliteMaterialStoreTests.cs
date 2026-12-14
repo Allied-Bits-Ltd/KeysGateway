@@ -51,6 +51,95 @@ public sealed class SqliteMaterialStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_purged_record_leaves_no_payload_bytes_in_the_database_file()
+    {
+        // Without secure_delete, purged records stayed in free pages (and backups).
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "m.db");
+        byte[] payload = [.. Enumerable.Repeat((byte)0x5C, 3000)];
+        MaterialRecordId id = MaterialRecordId.New();
+        using (SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path }, Ct))
+        {
+            await store.PutAsync(Part, id, new ProtectedRecord(1, payload), Ct);
+            await store.ScheduleDeletionAsync(Part, id, DeletionMode.Purge, Ct);
+        }
+
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); // checkpoints the WAL into the database file
+        byte[] file = await File.ReadAllBytesAsync(path, Ct);
+        Assert.True(file.AsSpan().IndexOf(payload.AsSpan(0, 64)) < 0);
+        Assert.False(File.Exists(path + "-wal") && (await File.ReadAllBytesAsync(path + "-wal", Ct)).AsSpan().IndexOf(payload.AsSpan(0, 64)) >= 0);
+    }
+
+    [Fact]
+    public async Task A_purged_record_does_not_stay_in_the_write_ahead_log_while_the_store_is_open()
+    {
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "m.db");
+        byte[] marker = Marker();
+        MaterialRecordId id = MaterialRecordId.New();
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path }, Ct);
+        await store.PutAsync(Part, id, new ProtectedRecord(1, marker), Ct);
+
+        // The record was written (through the log; a test that clears the connection pools in parallel can checkpoint it
+        // into the database file first, so either counts).
+        Assert.True(await ContainsAsync(path + "-wal", marker) || await ContainsAsync(path, marker));
+
+        await store.ScheduleDeletionAsync(Part, id, DeletionMode.Purge, Ct);
+
+        // The store is still open: no pool clearing, no close-time checkpoint.
+        Assert.False(await ContainsAsync(path + "-wal", marker));
+        Assert.False(await ContainsAsync(path, marker));
+    }
+
+    [Fact]
+    public async Task An_expired_record_does_not_stay_in_the_write_ahead_log_while_the_store_is_open()
+    {
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "m.db");
+        byte[] marker = Marker();
+        ManualTimeProvider time = new();
+        MaterialRecordId id = MaterialRecordId.New();
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path }, Ct, time);
+        await store.PutAsync(Part, id, new ProtectedRecord(1, marker), Ct);
+        Assert.NotNull(await store.ScheduleDeletionAsync(Part, id, DeletionMode.Window(7), Ct));
+        Assert.True(await ContainsAsync(path + "-wal", marker) || await ContainsAsync(path, marker)); // as above
+
+        time.Advance(TimeSpan.FromDays(8));
+        Assert.Equal(1, await store.PurgeExpiredAsync(Ct));
+        Assert.False(await ContainsAsync(path + "-wal", marker));
+        Assert.False(await ContainsAsync(path, marker));
+    }
+
+    [Fact]
+    public async Task A_new_database_file_is_created_owner_only_before_sqlite_opens_it()
+    {
+        // Stop the open before SQLite touches the file (a cancelled token fails the connection's open). Whatever exists
+        // then was created by the store itself, with its final mode: no later chmod makes it owner-only.
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "m.db");
+        using CancellationTokenSource cancelled = new();
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path }, cancelled.Token));
+
+        Assert.True(File.Exists(path));
+        Assert.Equal(0, new FileInfo(path).Length);
+        Assert.False(File.Exists(path + "-wal"));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        }
+
+        string metadata = Path.Combine(dir, "meta.db");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SqliteMetadataStore.OpenAsync(new SqliteMetadataStoreOptions { Path = metadata }, cancelled.Token));
+        Assert.True(File.Exists(metadata));
+        Assert.Equal(0, new FileInfo(metadata).Length);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(metadata));
+        }
+    }
+
+    [Fact]
     public async Task A_negative_busy_timeout_is_refused()
     {
         Directory.CreateDirectory(dir);
@@ -91,6 +180,22 @@ public sealed class SqliteMaterialStoreTests : IDisposable
 
         Assert.True(Assert.Single(restoredList).IsDestroyed);
         Assert.False(store.Capabilities.IsDurableReplicated);
+    }
+
+    internal static byte[] Marker() => System.Text.Encoding.ASCII.GetBytes("kg-wal-marker-" + Guid.NewGuid().ToString("N"));
+
+    /// <summary>Searches a file's raw bytes, while SQLite has it open.</summary>
+    internal static async Task<bool> ContainsAsync(string path, byte[] marker)
+    {
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        await using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using MemoryStream copy = new();
+        await stream.CopyToAsync(copy, Ct);
+        return copy.GetBuffer().AsSpan(0, (int)copy.Length).IndexOf(marker) >= 0;
     }
 
     public void Dispose()

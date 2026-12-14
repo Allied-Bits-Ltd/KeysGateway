@@ -83,7 +83,7 @@ internal static class MetadataLayout
     {
         Dictionary<string, string> index = new(StringComparer.Ordinal)
         {
-            ["kvretire"] = container.Versions.Any(v => v.RetirementPending) ? "1" : "0",
+            ["kvretire"] = container.Versions.Any(v => v.RetirementPending) || container.Trimmed.Any(v => v.RetirementPending) ? "1" : "0",
         };
         string folder = string.Empty;
         index["kvanc." + KvFolderHash(keys, container.Mount, folder)] = "1";

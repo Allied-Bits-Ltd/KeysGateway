@@ -214,7 +214,7 @@ public static class KmipAttributes
                 throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.SingleInstanceAttributeGivenTwice.GetValue(c)));
             }
 
-            if (a.Name.StartsWith(ReservedPrefix, StringComparison.Ordinal))
+            if (IsReservedForServer(a.Name))
             {
                 throw new KmipException(version.IsV2 ? KmipResultReason.ReadOnlyAttribute : KmipResultReason.InvalidField, new LocalizedMessage(c => KmipMessages.ReservedAttributeNames.Filled(c, ReservedPrefix)));
             }
@@ -444,11 +444,23 @@ public static class KmipAttributes
             ? ((KmipCryptographicAlgorithm)value).ToString()
             : throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.CryptographicAlgorithmNotRecognized.GetValue(c)));
 
-    /// <summary>Gets a value indicating whether a name is a vendor (custom) attribute.</summary>
+    /// <summary>Gets a value indicating whether a name is a client's custom attribute.</summary>
     /// <param name="name">The name.</param>
-    /// <returns><see langword="true"/> for "x-" and "y-" names.</returns>
+    /// <returns>
+    /// <see langword="true"/> for "x-" names outside the gateway's reserved prefix. "y-" names are reserved for servers by
+    /// KMIP and this server creates none, so a client cannot set them.
+    /// </returns>
     internal static bool IsCustom(string name)
-        => (name.StartsWith("x-", StringComparison.Ordinal) || name.StartsWith("y-", StringComparison.Ordinal)) && !name.StartsWith(ReservedPrefix, StringComparison.Ordinal);
+        => name.StartsWith("x-", StringComparison.Ordinal) && !IsReservedForServer(name);
+
+    /// <summary>
+    /// Gets a value indicating whether a client may not set an attribute name: the gateway's reserved prefix in any
+    /// case (a store or a reader may compare without case), and KMIP's server-only "y-" prefix.
+    /// </summary>
+    /// <param name="name">The name.</param>
+    /// <returns><see langword="true"/> if the name is refused from clients.</returns>
+    internal static bool IsReservedForServer(string name)
+        => name.StartsWith(ReservedPrefix, StringComparison.OrdinalIgnoreCase) || name.StartsWith("y-", StringComparison.Ordinal);
 
     /// <summary>
     /// Bounds the protocol attributes kept on one object (otherwise one principal could grow a

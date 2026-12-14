@@ -74,7 +74,7 @@ public sealed class KmipAttributeSet
     {
         ArgumentNullException.ThrowIfNull(obj);
         KmipAttributeSet set = new();
-        foreach (KmipAttributeEntry entry in KmipAttributes.FromObject(obj).Where(e => IsModifiable(e.Name)).OrderBy(e => e.Index))
+        foreach (KmipAttributeEntry entry in KmipAttributes.FromObject(obj).Where(e => IsKept(e.Name)).OrderBy(e => e.Index))
         {
             set.Instances(entry.Name).Add(entry.Value);
         }
@@ -125,6 +125,23 @@ public sealed class KmipAttributeSet
         }
 
         throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.AttributeChangeNotSupported.GetValue(c)));
+    }
+
+    /// <summary>
+    /// Checks that a client may delete an attribute of an object. Besides the modifiable attributes, these are the
+    /// attributes with a reserved name that objects stored before such names were refused may hold ("y-" names and
+    /// the gateway's prefix in another case): they can be deleted, but not added or changed.
+    /// </summary>
+    /// <param name="name">The attribute name.</param>
+    /// <param name="obj">The object.</param>
+    /// <param name="version">The negotiated version.</param>
+    public static void CheckDeletable(string name, ManagedObject obj, KmipVersion version)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        if (!IsLegacyReserved(name))
+        {
+            CheckModifiable(name, obj, version);
+        }
     }
 
     /// <summary>Gets the instances of an attribute.</summary>
@@ -216,7 +233,7 @@ public sealed class KmipAttributeSet
         foreach ((string key, string value) in obj.ProtocolAttributes)
         {
             bool modifiableAttr = key.StartsWith(KmipAttributes.AttrPrefix, StringComparison.Ordinal)
-                && IsModifiable(key[KmipAttributes.AttrPrefix.Length..key.LastIndexOf('#')]);
+                && IsKept(key[KmipAttributes.AttrPrefix.Length..key.LastIndexOf('#')]);
             if (!modifiableAttr && !key.StartsWith(KmipAttributes.NameTypePrefix, StringComparison.Ordinal))
             {
                 attrs[key] = value;
@@ -260,6 +277,13 @@ public sealed class KmipAttributeSet
     }
 
     private static bool IsModifiable(string name) => Modifiable.Contains(name) || KmipAttributes.IsCustom(name);
+
+    // Attributes held in the set: the modifiable ones, and reserved names stored before they were refused,
+    // which can only be deleted.
+    private static bool IsKept(string name) => IsModifiable(name) || IsLegacyReserved(name);
+
+    private static bool IsLegacyReserved(string name)
+        => KmipAttributes.IsReservedForServer(name) && !name.StartsWith(KmipAttributes.ReservedPrefix, StringComparison.Ordinal);
 
     private static void ValidateValue(string name, TtlvItem value)
     {

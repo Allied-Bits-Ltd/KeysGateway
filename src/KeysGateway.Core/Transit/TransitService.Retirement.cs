@@ -120,8 +120,8 @@ public sealed partial class TransitService
 
     /// <summary>
     /// Tags the material of destroyed Transit key versions as destroyed and requests backend deletion when the
-    /// namespace's destroy policy says so, including versions whose retirement failed earlier. Idempotent; safe to run
-    /// from several instances.
+    /// namespace's destroy policy says so, including versions whose retirement failed earlier. First it settles the
+    /// material records that failed writes of this instance left behind. Idempotent; safe to run from several instances.
     /// </summary>
     /// <param name="namespaceId">The namespace.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
@@ -130,6 +130,7 @@ public sealed partial class TransitService
     {
         GatewayNamespace ns = registry.GetNamespace(namespaceId);
         NamespaceKeys keys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+        await SettleLeftoversAsync(ns, keys).ConfigureAwait(false);
         Dictionary<string, string> filter = new(StringComparer.Ordinal) { ["tkretire"] = "1" };
         List<MetaEntry> pending = [];
         string? after = null;

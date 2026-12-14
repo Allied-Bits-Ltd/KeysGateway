@@ -19,12 +19,25 @@ Targets (runtime identifiers) are `win-x64`, `win-arm64`, `linux-x64` and `linux
 self-contained, not single-file and not trimmed, built with `-c Release`, and holds no `.pdb` files. The version comes
 from `<Version>` in `Directory.Build.props` only.
 
+Package restores are locked: each project has a `packages.lock.json` with the exact version and content hash of every
+package. The packages, CI and the container image restore in locked mode and stop if anything differs. After changing a
+package reference, run `dotnet restore KeysGateway.slnx --force-evaluate` and commit the changed lock files.
+
+The lock files do not cover the runtime and apphost packs of a self-contained build (`Microsoft.NETCore.App.Runtime.<rid>`,
+`Microsoft.AspNetCore.App.Runtime.<rid>`, `Microsoft.NETCore.App.Host.<rid>`): the SDK chooses them, not a package
+reference, and locked mode cannot pin them. Their version is the runtime that the installed SDK names, so it follows the
+SDK from `global.json` (with its roll-forward to a newer feature band or patch); NuGet downloads the packs from nuget.org
+and checks their signatures, or takes them from the SDK's own `packs` folder. The build manifest of each package records
+them under `runtimePacks`: name, version, source (`nuget` or `sdk`) and, for a download, the SHA-512 that NuGet
+recorded for the package, next to the SDK and runtime versions. Compare two builds through these values.
+
 ## Prerequisites
 
 - PowerShell 7.3 or later (`pwsh`). The scripts run on Windows and on Linux.
-- The .NET SDK named in `global.json`.
+- The .NET SDK named in `global.json` (a newer feature band or patch of the same major version is accepted).
 - For the Windows installer: Inno Setup 6.3 or later. The build looks for `ISCC.exe` in `-InnoSetupPath`,
-  `KEYSGATEWAY_ISCC`, `C:\Libs\Inno Setup 6`, the registered installation and Program Files, in that order.
+  `KEYSGATEWAY_ISCC`, the registered installation and Program Files, in that order, and refuses one that other local
+  accounts can change.
 - For the Linux packages: Docker (the packages are made in a container image the build creates on first use; the
   Docker context may be a remote engine), or OpenSSH with key authentication to a build host per architecture.
 - Optional: a signing command (see [Signing](#signing)).
@@ -68,6 +81,27 @@ release key `setup/keys/keysgateway-release.asc` before the files go to `artifac
 (`KEYSGATEWAY_SIGN_LINUX_KEY` names another public key, only for a test with a throwaway key; it is refused with `-RequireSigning`). The installer bundles are not
 signed one by one: `SHA256SUMS.asc` covers them.
 
+A build that signs (with `-RequireSigning`, or whenever a signing command is configured and `-SkipSigning` is not
+given) checks the machine and the checkout first and stops before building anything when a check fails:
+
+- No other local account (anyone but SYSTEM, Administrators, TrustedInstaller and the release user) can write to a
+  folder on `PATH` (the signing command calls `signtool` by name), or change the signing commands or the programs the
+  build runs (`dotnet`, `git`, `docker`, `ssh`, `scp`, `pwsh`, bsdtar, Inno Setup); the build runs those programs by
+  their full paths.
+- The checkout is clean, holds no ignored files that the build could read (the `bin` and `obj` folders under `src/`
+  and `tests/` are deleted first), HEAD carries the tag `v<version>`, and the tag `v<version>` on the remote `origin`
+  points at HEAD too. `-SkipPublish` is refused.
+
+To test the signing set-up from a checkout that is not a published release tag, skip the checkout checks with
+`KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING` and leave out `-RequireSigning` (the variable is refused with it):
+
+```powershell
+$env:KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING = '1'; pwsh setup/build.ps1 -Targets windows -Packages xcopy,windows
+```
+
+Details, and how to set up the signing machine, are in
+[`setup/README.md`](../../setup/README.md#signing).
+
 | OpenPGP key | Fingerprint |
 |---|---|
 | KeysGateway release signing key, `Allied Bits Ltd. (KeysGateway release signing) <info@alliedbits.com>` (`setup/keys/keysgateway-release.asc`) | `4E78F7F6E8E8E007EA759C5052DCEAAFB007635F` |
@@ -97,5 +131,6 @@ hand, with `SHA256SUMS` and its signature.
 | `setup/test/windows-installer-test.ps1` | the helper script's unit tests; run elevated, also an install, upgrade, repair and uninstall of the real service |
 | `setup/test/run-linux-tests.ps1` | the Linux packages and scripts in systemd containers on several distributions |
 | `setup/test/localization-test.ps1` | the translation tooling for the installers |
+| `setup/test/build-trust-test.ps1` | the checks of a build that signs (open folders, `PATH`, the checkout and the published tag) |
 
 How to run them is described in [`setup/README.md`](../../setup/README.md#tests).

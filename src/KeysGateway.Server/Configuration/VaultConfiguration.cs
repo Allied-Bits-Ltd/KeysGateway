@@ -24,6 +24,21 @@ public sealed class VaultConfiguration
     /// </summary>
     public string? TokenPepperFile { get; set; }
 
+    /// <summary>
+    /// Gets or sets the maximum number of open connections to the Vault API (1 to 100000); the health endpoint on the
+    /// Vault URL counts towards it. Connections beyond it are closed at once.
+    /// </summary>
+    public int MaxConnections { get; set; } = 1024;
+
+    /// <summary>
+    /// Gets or sets how many of <see cref="MaxConnections"/> one client address may hold (1 to 100000); an IPv6 address
+    /// counts by its /64 network. Further connections from that address are closed at once.
+    /// </summary>
+    public int MaxConnectionsPerAddress { get; set; } = 64;
+
+    /// <summary>Gets or sets how many requests of one token may be in progress at once (1 to 10000); further ones get 429.</summary>
+    public int MaxConcurrentRequestsPerToken { get; set; } = 32;
+
     /// <summary>Gets the KV mounts.</summary>
     public List<MountConfiguration> Mounts { get; } = [];
 

@@ -253,6 +253,11 @@ public static class MetadataConsistencyChecker
         foreach (KvContainer container in containers)
         {
             versions += container.Versions.Count;
+            foreach (KvStoredVersion v in container.Trimmed)
+            {
+                referenced.Add(v.RecordId); // trimmed, still retiring under the destroy policy
+            }
+
             foreach (KvStoredVersion v in container.Versions)
             {
                 referenced.Add(v.RecordId);

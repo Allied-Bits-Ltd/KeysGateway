@@ -88,7 +88,7 @@ public sealed class CoreLoggingTests
             logs,
             [1080, 1081, 1120, 1121, 1123, 1124, 1126, 1130, 1132, 1134, 1136, 1137, 1139, 1141, 1142, 1143, 1149, 1150, 1340, 1341, 1343, 1346]);
         AssertNoSecrets(logs, SecretJson);
-        Assert.DoesNotContain(logs.Entries, e => e.Message.Contains("s3cr3t", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Entries, e => e.Text.Contains("s3cr3t", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -122,7 +122,7 @@ public sealed class CoreLoggingTests
         {
             foreach (string form in forms)
             {
-                Assert.DoesNotContain(form, entry.Message, StringComparison.Ordinal);
+                Assert.DoesNotContain(form, entry.Text, StringComparison.Ordinal);
             }
         }
     }

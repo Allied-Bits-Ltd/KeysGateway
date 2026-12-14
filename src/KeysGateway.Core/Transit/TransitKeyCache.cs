@@ -10,9 +10,15 @@ namespace KeysGateway.Core.Transit;
 /// every request; it never replaces the key document check, which is read fresh for every request.
 /// </summary>
 /// <remarks>
-/// Entries are keyed by namespace and material record, live for at most the TTL, and are held in pinned arrays that are
-/// zeroed on eviction, on expiry and on <see cref="Dispose"/>. When the cache is full, expired entries go first and
-/// then the entry that was stored first. A TTL of zero or a capacity of zero turns the cache off.
+/// <para>Entries are keyed by namespace and material record, live for the TTL, and are held in pinned arrays that are
+/// zeroed on eviction, on expiry and on <see cref="Dispose"/>. A timer zeroes expired entries every
+/// <see cref="SweepPeriod"/> whether or not they are read again, so unwrapped material stays in memory for at most the TTL
+/// plus that period. When the cache is full, expired entries go first and then the entry that was stored first.</para>
+/// <para>Ages are measured on the monotonic clock of the time provider (<see cref="TimeProvider.GetTimestamp"/>), not on the
+/// wall clock: setting the system clock back does not keep an entry longer than the TTL.</para>
+/// <para>All entries have the same TTL, so they expire in the order they were stored. The entries are kept in that order,
+/// and the sweep and the eviction at capacity take them from the front: their cost depends on the number of entries
+/// removed, not on the number held. A TTL of zero or a capacity of zero turns the cache off.</para>
 /// </remarks>
 public sealed class TransitKeyCache : IDisposable
 {
@@ -22,15 +28,20 @@ public sealed class TransitKeyCache : IDisposable
     /// <summary>The longest allowed TTL.</summary>
     public static readonly TimeSpan MaxTtl = TimeSpan.FromHours(24);
 
-    private readonly Dictionary<(NamespaceId Ns, string RecordId), Entry> entries = [];
+    private static readonly TimeSpan MinSweepPeriod = TimeSpan.FromMilliseconds(250);
+
+    // The entries by key, and the same entries in the order they were stored (oldest first).
+    private readonly Dictionary<(NamespaceId Ns, string RecordId), LinkedListNode<Entry>> entries = [];
+    private readonly LinkedList<Entry> order = new();
     private readonly Lock sync = new();
     private readonly TimeProvider time;
     private readonly TimeSpan ttl;
     private readonly int capacity;
+    private readonly ITimer? sweeper;
 
     /// <summary>Initializes a new instance of the <see cref="TransitKeyCache"/> class.</summary>
     /// <param name="ttl">How long an entry lives: zero (cache off) to <see cref="MaxTtl"/>.</param>
-    /// <param name="time">The time provider.</param>
+    /// <param name="time">The time provider; its timer sweeps expired entries.</param>
     /// <param name="capacity">The maximum number of entries, zero (cache off) to <see cref="MaxCapacity"/>.</param>
     public TransitKeyCache(TimeSpan ttl, TimeProvider time, int capacity = 10_000)
     {
@@ -44,9 +55,19 @@ public sealed class TransitKeyCache : IDisposable
             throw new ArgumentOutOfRangeException(nameof(capacity), capacity, CoreMessages.TransitKeyCacheCapacityOutOfRange.CurrentValue);
         }
 
+        ArgumentNullException.ThrowIfNull(time);
         this.ttl = ttl;
         this.time = time;
         this.capacity = capacity;
+
+        // A sweep once per TTL would leave an entry that expires just after a sweep in memory for almost two TTLs; a sweep
+        // every quarter of the TTL (at most every 250 ms) bounds its life to the TTL plus a quarter.
+        TimeSpan quarter = ttl / 4;
+        SweepPeriod = quarter < MinSweepPeriod ? MinSweepPeriod : quarter;
+        if (Enabled)
+        {
+            sweeper = time.CreateTimer(_ => Sweep(), null, SweepPeriod, SweepPeriod);
+        }
     }
 
     /// <summary>
@@ -58,7 +79,13 @@ public sealed class TransitKeyCache : IDisposable
     /// <summary>Gets a value indicating whether the cache stores anything (the TTL and the capacity are more than zero).</summary>
     public bool Enabled => ttl > TimeSpan.Zero && capacity > 0;
 
-    /// <summary>Gets the number of entries held, expired ones included until they are looked up or evicted.</summary>
+    /// <summary>
+    /// Gets how often expired entries are zeroed: a quarter of the TTL, at least 250 milliseconds. Unwrapped material
+    /// stays in memory for at most the TTL plus this period.
+    /// </summary>
+    public TimeSpan SweepPeriod { get; }
+
+    /// <summary>Gets the number of entries held, expired ones included until they are swept, looked up or evicted.</summary>
     public int Count
     {
         get
@@ -83,22 +110,21 @@ public sealed class TransitKeyCache : IDisposable
 
         lock (sync)
         {
-            if (!entries.TryGetValue((ns, recordId), out Entry? entry))
+            if (!entries.TryGetValue((ns, recordId), out LinkedListNode<Entry>? node))
             {
                 Logger.LogTransitKeyCacheMiss(recordId, ns.Value);
                 return null;
             }
 
-            if (time.GetUtcNow() >= entry.Expires)
+            if (Expired(node.Value))
             {
-                entries.Remove((ns, recordId));
-                CryptographicOperations.ZeroMemory(entry.Data);
+                Drop(node);
                 Logger.LogTransitKeyCacheExpired(recordId, ns.Value);
                 return null;
             }
 
             Logger.LogTransitKeyCacheHit(recordId, ns.Value);
-            return KeyMaterial.CopyFrom(entry.Data);
+            return KeyMaterial.CopyFrom(node.Value.Data);
         }
     }
 
@@ -115,34 +141,50 @@ public sealed class TransitKeyCache : IDisposable
 
         byte[] data = GC.AllocateArray<byte>(material.Length, pinned: true);
         material.CopyTo(data);
-        DateTimeOffset now = time.GetUtcNow();
         lock (sync)
         {
-            if (entries.Remove((ns, recordId), out Entry? old))
+            if (entries.TryGetValue((ns, recordId), out LinkedListNode<Entry>? old))
             {
-                CryptographicOperations.ZeroMemory(old.Data);
+                Drop(old);
             }
 
             if (entries.Count >= capacity)
             {
-                int expired = EvictExpired(now);
+                int expired = EvictExpired();
                 int evicted = 0;
-                if (entries.Count >= capacity)
+                if (entries.Count >= capacity && order.First is { } oldest)
                 {
-                    KeyValuePair<(NamespaceId Ns, string RecordId), Entry> oldest = entries.MinBy(e => e.Value.Expires);
-                    entries.Remove(oldest.Key);
-                    CryptographicOperations.ZeroMemory(oldest.Value.Data);
+                    Drop(oldest);
                     evicted = 1;
-                    Logger.LogTransitKeyCacheEvicted(oldest.Key.RecordId, oldest.Key.Ns.Value);
+                    Logger.LogTransitKeyCacheEvicted(oldest.Value.Key.RecordId, oldest.Value.Key.Ns.Value);
                 }
 
                 Logger.LogTransitKeyCacheFull(capacity, expired, evicted);
             }
 
-            entries[(ns, recordId)] = new Entry(data, now + ttl);
+            // Taken under the lock, so that the stored order is also the order of the timestamps.
+            entries[(ns, recordId)] = order.AddLast(new Entry((ns, recordId), data, time.GetTimestamp()));
         }
 
         Logger.LogTransitKeyCacheStored(recordId, ns.Value, (int)ttl.TotalSeconds);
+    }
+
+    /// <summary>Zeroes and removes the expired entries. A timer calls it every <see cref="SweepPeriod"/>.</summary>
+    /// <returns>The number of entries removed.</returns>
+    public int Sweep()
+    {
+        int count;
+        lock (sync)
+        {
+            count = EvictExpired();
+        }
+
+        if (count > 0)
+        {
+            Logger.LogTransitKeyCacheSwept(count);
+        }
+
+        return count;
     }
 
     /// <summary>Removes one entry.</summary>
@@ -152,9 +194,9 @@ public sealed class TransitKeyCache : IDisposable
     {
         lock (sync)
         {
-            if (entries.Remove((ns, recordId), out Entry? old))
+            if (entries.TryGetValue((ns, recordId), out LinkedListNode<Entry>? old))
             {
-                CryptographicOperations.ZeroMemory(old.Data);
+                Drop(old);
                 Logger.LogTransitKeyCacheRemoved(recordId, ns.Value);
             }
         }
@@ -163,29 +205,43 @@ public sealed class TransitKeyCache : IDisposable
     /// <summary>Zeroes and removes every entry.</summary>
     public void Dispose()
     {
+        sweeper?.Dispose();
         lock (sync)
         {
-            foreach (Entry entry in entries.Values)
+            foreach (Entry entry in order)
             {
                 CryptographicOperations.ZeroMemory(entry.Data);
             }
 
             Logger.LogTransitKeyCacheCleared(entries.Count);
             entries.Clear();
+            order.Clear();
         }
     }
 
-    private int EvictExpired(DateTimeOffset now)
+    // Removes the expired entries from the front of the stored order. The timestamps are monotonic and taken in that
+    // order, so the entries expire in it.
+    private int EvictExpired()
     {
-        List<KeyValuePair<(NamespaceId Ns, string RecordId), Entry>> expired = [.. entries.Where(e => now >= e.Value.Expires)];
-        foreach (KeyValuePair<(NamespaceId Ns, string RecordId), Entry> entry in expired)
+        int count = 0;
+        while (order.First is { } first && Expired(first.Value))
         {
-            entries.Remove(entry.Key);
-            CryptographicOperations.ZeroMemory(entry.Value.Data);
+            Drop(first);
+            count++;
         }
 
-        return expired.Count;
+        return count;
     }
 
-    private sealed record Entry(byte[] Data, DateTimeOffset Expires);
+    private void Drop(LinkedListNode<Entry> node)
+    {
+        entries.Remove(node.Value.Key);
+        order.Remove(node);
+        CryptographicOperations.ZeroMemory(node.Value.Data);
+    }
+
+    private bool Expired(Entry entry) => time.GetElapsedTime(entry.Stored) >= ttl;
+
+    // Stored is a TimeProvider timestamp (monotonic), not a time of day.
+    private sealed record Entry((NamespaceId Ns, string RecordId) Key, byte[] Data, long Stored);
 }

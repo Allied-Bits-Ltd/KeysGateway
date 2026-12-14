@@ -149,20 +149,94 @@ public sealed class AzureKeyVaultKeyProtectorTests : IDisposable
         Assert.Contains(pinned, (await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct)).KeyId, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task A_pinned_key_is_health_checked_at_its_own_version()
+    {
+        // The pinned version, not the current one, is what wraps use.
+        string missing = new('a', 32);
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionedKeyId(missing) },
+            vault.Client(FakeKeyVault.VersionedKeyId(missing)),
+            new FakeKeyClient(vault),
+            vault.Client);
+
+        BackendHealth health = await protector.CheckHealthAsync(Ct);
+
+        Assert.Equal(BackendHealthStatus.Unsafe, health.Status);
+    }
+
+    [Fact]
+    public async Task A_wrap_result_naming_another_version_than_the_pinned_one_is_refused()
+    {
+        // A wrap client that follows the current version (as a misbehaving service or
+        // SDK would) must not move a pinned key to a new version.
+        string pinned = vault.CurrentVersion;
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionedKeyId(pinned) },
+            vault.Client(FakeKeyVault.VersionlessKeyId),
+            new FakeKeyClient(vault),
+            vault.Client);
+        Assert.Contains(pinned, (await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct)).KeyId, StringComparison.Ordinal);
+        _ = vault.Import(new string('b', 32));
+
+        CryptographicException ex = await Assert.ThrowsAsync<CryptographicException>(() => protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct));
+
+        Assert.Contains("pinned", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/0123456789abcdef0123456789abcdef?api-version=7.4")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/0123456789abcdef0123456789abcdef#x")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/0123456789abcdef0123456789abcdef/extra")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/not-a-version")]
+    [InlineData("https://user@fake-kek.vault.azure.net/keys/kek")]
+    public void A_configured_key_identifier_with_a_query_or_a_malformed_version_is_refused(string keyId)
+    {
+        Assert.Throws<ArgumentException>(() => new AzureKeyVaultKeyProtector(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = new Uri(keyId) },
+            vault.Client(FakeKeyVault.VersionlessKeyId),
+            new FakeKeyClient(vault),
+            vault.Client));
+    }
+
     [Theory]
     [InlineData("https://fake-kek.vault.azure.net/keys/kek")]
-    [InlineData("https://evil.vault.azure.net/keys/kek/0123456789abcdef")]
-    [InlineData("https://fake-kek.vault.azure.net/keys/other/0123456789abcdef")]
-    [InlineData("http://fake-kek.vault.azure.net/keys/kek/0123456789abcdef")]
+    [InlineData("https://evil.vault.azure.net/keys/kek/{v}")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/other/{v}")]
+    [InlineData("http://fake-kek.vault.azure.net/keys/kek/{v}")]
+    [InlineData("https://fake-kek.vault.azure.net:8443/keys/kek/{v}")]
+    [InlineData("https://user@fake-kek.vault.azure.net/keys/kek/{v}")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/{v}?api-version=1.0")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/{v}#fragment")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/{v}/extra")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/0123456789abcdef")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/0123456789abcdef0123456789abcdeg")]
+    [InlineData("https://fake-kek.vault.azure.net/keys/kek/..%2F..%2Fsecrets%2Fx")]
     [InlineData("not a uri")]
     public async Task Unwrap_refuses_key_ids_outside_the_configured_key(string keyId)
     {
         AzureKeyVaultKeyProtector protector = Protector(vault);
         WrappedKey wrapped = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Context, Ct);
 
-        await Assert.ThrowsAsync<CryptographicException>(() => protector.UnwrapAsync(wrapped with { KeyId = keyId }, Context, Ct));
+        await Assert.ThrowsAsync<CryptographicException>(
+            () => protector.UnwrapAsync(wrapped with { KeyId = keyId.Replace("{v}", vault.CurrentVersion, StringComparison.Ordinal) }, Context, Ct));
 
         Assert.Empty(vault.UnwrapCalls);
+    }
+
+    [Fact]
+    public async Task Unwrap_calls_an_identifier_rebuilt_from_the_configuration()
+    {
+        // Only the validated version comes from the record.
+        AzureKeyVaultKeyProtector protector = Protector(vault);
+        byte[] dek = RandomNumberGenerator.GetBytes(32);
+        WrappedKey wrapped = await protector.WrapAsync(dek, Context, Ct);
+        string version = vault.CurrentVersion;
+
+        using KeyMaterial plain = await protector.UnwrapAsync(wrapped with { KeyId = $"https://FAKE-KEK.vault.azure.net:443/keys/KEK/{version}/" }, Context, Ct);
+
+        Assert.True(plain.FixedTimeEquals(dek));
+        Assert.Equal([FakeKeyVault.VersionedKeyId(version)], vault.UnwrapCalls);
     }
 
     [Fact]

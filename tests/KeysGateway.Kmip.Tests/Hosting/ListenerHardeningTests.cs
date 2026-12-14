@@ -117,6 +117,102 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_failed_accept_is_logged_and_the_listener_keeps_accepting()
+    {
+        // A SocketException from accept (too many open files) stopped the listener and,
+        // with it, the gateway. The first accept fails here; the next connection must be served.
+        KmipServerOptions options = new() { Address = IPAddress.Loopback, Port = 0, ServerCertificate = serverCert };
+        options.TrustedClientRoots.Add(pki.TrustAnchor);
+        options.ClientRules.Add(new KmipClientRule { Name = "pg", Namespace = NamespaceId.Parse("pg-a"), SubjectCommonName = "pg-tde-1" });
+        using CollectingLoggerFactory failingLogs = new();
+        int calls = 0;
+        using KmipTlsListener failing = new(options, host.Engine, failingLogs.CreateLogger<KmipTlsListener>())
+        {
+            AcceptConnection = (socket, ct) => Interlocked.Increment(ref calls) == 1
+                ? ValueTask.FromException<Socket>(new SocketException((int)SocketError.TooManyOpenSockets))
+                : socket.AcceptAsync(ct),
+        };
+        await failing.StartAsync(Ct);
+        try
+        {
+            int failingPort = (await failing.Started.WaitAsync(TimeSpan.FromSeconds(10), Ct)).Port;
+            using X509Certificate2 client = pki.IssueClient("pg-tde-1");
+            await using SslStream ssl = await ConnectAsync(client, failingPort);
+            Assert.Equal(KmipResultStatus.Success, Status(BatchItems(await SendAsync(ssl, Request(KmipVersion.V14, [PgTdeLocate("x")])))[0]));
+
+            CollectingLoggerFactory.LogEntry failed = Assert.Single(failingLogs.Entries, e => e.EventId == 3013);
+            Assert.Equal(LogLevel.Warning, failed.Level);
+            Assert.Contains(nameof(SocketError.TooManyOpenSockets), failed.Message, StringComparison.Ordinal);
+            Assert.Contains("500 ms", failed.Message, StringComparison.Ordinal);
+            Assert.True(calls >= 2);
+        }
+        finally
+        {
+            await failing.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Connections_reset_before_accept_do_not_delay_the_next_accept()
+    {
+        // The listener waited 500 ms after every failed accept, so anyone who reset connections in the backlog could
+        // stall every accept. Here 40 accepts fail with a reset (20 s of waiting before the fix).
+        KmipServerOptions options = new() { Address = IPAddress.Loopback, Port = 0, ServerCertificate = serverCert };
+        options.TrustedClientRoots.Add(pki.TrustAnchor);
+        options.ClientRules.Add(new KmipClientRule { Name = "pg", Namespace = NamespaceId.Parse("pg-a"), SubjectCommonName = "pg-tde-1" });
+        using CollectingLoggerFactory failingLogs = new();
+        int calls = 0;
+        using KmipTlsListener failing = new(options, host.Engine, failingLogs.CreateLogger<KmipTlsListener>())
+        {
+            AcceptConnection = (socket, ct) =>
+            {
+                int call = Interlocked.Increment(ref calls);
+                if (call > 40)
+                {
+                    return socket.AcceptAsync(ct);
+                }
+
+                SocketError error = call % 2 == 0 ? SocketError.ConnectionReset : SocketError.ConnectionAborted;
+                return ValueTask.FromException<Socket>(new SocketException((int)error));
+            },
+        };
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        await failing.StartAsync(Ct);
+        try
+        {
+            int failingPort = (await failing.Started.WaitAsync(TimeSpan.FromSeconds(30), Ct)).Port;
+            using X509Certificate2 client = pki.IssueClient("pg-tde-1");
+            await using SslStream ssl = await ConnectAsync(client, failingPort);
+            Assert.Equal(KmipResultStatus.Success, Status(BatchItems(await SendAsync(ssl, Request(KmipVersion.V14, [PgTdeLocate("x")])))[0]));
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), $"served after {watch.Elapsed}");
+
+            List<CollectingLoggerFactory.LogEntry> failed = [.. failingLogs.Entries.Where(e => e.EventId == 3129)];
+            Assert.Equal(40, failed.Count);
+            Assert.All(failed, e => Assert.Equal(LogLevel.Debug, e.Level));
+            Assert.Contains(failed, e => e.Message.Contains(nameof(SocketError.ConnectionReset), StringComparison.Ordinal));
+            Assert.Contains(failed, e => e.Message.Contains(nameof(SocketError.ConnectionAborted), StringComparison.Ordinal));
+            Assert.DoesNotContain(failingLogs.Entries, e => e.EventId == 3013);
+        }
+        finally
+        {
+            await failing.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Theory]
+    [InlineData(SocketError.ConnectionReset, true)]
+    [InlineData(SocketError.ConnectionAborted, true)]
+    [InlineData(SocketError.NetworkUnreachable, true)]
+    [InlineData(SocketError.TooManyOpenSockets, false)]
+    [InlineData(SocketError.NoBufferSpaceAvailable, false)]
+    [InlineData(SocketError.AccessDenied, false)]
+    public void Only_per_connection_accept_errors_skip_the_back_off(SocketError error, bool perConnection)
+    {
+        // Resource exhaustion keeps the pause, so that a full file table does not turn the accept loop into a busy loop.
+        Assert.Equal(perConnection, KmipTlsListener.IsConnectionError(error));
+    }
+
+    [Fact]
     public async Task A_certificate_without_a_matching_rule_gets_one_denied_response_then_the_connection_closes()
     {
         using X509Certificate2 client = pki.IssueClient("stranger");
@@ -195,12 +291,12 @@ public sealed class ListenerHardeningTests : IAsyncLifetime
         return issued.CopyWithPrivateKey(key);
     }
 
-    private async Task<SslStream> ConnectAsync(X509Certificate2 client)
+    private async Task<SslStream> ConnectAsync(X509Certificate2 client, int? toPort = null)
     {
 #pragma warning disable CA2000, S2930 // The SslStream owns the network stream; the socket closes with it.
         TcpClient tcp = new();
 #pragma warning restore CA2000, S2930
-        await tcp.ConnectAsync(IPAddress.Loopback, port, Ct);
+        await tcp.ConnectAsync(IPAddress.Loopback, toPort ?? port, Ct);
         SslStream ssl = new(tcp.GetStream(), false);
         await ssl.AuthenticateAsClientAsync(
             new SslClientAuthenticationOptions

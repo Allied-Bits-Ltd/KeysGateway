@@ -1,3 +1,5 @@
+using System.Globalization;
+
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
@@ -30,10 +32,25 @@ namespace KeysGateway.Core.Admin;
 /// and groups recorded at creation, and marked <see cref="ManagedObject.Recovered"/>. Several records with one identifier
 /// (left over from a KEK re-wrap) must hold the same material; the newest is kept, a mismatch is reported and the object
 /// left out. If two objects claim one name, the newest keeps it and the conflict is reported.</item>
+/// <item>Every choice between competing records rests on the records' contents (creation time, KV or Transit version,
+/// Transit generation); each one is logged as a warning and listed in <see cref="RebuildReport.Decisions"/>. Forging a
+/// record with chosen contents needs the right to encrypt under the KEK. Putting back a genuine record needs only write
+/// access to the material store: a copy of a record that was purged, or a record whose destroyed tag was removed. Such a
+/// record decrypts and verifies like any other, and its creation time is the writer's clock at the time.</item>
+/// <item>What the rebuild can tell apart: records that do not decrypt under the KEK or whose header names another
+/// namespace or record identifier (failed verification); descriptors with a version or generation the services never
+/// write (failed verification); several records of one version with different material (a conflict). What it cannot
+/// tell apart: whether a record was ever referenced by the metadata, whether it was purged or destroyed and put back,
+/// and which of several records of one version is the committed one when the writers' clocks disagree. The services
+/// purge the records that a lost race or a failed write leaves behind, and tag them as destroyed when the purge fails,
+/// so that such records rarely reach a rebuild.</item>
 /// <item>KV secrets are re-created from their version records with default settings. Soft deletions, custom metadata,
 /// <c>max_versions</c> and <c>cas_required</c> are not recoverable, and destroyed versions are absent.</item>
 /// <item>Transit keys are re-created from their version records with their versions and key type and default settings
-/// (<c>min_decryption_version</c>, <c>min_encryption_version</c> and <c>deletion_allowed</c> are not recoverable). A
+/// (<c>min_decryption_version</c>, <c>min_encryption_version</c> and <c>deletion_allowed</c> are not recoverable; each key
+/// with more than one version is listed in <see cref="RebuildReport.Warnings"/>, because its retired versions decrypt
+/// again). Of several records of one version, the newest by creation time is kept: when a leftover of a failed write
+/// survives, the retry's record is usually the newer one. A
 /// deleted key's records carry the destroyed tag, so the key stays deleted. Of a name that was deleted and created again,
 /// only the newest generation's records are restored (records without a generation count as the first); the records of
 /// earlier generations are reported, and the key keeps its generation number.</item>
@@ -42,6 +59,12 @@ namespace KeysGateway.Core.Admin;
 /// </remarks>
 public sealed class MetadataRebuilder
 {
+    private const string RuleNewestRecord = "newest-record";
+    private const string RuleNewestObject = "newest-object";
+    private const string RuleHighestVersion = "highest-version";
+    private const string RuleNewestGeneration = "newest-generation";
+    private const string MinDecryptionSetting = "min_decryption_version";
+
     private readonly TimeProvider time;
     private readonly ILogger logger;
 
@@ -85,6 +108,7 @@ public sealed class MetadataRebuilder
         List<string> pending = [];
         List<RebuildIssue> failed = [];
         List<RebuildIssue> conflicts = [];
+        List<RebuildDecision> decisions = [];
         Dictionary<string, List<Candidate>> objects = new(StringComparer.Ordinal);
         Dictionary<(string Mount, string Path), List<Candidate>> kv = [];
         Dictionary<(string Mount, string Name), List<Candidate>> transit = [];
@@ -119,7 +143,15 @@ public sealed class MetadataRebuilder
             {
                 if (candidate.Descriptor is { KvMount: { Length: > 0 } mount, KvPath: { Length: > 0 } path, KvVersion: > 0 })
                 {
-                    AddTo(kv, (mount, path), candidate);
+                    if (OutOfRange(candidate) is { } reason)
+                    {
+                        failed.Add(new RebuildIssue(info.Id.Value, reason));
+                        logger.LogRebuildRecordFailed(target.Id.Value, info.Id.Value, reason);
+                    }
+                    else
+                    {
+                        AddTo(kv, (mount, path), candidate);
+                    }
                 }
                 else
                 {
@@ -132,7 +164,15 @@ public sealed class MetadataRebuilder
                 if (candidate.Descriptor is { TransitMount: { Length: > 0 } mount, TransitKey: { Length: > 0 } name, TransitVersion: > 0 }
                     && TransitKeyTypes.Lookup(candidate.Descriptor.TransitKeyType) == TransitKeyTypeLookup.Supported)
                 {
-                    AddTo(transit, (mount, name), candidate);
+                    if (OutOfRange(candidate) is { } reason)
+                    {
+                        failed.Add(new RebuildIssue(info.Id.Value, reason));
+                        logger.LogRebuildRecordFailed(target.Id.Value, info.Id.Value, reason);
+                    }
+                    else
+                    {
+                        AddTo(transit, (mount, name), candidate);
+                    }
                 }
                 else
                 {
@@ -146,13 +186,19 @@ public sealed class MetadataRebuilder
             }
         }
 
-        List<RecoveredObject> recovered = await WriteObjectsAsync(target, keys, objects, conflicts, cancellationToken).ConfigureAwait(false);
-        List<RecoveredKvSecret> secrets = await WriteKvAsync(target, keys, kv, conflicts, cancellationToken).ConfigureAwait(false);
-        List<RecoveredTransitKey> transitKeys = await WriteTransitAsync(target, keys, transit, conflicts, cancellationToken).ConfigureAwait(false);
+        List<RecoveredObject> recovered = await WriteObjectsAsync(target, keys, objects, conflicts, decisions, cancellationToken).ConfigureAwait(false);
+        List<RecoveredKvSecret> secrets = await WriteKvAsync(target, keys, kv, conflicts, decisions, cancellationToken).ConfigureAwait(false);
+        List<RebuildIssue> warnings = [];
+        List<RecoveredTransitKey> transitKeys = await WriteTransitAsync(target, keys, transit, conflicts, decisions, warnings, cancellationToken).ConfigureAwait(false);
 
         foreach (RebuildIssue issue in failed)
         {
             logger.LogRebuildSkipped(target.Id.Value, issue.Subject, issue.Reason);
+        }
+
+        if (decisions.Count > 0)
+        {
+            logger.LogRebuildDecisions(target.Id.Value, decisions.Count);
         }
 
         logger.LogRebuildFinished(target.Id.Value, recovered.Count, secrets.Count, destroyed.Count + pending.Count, failed.Count, conflicts.Count);
@@ -166,10 +212,37 @@ public sealed class MetadataRebuilder
             SkippedPendingDeletion = pending,
             FailedVerification = failed,
             Conflicts = conflicts,
+            Decisions = decisions,
+            Warnings = warnings,
             Objects = recovered,
             KvSecrets = secrets,
             TransitKeys = transitKeys,
         };
+    }
+
+    // A version or generation the services never write fails verification: a version of int.MaxValue would make the
+    // next write or rotation overflow, and a generation near int.MaxValue would make the rebuild write that many ended
+    // generations. KV versions go up to KvService.MaxVersionNumber; Transit versions up to the most versions a key may
+    // have (rotation stops there); Transit generations up to the highest the key lookup supports.
+    private static string? OutOfRange(Candidate candidate)
+    {
+        SealedDescriptor d = candidate.Descriptor;
+        if (d.KvVersion is int kv and (< 1 or > KvService.MaxVersionNumber))
+        {
+            return CoreMessages.RebuildKvVersionOutOfRange.Filled(kv, KvService.MaxVersionNumber);
+        }
+
+        if (d.TransitVersion is int version and (< 1 or > TransitService.DefaultMaxVersions))
+        {
+            return CoreMessages.RebuildTransitVersionOutOfRange.Filled(version, TransitService.DefaultMaxVersions);
+        }
+
+        if (d.TransitGeneration is int generation and (< 1 or > TransitService.MaxGenerationNumber))
+        {
+            return CoreMessages.RebuildTransitGenerationOutOfRange.Filled(generation, TransitService.MaxGenerationNumber);
+        }
+
+        return null;
     }
 
     private static async Task<bool> HoldsDataAsync(GatewayNamespace ns, CancellationToken ct)
@@ -257,7 +330,7 @@ public sealed class MetadataRebuilder
     }
 
     private async Task<List<RecoveredObject>> WriteObjectsAsync(
-        GatewayNamespace ns, NamespaceKeys keys, Dictionary<string, List<Candidate>> objects, List<RebuildIssue> conflicts, CancellationToken ct)
+        GatewayNamespace ns, NamespaceKeys keys, Dictionary<string, List<Candidate>> objects, List<RebuildIssue> conflicts, List<RebuildDecision> decisions, CancellationToken ct)
     {
         // Pick one record per identifier; several records must hold the same material (a KEK re-wrap).
         List<Candidate> chosen = [];
@@ -272,14 +345,29 @@ public sealed class MetadataRebuilder
 
             Candidate pick = group.OrderByDescending(c => c.Descriptor.Created).ThenByDescending(c => c.RecordId, StringComparer.Ordinal).First();
             logger.LogRebuildObjectChosen(ns.Id.Value, uid, group.Count, pick.RecordId);
+            if (group.Count > 1)
+            {
+                Decide(ns, decisions, uid, RuleNewestRecord, group, pick);
+            }
+
             chosen.Add(pick);
         }
 
         // Newest first, so that the newest object keeps a contested name.
+        List<Candidate> ordered = [.. chosen.OrderByDescending(c => c.Descriptor.Created).ThenBy(c => c.Header.ObjectId, StringComparer.Ordinal)];
+        foreach (IGrouping<string, Candidate> claimants in ordered
+            .SelectMany(c => c.Descriptor.Names.Distinct(StringComparer.Ordinal).Select(name => (Name: name, Candidate: c)))
+            .GroupBy(p => p.Name, p => p.Candidate, StringComparer.Ordinal)
+            .Where(g => g.Skip(1).Any())
+            .OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            Decide(ns, decisions, claimants.Key, RuleNewestObject, [.. claimants], claimants.First());
+        }
+
         HashSet<string> taken = new(StringComparer.Ordinal);
         DateTimeOffset now = time.GetUtcNow();
         List<RecoveredObject> recovered = [];
-        foreach (Candidate c in chosen.OrderByDescending(c => c.Descriptor.Created).ThenBy(c => c.Header.ObjectId, StringComparer.Ordinal))
+        foreach (Candidate c in ordered)
         {
             List<string> names = [];
             foreach (string name in c.Descriptor.Names.Distinct(StringComparer.Ordinal))
@@ -339,16 +427,27 @@ public sealed class MetadataRebuilder
     }
 
     private async Task<List<RecoveredKvSecret>> WriteKvAsync(
-        GatewayNamespace ns, NamespaceKeys keys, Dictionary<(string Mount, string Path), List<Candidate>> secrets, List<RebuildIssue> conflicts, CancellationToken ct)
+        GatewayNamespace ns,
+        NamespaceKeys keys,
+        Dictionary<(string Mount, string Path), List<Candidate>> secrets,
+        List<RebuildIssue> conflicts,
+        List<RebuildDecision> decisions,
+        CancellationToken ct)
     {
         List<RecoveredKvSecret> recovered = [];
         foreach (((string mount, string path), List<Candidate> group) in secrets.OrderBy(p => p.Key.Mount, StringComparer.Ordinal).ThenBy(p => p.Key.Path, StringComparer.Ordinal))
         {
             List<KvStoredVersion> versions = [];
+            List<Candidate> picks = [];
             foreach (IGrouping<int, Candidate> byVersion in group.GroupBy(c => c.Descriptor.KvVersion!.Value).OrderBy(g => g.Key))
             {
-                // Same version, same material: a re-wrap. Different material: an orphan from a lost compare-and-swap
-                // race; the winner cannot be told apart, so the earliest is kept and the choice reported.
+                // Same version, same material: a re-wrap. Different material: a record that a lost compare-and-swap race
+                // or a failed write of the version list left behind. The gateway purges such records, or tags them as
+                // destroyed when the purge fails, so they are skipped above; one survives only when the outcome of the
+                // failed write stayed unknown until the instance stopped, or when someone put a record back. After a
+                // failed write, the retry stores a second record for the same version and commits that one, so the
+                // newest is kept, as for Transit, and the choice is reported. The creation time comes from the writers'
+                // clocks, so a retry on an instance whose clock is behind loses; the report lets an operator check.
                 int records = byVersion.Count();
                 if (byVersion.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Skip(1).Any())
                 {
@@ -356,8 +455,14 @@ public sealed class MetadataRebuilder
                     conflicts.Add(new RebuildIssue($"{mount}/{path}#v{byVersion.Key}", CoreMessages.RebuildKvVersionConflict.CurrentValue));
                 }
 
-                Candidate c = byVersion.OrderBy(x => x.Descriptor.Created).ThenBy(x => x.RecordId, StringComparer.Ordinal).First();
+                Candidate c = byVersion.OrderByDescending(x => x.Descriptor.Created).ThenByDescending(x => x.RecordId, StringComparer.Ordinal).First();
                 logger.LogRebuildKvVersionChosen(ns.Id.Value, mount, byVersion.Key, records, c.RecordId);
+                if (records > 1)
+                {
+                    Decide(ns, decisions, string.Create(CultureInfo.InvariantCulture, $"{mount}/{path}#v{byVersion.Key}"), RuleNewestRecord, [.. byVersion], c);
+                }
+
+                picks.Add(c);
                 versions.Add(new KvStoredVersion
                 {
                     Version = byVersion.Key,
@@ -367,6 +472,12 @@ public sealed class MetadataRebuilder
                     Length = c.Header.LengthBytes,
                     Created = c.Descriptor.Created,
                 });
+            }
+
+            // The highest version found becomes the current one; a forged record with a higher version would win.
+            if (picks.Count > 1)
+            {
+                Decide(ns, decisions, $"{mount}/{path}", RuleHighestVersion, picks, picks[^1]);
             }
 
             KvContainer container = new()
@@ -394,8 +505,21 @@ public sealed class MetadataRebuilder
         return recovered;
     }
 
+    private void Decide(GatewayNamespace ns, List<RebuildDecision> decisions, string subject, string rule, IReadOnlyList<Candidate> candidates, Candidate chosen)
+    {
+        List<string> ids = [.. candidates.Select(c => c.RecordId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        logger.LogRebuildDecision(ns.Id.Value, subject, ids.Count, string.Join(", ", ids), chosen.RecordId, rule);
+        decisions.Add(new RebuildDecision(subject, rule, ids, chosen.RecordId));
+    }
+
     private async Task<List<RecoveredTransitKey>> WriteTransitAsync(
-        GatewayNamespace ns, NamespaceKeys keys, Dictionary<(string Mount, string Name), List<Candidate>> transitKeys, List<RebuildIssue> conflicts, CancellationToken ct)
+        GatewayNamespace ns,
+        NamespaceKeys keys,
+        Dictionary<(string Mount, string Name), List<Candidate>> transitKeys,
+        List<RebuildIssue> conflicts,
+        List<RebuildDecision> decisions,
+        List<RebuildIssue> warnings,
+        CancellationToken ct)
     {
         List<RecoveredTransitKey> recovered = [];
         foreach (((string mount, string name), List<Candidate> all) in transitKeys.OrderBy(p => p.Key.Mount, StringComparer.Ordinal).ThenBy(p => p.Key.Name, StringComparer.Ordinal))
@@ -412,13 +536,22 @@ public sealed class MetadataRebuilder
                 }
 
                 logger.LogRebuildTransitGenerationChosen(ns.Id.Value, mount, name, generation, all.Count - group.Count);
+                Decide(ns, decisions, $"{mount}/{name}", RuleNewestGeneration, all, group[0]);
             }
+
+            List<Candidate> picks = [];
 
             List<TransitStoredVersion> versions = [];
             foreach (IGrouping<int, Candidate> byVersion in group.GroupBy(c => c.Descriptor.TransitVersion!.Value).OrderBy(g => g.Key))
             {
-                // Same version, same material: a re-wrap. Different material: an orphan from a lost compare-and-swap
-                // race whose purge failed; the winner cannot be told apart, so the earliest is kept and the choice reported.
+                // Same version, same material: a re-wrap. Different material: a record that a write of the key document
+                // left behind. A create or rotation stores the version's record first and then writes the document; when
+                // that write fails, the record is purged (or tagged as destroyed, and skipped above) once the gateway
+                // knows that the write did not take effect. Only a record whose outcome stayed unknown until the instance
+                // stopped, or a record someone put back, gets here. The retry stores a second record for the same
+                // version and commits that one; it is usually the newer one, so the newest is kept, and the choice is
+                // reported. (Keeping the earliest would restore the leftover, and every ciphertext under the version
+                // would stop decrypting.) The creation time comes from the writers' clocks, which can disagree.
                 int records = byVersion.Count();
                 int materials = byVersion.Select(c => c.MaterialMac).Distinct(StringComparer.Ordinal).Count();
                 if (materials > 1)
@@ -426,8 +559,14 @@ public sealed class MetadataRebuilder
                     conflicts.Add(new RebuildIssue($"{mount}/{name}#v{byVersion.Key}", CoreMessages.RebuildTransitVersionConflict.CurrentValue));
                 }
 
-                Candidate c = byVersion.OrderBy(x => x.Descriptor.Created).ThenBy(x => x.RecordId, StringComparer.Ordinal).First();
+                Candidate c = byVersion.OrderByDescending(x => x.Descriptor.Created).ThenByDescending(x => x.RecordId, StringComparer.Ordinal).First();
                 logger.LogRebuildTransitVersionChosen(ns.Id.Value, mount, name, byVersion.Key, records, materials, c.RecordId);
+                if (records > 1)
+                {
+                    Decide(ns, decisions, string.Create(CultureInfo.InvariantCulture, $"{mount}/{name}#v{byVersion.Key}"), RuleNewestRecord, [.. byVersion], c);
+                }
+
+                picks.Add(c);
                 versions.Add(new TransitStoredVersion
                 {
                     Version = byVersion.Key,
@@ -437,6 +576,12 @@ public sealed class MetadataRebuilder
                     Length = c.Header.LengthBytes,
                     Created = c.Descriptor.Created,
                 });
+            }
+
+            // The highest version found becomes the latest one; a forged record with a higher version would win.
+            if (picks.Count > 1)
+            {
+                Decide(ns, decisions, $"{mount}/{name}", RuleHighestVersion, picks, picks[^1]);
             }
 
             // Settings are not in the records: the key comes back with default settings and the newest version's type.
@@ -470,6 +615,14 @@ public sealed class MetadataRebuilder
 
             logger.LogRebuildTransitRecovered(ns.Id.Value, name, mount, versions.Count);
             recovered.Add(new RecoveredTransitKey(mount, name, [.. versions.Select(v => v.Version)]));
+
+            // The minimum decryption version is not in the records, so it is back at 1: a version that was retired (for
+            // example after a compromise) decrypts again. With one version there is nothing to retire.
+            if (versions.Count > 1)
+            {
+                logger.LogRebuildTransitMinDecryptionReset(ns.Id.Value, mount, name, versions.Count, MinDecryptionSetting);
+                warnings.Add(new RebuildIssue($"{mount}/{name}", CoreMessages.RebuildTransitMinDecryptionReset.Filled(versions.Count, MinDecryptionSetting)));
+            }
         }
 
         return recovered;

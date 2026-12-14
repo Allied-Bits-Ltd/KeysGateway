@@ -16,6 +16,12 @@ namespace KeysGateway.Kmip.Server;
 /// <param name="service">The managed-object service.</param>
 public sealed class LocateHandler(ManagedObjectService service) : IKmipOperationHandler
 {
+    /// <summary>
+    /// The most Locate operations without a Name filter in one request. Each one reads and verifies every matching
+    /// object document of the namespace, so a batch full of them multiplies that work.
+    /// </summary>
+    public const int MaxIndexLocatesPerRequest = 4;
+
     /// <inheritdoc/>
     public KmipOperation Operation => KmipOperation.Locate;
 
@@ -66,6 +72,11 @@ public sealed class LocateHandler(ManagedObjectService service) : IKmipOperation
         if (query.MaxItems is < 0 || query.Offset < 0)
         {
             throw KmipException.InvalidField(new LocalizedMessage(c => KmipMessages.LocateLimitsNegative.GetValue(c)));
+        }
+
+        if (query.Name is null && ++context.IndexLocates > MaxIndexLocatesPerRequest)
+        {
+            throw KmipException.NotSupported(new LocalizedMessage(c => KmipMessages.TooManyIndexLocates.Filled(c, MaxIndexLocatesPerRequest)));
         }
 
         if (context.Logger.IsEnabled(LogLevel.Debug))

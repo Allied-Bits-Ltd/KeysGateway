@@ -1,9 +1,9 @@
-﻿<#
+<#
 .SYNOPSIS
     Service, permission and configuration steps of the KeysGateway Windows installer (Windows PowerShell 5.1).
 .DESCRIPTION
-    The installer (KeysGateway.iss) calls this script; it is installed to <InstallDir>\setup, and the installer runs a
-    copy from its own temporary folder. Actions:
+    The installer (KeysGateway.iss) calls this script; it is installed to <InstallDir>\setup; the installer runs a copy
+    from its own temporary folder, the uninstaller the installed file. Actions:
       Prepare    before any file is copied: on a fresh installation (-Fresh) refuses folders that existed before and
                  hold links (reparse points) or items not owned by SYSTEM, Administrators, TrustedInstaller or the
                  service, a non-empty installation folder that holds no KeysGateway.Server.exe, and a non-empty data
@@ -17,7 +17,9 @@
       Start      starts the service and checks that it keeps running; exit 0, or 1 when it did not start
       Remove     stops and deletes the service, removes the firewall rule and the Event Log source; reports when the
                  deleted service held the development key of an evaluation configuration (message DevelopmentKeyRemoved)
-      Purge      deletes the configuration and log folders (never the data folder)
+      Purge      stops the service, ends every process of the service account, then deletes the configuration and
+                 log folders (never the data folder; links inside them are deleted themselves, never followed); when
+                 such a process cannot be ended nothing is deleted (message PurgeBusy)
     Every step is written to <LogDir>\setup.log. The installer shows the results from -MessageFile: one line per
     message, "Id|argument|...", which it maps to its translated WinHelper<Id> texts.
     No secret value is passed on a command line, written to a log or to a temporary file. Inputs are paths only.
@@ -35,8 +37,10 @@ param(
     [string] $ConfigFile,
     # An existing token pepper file to install (only when the configuration folder has none).
     [string] $PepperFile,
-    # Create or update the inbound firewall rule for the enabled ports.
+    # Create or update the inbound firewall rule for the enabled ports (Domain and Private network profiles).
     [switch] $Firewall,
+    # With -Firewall: the rule also applies to the Public profile.
+    [switch] $FirewallPublic,
     # A file with the 'config init' arguments chosen in the installer, one per line (no secret); deleted afterwards.
     [string] $InitArgsFile,
     # Copy the certificate files named in the init arguments into <ConfigDir>\certs.
@@ -62,7 +66,15 @@ $script:SidUsers = 'S-1-5-32-545'
 $script:SidTrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $script:Messages = New-Object System.Collections.Generic.List[string]
 $script:LogFile = $null
+$script:LogStream = $null
 $script:LogBuffer = New-Object System.Collections.Generic.List[string]
+# The privileges the service keeps (sc.exe privs; every other privilege of the service account is removed from its
+# token when it starts). SeChangeNotifyPrivilege (bypass traverse checking) is needed to open files below folders the
+# service cannot list and is always granted; SeCreateGlobalPrivilege lets the runtime and the Windows libraries it uses
+# create named objects in the global namespace. Kestrel, the cloud SDKs, SQLite, the Event Log and TLS with a
+# certificate store or PEM key need nothing else; in particular SeImpersonatePrivilege, SeAssignPrimaryTokenPrivilege,
+# SeIncreaseQuotaPrivilege and SeAuditPrivilege are removed.
+$script:ServicePrivileges = @('SeChangeNotifyPrivilege', 'SeCreateGlobalPrivilege')
 
 # --------------------------------------------------------------------------------------------- pure helpers (tested)
 
@@ -453,11 +465,19 @@ function Format-KgMessageLine([string] $Id, [string[]] $Arguments) {
 
 # --------------------------------------------------------------------------------------------- logging and messages
 
+function Write-KgLogStream([string] $Text) {
+    # Appends to the held setup.log handle (never reopened by path) and flushes, so that the lines survive a failure.
+    try {
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)
+        $script:LogStream.Write($bytes, 0, $bytes.Length)
+        $script:LogStream.Flush()
+    }
+    catch { }
+}
+
 function Write-KgLog([string] $Text) {
     $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Action, $Text
-    if ($script:LogFile) {
-        try { [System.IO.File]::AppendAllText($script:LogFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false))) } catch { }
-    }
+    if ($script:LogStream) { Write-KgLogStream ($line + "`r`n") }
     else { $script:LogBuffer.Add($line) }
     Write-Host $line
 }
@@ -473,16 +493,54 @@ function Test-KgAdminOwned([string] $Path) {
     catch { return $false }
 }
 
+function Get-KgLogHandleProblem([System.IO.FileStream] $Stream, [string] $Path) {
+    <# $null when the opened setup.log may be written: the name is (still) not a link, and the file behind the handle is
+       owned by SYSTEM, the Administrators or this account (the service, which may write to the log folder, owns what it
+       creates there). The owner is read through the handle, so it is the file that is actually written. #>
+    if (Test-KgIsLink (Get-KgItemAttributes $Path)) { return "$Path is a link" }
+    try {
+        $sections = [System.Security.AccessControl.AccessControlSections]::Owner
+        $security = if ($Stream.PSObject.Methods['GetAccessControl']) { $Stream.GetAccessControl() }   # .NET Framework
+        else { [System.IO.FileSystemAclExtensions]::GetAccessControl($Stream) }
+        $owner = $security.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    }
+    catch { return "the owner of $Path cannot be read" }
+    $self = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (@($script:SidSystem, $script:SidAdministrators, $self) -notcontains $owner) { return "$Path is owned by $owner" }
+    return $null
+}
+
 function Open-KgLogFile {
-    # Starts writing setup.log (elevated), but only into a log folder that is not a link and is owned by SYSTEM or
-    # Administrators, and only into a setup.log that is the same; the lines logged before are written first.
-    if ($script:LogFile -or -not $LogDir) { return }
+    <# Starts writing setup.log (elevated), but only into a log folder that is not a link and is owned by SYSTEM or
+       Administrators, and only into a setup.log that is the same; the lines logged before are written first.
+       The file is opened once and the handle is held until the end: it is never reopened by path, and while it
+       is open nobody can write to, rename, delete or replace it (sharing: read only). A missing file is created with
+       CreateNew, which does not follow a link planted under the name; after opening, the name and the owner of the
+       opened file are checked again. #>
+    if ($script:LogStream -or -not $LogDir) { return }
     if (-not (Test-KgAdminOwned $LogDir)) { return }
     $file = Join-Path $LogDir 'setup.log'
-    if ($null -ne (Get-KgItemAttributes $file) -and -not (Test-KgAdminOwned $file)) { Write-Host "setup.log is not written: $file is not owned by an administrator."; return }
+    $attributes = Get-KgItemAttributes $file
+    if ($null -ne $attributes -and -not (Test-KgAdminOwned $file)) { Write-Host "setup.log is not written: $file is not owned by an administrator."; return }
+    $mode = if ($null -eq $attributes) { [System.IO.FileMode]::CreateNew } else { [System.IO.FileMode]::Open }
+    try { $stream = New-Object System.IO.FileStream($file, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read) }
+    catch { Write-Host "setup.log is not written: $($_.Exception.Message)"; return }
+    $problem = Get-KgLogHandleProblem $stream $file
+    if ($problem) { $stream.Dispose(); Write-Host "setup.log is not written: $problem."; return }
+    [void] $stream.Seek(0, [System.IO.SeekOrigin]::End)
+    $script:LogStream = $stream
     $script:LogFile = $file
-    try { [System.IO.File]::AppendAllText($script:LogFile, (($script:LogBuffer.ToArray() + '') -join "`r`n"), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    Write-KgLogStream ((($script:LogBuffer.ToArray() + '') -join "`r`n"))
     $script:LogBuffer.Clear()
+}
+
+function Close-KgLogFile {
+    # Releases the setup.log handle; later lines are only shown (Purge deletes the log folder).
+    if ($script:LogStream) {
+        try { $script:LogStream.Dispose() } catch { }
+    }
+    $script:LogStream = $null
+    $script:LogFile = $null
 }
 
 function Add-KgMessage([string] $Id, [string[]] $Arguments = @()) {
@@ -491,9 +549,17 @@ function Add-KgMessage([string] $Id, [string[]] $Arguments = @()) {
 }
 
 function Save-KgMessages {
+    <# Creates the message file exclusively: the installer names it in a temporary folder that other users can write to
+       (C:\Windows\Temp when it runs as SYSTEM), and a file planted there must not be written to or read from. #>
     if (-not $MessageFile) { return }
     try {
-        [System.IO.File]::WriteAllLines($MessageFile, $script:Messages.ToArray(), (New-Object System.Text.UTF8Encoding($true)))
+        $stream = New-Object System.IO.FileStream($MessageFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $writer = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($true)))
+            foreach ($line in $script:Messages) { $writer.WriteLine($line) }
+            $writer.Flush()
+        }
+        finally { $stream.Dispose() }
     }
     catch { Write-KgLog "Could not write the message file: $($_.Exception.Message)" }
 }
@@ -561,13 +627,28 @@ function Get-KgServiceSid {
 
 function Set-KgDirectoryAcl {
     <# Replaces the ACL of a folder: inheritance removed, exactly the given rules (inherited by files and subfolders),
-       owner set when given. Existing children that inherit get the new rules. #>
-    param([string] $Path, [object[]] $Rules, [string] $OwnerSid)
+       owner set when given. Existing children that inherit get the new rules. A folder owned by an account outside
+       TrustedOwners (default: SYSTEM, Administrators, TrustedInstaller, the service and this user) is refused before
+       anything is changed, and the folder is read back afterwards. #>
+    param([string] $Path, [object[]] $Rules, [string] $OwnerSid, [string[]] $TrustedOwners)
+    $self = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (-not $TrustedOwners) {
+        $TrustedOwners = @($script:SidSystem, $script:SidAdministrators, $script:SidTrustedInstaller, (Get-KgServiceSid), $self)
+    }
     # Links are refused: the new ACL would be applied to (or propagated into) the folder the link points to. The item's
     # own attributes are read, so a dangling junction is refused too.
     $attributes = Get-KgItemAttributes $Path
     if (Test-KgIsLink $attributes) { throw "'$Path' is a link (reparse point); its permissions are not changed." }
     if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::Directory) -eq 0) { throw "'$Path' is a file, not a folder." }
+    if ($null -ne $attributes) {
+        # The owner of a folder may always change its ACL, and keeps a handle it opened for that across our change. A
+        # folder that another account created (for example after the planted-folder check) is refused, not taken over:
+        # setting the owner to Administrators would hide it from every later check.
+        $existingOwner = Get-KgOwnerSid (New-Object System.IO.DirectoryInfo($Path))
+        if ($TrustedOwners -notcontains $existingOwner) {
+            throw "'$Path' is owned by another account ($existingOwner); its permissions are not changed."
+        }
+    }
     $found = @(Get-KgUntrustedItems $Path $null)
     if ($found.Count -gt 0) {
         if ($found[0].Reason -eq 'link') { throw "'$($found[0].Path)' is a link (reparse point); the permissions of '$Path' are not changed." }
@@ -598,12 +679,29 @@ function Set-KgDirectoryAcl {
         }
         else { [System.IO.FileSystemAclExtensions]::Create($info, $security) }
         $info.Refresh()
-        # Fall through: if somebody created the folder in the meantime, setting the ACL and owner again either fails
-        # (refused) or replaces theirs.
+        # Creating a folder that exists succeeds silently. If another account created it after the planted-folder check,
+        # it owns the folder and may hold a handle that can change the ACL again after ours is set: refuse it before
+        # changing anything. A folder this process created is owned by SYSTEM, the Administrators or this user.
+        $creator = Get-KgOwnerSid $info
+        if (@($script:SidSystem, $script:SidAdministrators, $self) -notcontains $creator) {
+            throw "'$Path' was created by another account ($creator) while setup was running; its permissions are not changed."
+        }
     }
     # Not Set-Acl: it may try to write the audit rules too, which needs SeSecurityPrivilege.
     if ($info.PSObject.Methods['SetAccessControl']) { $info.SetAccessControl($security) }
     else { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $security) }
+    # Read back what is at the path now: still a folder and not a link, with the owner and exactly the rules just set.
+    # A folder that was swapped in between the checks above and the change is refused.
+    $after = Get-KgItemAttributes $Path
+    if ($null -eq $after -or (Test-KgIsLink $after) -or ($after -band [System.IO.FileAttributes]::Directory) -eq 0) {
+        throw "'$Path' was replaced while setup was changing its permissions."
+    }
+    $info = New-Object System.IO.DirectoryInfo($Path)
+    $owner = Get-KgOwnerSid $info
+    $ownerOk = if ($OwnerSid) { $owner -eq $OwnerSid } else { $TrustedOwners -contains $owner }
+    if (-not $ownerOk) { throw "'$Path' is owned by $owner after its permissions were set; it was replaced or changed while setup was running." }
+    $problems = @(Test-KgDirectoryAcl -Path $Path -Rules $Rules)
+    if ($problems.Count -gt 0) { throw "The permissions of '$Path' do not match after they were set ($($problems -join '; '))." }
 }
 
 function Test-KgDirectoryAcl {
@@ -705,7 +803,13 @@ function Set-KgService {
         Write-KgLog "The service exists (start mode $($existing.StartMode), state $($existing.State)); its start type is kept."
         Add-KgMessage 'ServiceUpdated'
     }
+    # Service SID type unrestricted: the virtual account NT SERVICE\KeysGateway needs the service SID, and the folder
+    # ACLs grant access to that SID. "restricted" (a write-restricted token) is not used: every object the service
+    # writes would then need an entry for the service SID, which the TLS private keys of the certificate store, the
+    # Event Log and the runtime's temporary files do not have.
     [void] (Invoke-KgSc @('sidtype', $script:ServiceName, 'unrestricted'))
+    # Only the privileges the service needs; this takes effect at the next start of the service.
+    [void] (Invoke-KgSc @('privs', $script:ServiceName, ($script:ServicePrivileges -join '/')))
     [void] (Invoke-KgSc @('config', $script:ServiceName, 'obj=', $script:ServiceAccount))
     [void] (Invoke-KgSc @('failure', $script:ServiceName, 'reset=', '86400', 'actions=', 'restart/60000/restart/60000/restart/300000'))
     [void] (Invoke-KgSc @('failureflag', $script:ServiceName, '1'))
@@ -931,14 +1035,44 @@ function Get-KgServiceDevelopmentKeyNames([string[]] $Variables) {
     return , $names.ToArray()
 }
 
+function Get-KgFirewallProfiles([bool] $IncludePublic) {
+    <# The network profiles of the firewall rule: Domain and Private; Public only when asked for (-FirewallPublic). #>
+    if ($IncludePublic) { return 'Domain, Private, Public' }
+    return 'Domain, Private'
+}
+
+function Test-KgOnlyPublicNetworks([string[]] $Categories) {
+    <# True when the computer has connected networks and every one is in the Public profile (typical of cloud VMs), so
+       a rule for Domain and Private does not apply anywhere. #>
+    $list = @($Categories | Where-Object { $_ })
+    if ($list.Count -eq 0) { return $false }
+    return (@($list | Where-Object { $_ -ne 'Public' }).Count -eq 0)
+}
+
+function Get-KgNetworkCategories {
+    <# The network categories (Public, Private, DomainAuthenticated) of the connected networks; empty when unknown. #>
+    try { return @(Get-NetConnectionProfile -ErrorAction Stop | ForEach-Object { [string] $_.NetworkCategory }) }
+    catch { Write-KgLog "The network profiles could not be read: $($_.Exception.GetType().Name)."; return @() }
+}
+
 function Set-KgFirewall([int[]] $Ports) {
     $exe = Join-Path $InstallDir $script:ServerExe
+    $profiles = Get-KgFirewallProfiles ([bool] $FirewallPublic)
     Get-NetFirewallRule -Name $script:FirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Get-NetFirewallRule -Group $script:FirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     if ($Ports.Count -eq 0) { Write-KgLog 'No endpoint listens beyond the loopback interface; no firewall rule.'; return }
     New-NetFirewallRule -Name $script:FirewallRule -DisplayName $script:FirewallRule -Group $script:FirewallRule -Direction Inbound `
-        -Action Allow -Protocol TCP -LocalPort ([string[]] $Ports) -Program $exe -Profile Any | Out-Null
+        -Action Allow -Protocol TCP -LocalPort ([string[]] $Ports) -Program $exe -Profile $profiles | Out-Null
+    Write-KgLog "Firewall rule $($script:FirewallRule): TCP $($Ports -join ', ') for $exe, profiles $profiles."
     Add-KgMessage 'FirewallSet' @(($Ports -join ', '))
+    if (-not $FirewallPublic) {
+        $categories = @(Get-KgNetworkCategories)
+        Write-KgLog "Connected network profiles: $(if ($categories.Count -gt 0) { $categories -join ', ' } else { 'none or unknown' })."
+        if (Test-KgOnlyPublicNetworks $categories) {
+            Write-KgLog 'Every connected network is in the Public profile, so the firewall rule (Domain and Private) does not apply to any of them. Run setup again with /FIREWALLPUBLIC, or make the network Private, to allow remote clients.'
+            Add-KgMessage 'FirewallPublicNetwork'
+        }
+    }
 }
 
 function Invoke-KgConfigure {
@@ -1014,10 +1148,178 @@ function Invoke-KgRemove {
     return 0
 }
 
+# Lists the processes of one account: WTSEnumerateProcesses returns the user of every process as the system recorded
+# it, so no process or token has to be opened (a process can deny that to administrators).
+$script:ProcessListSource = @"
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class KgSetupProcesses
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo { public int SessionId; public int ProcessId; public IntPtr ProcessName; public IntPtr UserSid; }
+
+    [DllImport("wtsapi32.dll", EntryPoint = "WTSEnumerateProcessesW", SetLastError = true)]
+    private static extern bool WTSEnumerateProcesses(IntPtr server, int reserved, int version, out IntPtr info, out int count);
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr memory);
+
+    public static int[] GetProcessIds(string sid)
+    {
+        IntPtr info;
+        int count;
+        if (!WTSEnumerateProcesses(IntPtr.Zero, 0, 1, out info, out count)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        List<int> result = new List<int>();
+        try
+        {
+            int size = Marshal.SizeOf(typeof(ProcessInfo));
+            for (int i = 0; i < count; i++)
+            {
+                ProcessInfo process = (ProcessInfo)Marshal.PtrToStructure(new IntPtr(info.ToInt64() + (long)i * size), typeof(ProcessInfo));
+                if (process.UserSid == IntPtr.Zero) continue;
+                if (string.Equals(new SecurityIdentifier(process.UserSid).Value, sid, StringComparison.OrdinalIgnoreCase)) result.Add(process.ProcessId);
+            }
+        }
+        finally { WTSFreeMemory(info); }
+        return result.ToArray();
+    }
+}
+"@
+
+function Get-KgAccountProcessIds([string] $Sid) {
+    <# The IDs of the running processes whose user is Sid. #>
+    if (-not ('KgSetupProcesses' -as [type])) { Add-Type -TypeDefinition $script:ProcessListSource }
+    return @([KgSetupProcesses]::GetProcessIds($Sid))
+}
+
+function Stop-KgAccountProcesses {
+    <# Ends every process that runs as Sid, and lists them again until none is left (a process can start another while
+       the others are ended), at most Rounds times. Returns $true when none is left. List (tests only) replaces
+       Get-KgAccountProcessIds. #>
+    param([string] $Sid, [int] $Rounds = 20, [scriptblock] $List)
+    if (-not $List) { $List = { param([string] $AccountSid) Get-KgAccountProcessIds $AccountSid } }
+    # Administrators may end any process with the debug privilege, also one that denies them access.
+    try { [System.Diagnostics.Process]::EnterDebugMode() } catch { Write-KgLog "The debug privilege is not available: $($_.Exception.Message)" }
+    for ($round = 0; $round -lt $Rounds; $round++) {
+        $ids = @(& $List $Sid)
+        if ($ids.Count -eq 0) { return $true }
+        foreach ($id in $ids) {
+            Write-KgLog "Ending process $id, which runs as the service account."
+            try {
+                $process = [System.Diagnostics.Process]::GetProcessById([int] $id)
+                $process.Kill()
+                [void] $process.WaitForExit(5000)
+            }
+            catch { Write-KgLog "Process $id could not be ended: $($_.Exception.Message)" }
+        }
+    }
+    return (@(& $List $Sid).Count -eq 0)
+}
+
+function Remove-KgTree([string] $Path, [scriptblock] $OnListed) {
+    <# Deletes a folder and everything in it without following links: a link (junction, symbolic link, mount point) is
+       deleted itself, never what it points to. Remove-Item -Recurse is not used: in Windows PowerShell 5.1 it follows
+       junctions.
+       A folder is listed together with the attributes of its entries (one call, so each entry's attributes are those
+       of the entry itself when it was listed), and an entry listed as a link is never entered. Because a folder could
+       be replaced by a link between two steps, the folder and every folder between it and Path are checked again
+       (none may be a link) after each listing, before each deletion and before each folder is deleted: if one was
+       replaced, the listing may be that of the link's target, so it is dropped and nothing below that folder is
+       touched; the link itself is deleted when its turn comes. Folders are deleted last, children first, with
+       RemoveDirectory, which removes a link itself and fails on a folder that is not empty.
+       OnListed (tests only) runs after each folder is listed, with the folder's path.
+       These checks narrow the time in which a folder could be swapped, but cannot close it: Invoke-KgPurge first ends
+       every process that could change the tree, so that only administrators can while it is deleted. #>
+    $readOnly = [System.IO.FileAttributes]::ReadOnly
+    $directoryFlag = [System.IO.FileAttributes]::Directory
+    $remove = {
+        # Deletes one item by its current attributes: a link itself, a file, or an empty folder.
+        param([string] $Item, $Attributes)
+        if ($null -eq $Attributes) { return }
+        $isDirectory = ($Attributes -band $directoryFlag) -ne 0
+        if (Test-KgIsLink $Attributes) {
+            # RemoveDirectory and DeleteFile remove the link, not its target.
+            if ($isDirectory) { [System.IO.Directory]::Delete($Item, $false) } else { [System.IO.File]::Delete($Item) }
+            return
+        }
+        if (($Attributes -band $readOnly) -ne 0) { [System.IO.File]::SetAttributes($Item, ($Attributes -band (-bnot $readOnly))) }
+        if ($isDirectory) { [System.IO.Directory]::Delete($Item, $false) } else { [System.IO.File]::Delete($Item) }
+    }
+    $attributes = Get-KgItemAttributes $Path
+    if ($null -eq $attributes) { return }
+    if ((Test-KgIsLink $attributes) -or ($attributes -band $directoryFlag) -eq 0) { & $remove $Path $attributes; return }
+    $root = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $intact = {
+        # Whether Folder and every folder up to the root of the tree are still folders, not links.
+        param([string] $Folder)
+        $p = $Folder
+        while ($p) {
+            $a = Get-KgItemAttributes $p
+            if ($null -eq $a -or (Test-KgIsLink $a) -or ($a -band $directoryFlag) -eq 0) { return $false }
+            if ([string]::Equals($p, $root, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            $p = [System.IO.Path]::GetDirectoryName($p)
+        }
+        return $false
+    }
+    $directories = New-Object System.Collections.Generic.List[string]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ($current -ne $root -and -not (& $intact $parent)) { continue }
+        $now = Get-KgItemAttributes $current
+        if ($null -eq $now) { continue }
+        if ((Test-KgIsLink $now) -or ($now -band $directoryFlag) -eq 0) { & $remove $current $now; continue }
+        $entries = (New-Object System.IO.DirectoryInfo($current)).GetFileSystemInfos()
+        if ($OnListed) { & $OnListed $current }
+        # Replaced by a link while it was listed: the entries may be those of another folder.
+        if (-not (& $intact $current)) { $directories.Add($current); continue }
+        $now = Get-KgItemAttributes $current
+        if (($now -band $readOnly) -ne 0) { [System.IO.File]::SetAttributes($current, ($now -band (-bnot $readOnly))) }
+        $directories.Add($current)
+        foreach ($entry in $entries) {
+            $listed = $entry.Attributes
+            if (-not (Test-KgIsLink $listed) -and ($listed -band $directoryFlag) -ne 0) { $stack.Push($entry.FullName); continue }
+            if (-not (& $intact $current)) { break }
+            $again = Get-KgItemAttributes $entry.FullName
+            if ($null -eq $again) { continue }
+            # Listed as a link or a file and a folder now: it is entered (and checked) like any other folder.
+            if (-not (Test-KgIsLink $again) -and ($again -band $directoryFlag) -ne 0) { $stack.Push($entry.FullName); continue }
+            & $remove $entry.FullName $again
+        }
+    }
+    # Children before their parents (reverse discovery order); each is empty by now. A folder that was replaced by a
+    # link meanwhile is removed as a link (the folder it points to is not touched); nothing below a replaced folder is.
+    for ($i = $directories.Count - 1; $i -ge 0; $i--) {
+        $folder = $directories[$i]
+        if ($folder -ne $root -and -not (& $intact ([System.IO.Path]::GetDirectoryName($folder)))) { continue }
+        & $remove $folder (Get-KgItemAttributes $folder)
+    }
+}
+
 function Invoke-KgPurge {
+    # Only SYSTEM, the Administrators and the service account can change the configuration and log folders (the
+    # service account modifies the log folder). A process of the service account, the service or one it started, could
+    # swap a folder for a junction between a check and a deletion and so have files elsewhere deleted. So the service is
+    # stopped and every process that runs as its account is ended first: then only administrators can change the
+    # folders while they are deleted, and the account has no process left that holds a handle to them. When that fails,
+    # nothing is deleted.
+    $dirs = @(@($ConfigDir, $LogDir) | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    if ($dirs.Count -eq 0) { return 0 }
+    $service = Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
+    $stopped = ($null -eq $service) -or ((Invoke-KgStop) -eq 0)
+    if (-not $stopped -or -not (Stop-KgAccountProcesses (Get-KgServiceSid))) {
+        Write-KgLog 'The service or a process of the service account is still running; nothing is deleted.'
+        foreach ($dir in $dirs) { Add-KgMessage 'PurgeBusy' @($dir) }
+        return 0
+    }
     # The data folder is never deleted: a folder that is or contains it is kept (full paths, case-insensitive; links
     # are refused below, so the paths cannot lead elsewhere).
-    foreach ($dir in @($ConfigDir, $LogDir)) {
+    foreach ($dir in $dirs) {
         if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
         if ($DataDir -and (Test-KgPathInside $DataDir $dir)) {
             Write-KgLog "$dir contains the data folder; it is not deleted."
@@ -1030,8 +1332,9 @@ function Invoke-KgPurge {
             continue
         }
         Write-KgLog "Deleting $dir."
-        $script:LogFile = $null
-        Remove-Item -LiteralPath $dir -Recurse -Force
+        # setup.log is closed before its folder is deleted; later lines are only shown.
+        if (Test-KgPathInside $LogDir $dir) { Close-KgLogFile }
+        Remove-KgTree $dir
         Add-KgMessage 'Purged' @($dir)
     }
     return 0
@@ -1046,7 +1349,7 @@ try {
     # setup.log is written only into a verified log folder: Prepare opens it after its checks and the lock; the other
     # actions open it when the folder is not a link and is owned by an administrator.
     if ($Action -ne 'Prepare') { Open-KgLogFile }
-    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall), fresh $([bool] $Fresh))"
+    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall), firewall public $([bool] $FirewallPublic), fresh $([bool] $Fresh))"
     # The last output of an action is its exit code.
     $result = switch ($Action) {
         'Prepare' { Invoke-KgPrepare }
@@ -1069,4 +1372,5 @@ finally {
     Save-KgMessages
 }
 Write-KgLog "kg-setup $Action finished with exit code $exitCode."
+Close-KgLogFile
 exit $exitCode

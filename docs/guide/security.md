@@ -28,7 +28,7 @@ This page is based on the gateway's threat model, the security review done befor
 
 | Component | Sees | Does not see |
 |---|---|---|
-| Gateway process | plaintext key material while serving a request (clients need raw keys); the namespace root keys and derived keys in memory; with the plaintext cache on, decrypted material for up to `Cache:PlaintextTtl` | nothing is hidden from a compromised gateway process |
+| Gateway process | plaintext key material while serving a request (clients need raw keys); the namespace root keys and derived keys in memory; with the plaintext cache on, decrypted material for up to 1.25 × `Cache:PlaintextTtl` (until the next sweep after expiry) | nothing is hidden from a compromised gateway process |
 | Metadata store (SQLite) | names, KV mount and paths, attributes, states and dates in clear inside each document; the wrapped root key; keyed MACs of the material; record identifiers | key material; DEKs; the unwrapped root key. Storage keys use keyed hashes, so a listing does not confirm guessed names |
 | Material store (Secrets Manager, Key Vault secrets, SQLite material) | one record per object or KV version: a cleartext header (namespace, object and record identifiers, kind, algorithm, length), the wrapped DEK and the AES-GCM ciphertext; store-side names and tags such as `kg:ns` | key material; names given at creation (they are inside the encrypted descriptor) |
 | KEK (AWS KMS key or Azure Key Vault key) | wrap and unwrap requests for 32-byte DEKs and root keys, with their context | the material records |
@@ -44,8 +44,9 @@ For Azure keys with RSA-OAEP-256, the SDK wraps locally with the public key; unw
 | Threat | Mitigation | Status |
 |---|---|---|
 | Malformed or malicious TTLV (huge lengths, deep nesting, slow senders) | strict, bounded parser; size checked from the header before allocation (1 MiB); depth and item limits; 64 batch items; 30-second message timeout; whole-engine fuzz tests (1,000,000 inputs before release 1.0) | mitigated; parser bugs remain possible |
-| Handshake floods on the KMIP port | at most 64 handshakes in progress and 8 per source address; a connection slot is taken only after the handshake | mitigated |
-| Malformed JSON, path traversal in Vault paths | raw request target parsed and decoded once; `.` and `..` refused with 400; body size limit 1 MiB; wrong-shape JSON gets 400 | mitigated |
+| Handshake floods on the KMIP port | at most 256 handshakes in progress and 8 per source address (IPv6 per /64); a quarter of them reserved for addresses of clients that authenticated in the last 24 hours; connections whose ClientHello has not arrived in full are closed after 5 seconds; a connection slot is taken only after the handshake and only by a certificate that matches a client rule; failed handshakes and refused connections are logged once per address and 10 seconds, and beyond 100 addresses once for all | partly: an attacker with many source addresses can keep clients from new addresses out, and every client right after a restart or a change of the client rules; the reserve has further limits (see [Accepted risks](#accepted-risks)); allow port 5696 only from the database hosts |
+| Connection floods on the Vault port | at most `Vault:MaxConnections` (default 1024) connections on the Vault URL and `Vault:MaxConnectionsPerAddress` (default 64) per client address (IPv6 per /64), refused at once before the TLS handshake and logged once per address and 10 seconds; the probe listener on `Health:Url` has limits of its own; at most `Vault:MaxConcurrentRequestsPerToken` (default 32) requests per token in progress; 10-second request-header timeout and 30-second keep-alive timeout | partly: an attacker with many source addresses can still fill the Vault listener; allow the Vault port only from its clients |
+| Malformed JSON, path traversal in Vault paths | raw request target parsed and decoded once; `.` and `..` refused with 400; body size limit 1 MiB; wrong-shape JSON gets 400; a token without the permission an endpoint needs gets 403 before its body is read | mitigated |
 | Access or enumeration across tenants | namespace-partitioned storage; default-deny permissions; Locate and LIST scoped to one namespace; `X-Vault-Namespace` selects only within a token's own mounts | mitigated; misconfigured rules remain an operator risk (validated at start-up) |
 | Certificate rule confusion | CN rules compare only the CN attribute; blank criteria are refused; an unmatched certificate gets one denial and the connection closes | mitigated |
 | Token theft | HTTPS only in Production; 256-bit random tokens; only peppered HMAC hashes stored; scope per mount; rotation without restart | partly; a token file on the database host is readable by the database user |
@@ -93,12 +94,38 @@ document, which is read fresh for every request, still lists it with the same ma
 widens is the time during which a memory dump of the process, or of the host, can expose a key version. Set
 `Cache:TransitKeyTtl` to `00:00:00` to turn it off; every request then unwraps the version with a KEK call.
 
+**Limits of the reserve for known KMIP clients.** A quarter of the KMIP handshake slots is kept for source addresses
+from which a client with a matching certificate connected in the last 24 hours. The reserve helps only within these
+limits:
+
+- The list of known addresses is kept in memory. After a restart it is empty, so every client counts as unknown until
+  it has connected once. A reload that changes the client rules, the trusted client CAs or intermediates, or the
+  revocation mode empties it too.
+- Any certificate that matches any client rule, for any namespace, makes its source address known. The holder of one
+  valid client certificate can use the reserve from every address it connects from.
+- The list is kept by address, an IPv6 /64 network counting as one. Unknown clients behind a known address, for example
+  behind the same NAT gateway or in the same /64 network, use the reserve too.
+
 **Other accepted behaviour (low impact):**
 
 - Get on a Compromised key succeeds by default, so pg_tde can still decrypt existing data. Revocation stops new use.
   `AllowGetWhenDeactivated: false` turns this off for a namespace.
-- Register with an Activation Date at or before now makes the new key Active without the `Lifecycle` permission. It
-  affects only the client's own new key.
+- Register and Create with an Activation Date at or before now make the new key Active without the `Lifecycle`
+  permission. It affects only the client's own new key.
+- The destroyed marker on a material record stops someone who can write only the metadata store. Someone who can also
+  write the material store (for `SqliteMaterial` usually the same account) can remove the marker. Keep the material
+  store writable by the gateway's account only.
+- Allowed in Production by design, and worth a review before go-live: `RateLimit:PermitsPerSecond` 0,
+  `Kmip:RevocationMode` `NoCheck`, issuer-only client rules, plain TCP or UDP syslog for the audit trail,
+  `Kmip:IdleTimeoutSeconds` 0. On Windows the cipher-suite check runs after the TLS handshake, so a client's first
+  request may already have been sent under a suite the gateway then refuses. The TLS private key is imported into the
+  service account's key store while the gateway runs; a crash can leave it there.
+- The reconciler decides only on verified documents: an index entry that claims a committed object is provisional is
+  reported (event 1005) and the object is left unchanged.
+  The material of an abandoned registration is deleted with the backend's recovery window
+  (`DestroyPolicy:BackendRecoveryDays`, but at least 7 days, also when it is 0 or the mode is `Purge`), not purged,
+  so an old signed Provisional document written back (a rollback, see above) cannot make a key unrecoverable. A
+  deletion the material store refuses is logged (event 1390), not taken as done.
 - Issuer rules compare the distinguished name only; certificates without an EKU extension are accepted; the first
   matching rule wins.
 - Duplicate JSON keys in Vault bodies are accepted, and the last value wins, as in Vault.
@@ -112,6 +139,10 @@ widens is the time during which a memory dump of the process, or of the host, ca
   boundary.
 - `admin rebuild-metadata` has a short window in which a record destroyed after its tombstone was written, but before it
   was tagged, can be recovered.
+- `admin rebuild-metadata` cannot tell a record that someone put back into the material store from one that was never
+  removed. Putting back a purged record, or removing a destroyed tag, needs write access to the material store but no
+  KEK right; the destroyed key or version then comes back after a rebuild. Keep write access to the material store to
+  the gateway, and review the rebuild report (see [operations.md](operations.md#metadata-rebuild)).
 
 ## TLS
 
@@ -126,6 +157,14 @@ widens is the time during which a memory dump of the process, or of the host, ca
 | Certificate reload | without restart; files are polled every 30 seconds | same |
 
 TLS 1.3 on Windows needs Windows Server 2022 or Windows 11.
+
+Certificate, key and CA files (the KMIP and Vault server certificates, the KMIP client CAs and the syslog TLS files)
+must be regular files: a directory, device, pipe or empty file is refused, and so is a key file over 64 KiB or a
+certificate or CA file over 1 MiB. On Linux and macOS a private key file that its group or other users can read or
+change gives a start-up warning (event 5302; for the syslog client key, on standard error); restrict it to the service account (`chmod 600`).
+On Linux the owner of the file that was read is checked too: a pepper file or a server or Azure private key file owned
+by another user than the service account or root gives a start-up warning (event 5302), because that user can change
+the file's mode and replace its content (`chown` it to the service account or root).
 
 **Client certificates (KMIP).**
 
@@ -202,6 +241,12 @@ secrets.
   batch item (denials included) and one per Vault request (not for the unauthenticated status probes). Each records
   protocol, principal, remote address, namespace, operation, target (KMIP object identifier, or Vault mount and path),
   outcome and the protocol-level result. KMIP names are not recorded as targets.
+- **Refusal floods.** Refusals are cheap for a client to cause, so their warnings are limited: KMIP failed handshakes
+  and refused connections, Vault refused connections, and Vault requests without a valid token are logged once per
+  client address (or token) and 10 seconds, and the number left out follows in a later event. Beyond 100 clients in 10
+  seconds, further clients share one event, and their count shows `(many clients)`. A client counted there gets an
+  event of its own when it is refused again later (up to 10 such clients per 10 seconds), so a flood from many
+  addresses cannot hide one client for good.
 - **Readiness** responses are opaque: `namespace-N` and `backend-N` with Healthy or Unhealthy. Details go to the log.
 - **Metrics** are on the .NET `Meter` named `KeysGateway`: `keysgateway.requests`, `keysgateway.request.duration`,
   `keysgateway.kmip.connections.active`, `keysgateway.tls.rejected` and `keysgateway.ratelimit.rejected`. Tags never
@@ -210,9 +255,24 @@ secrets.
 ## Memory
 
 Plaintext key material and envelope plaintext are held in pinned arrays and zeroed after use. KMIP request and response
-buffers and Vault request and response bodies are zeroed too. Copies made by the cloud SDKs, by `SslStream` and by
-string conversions (base64 in Vault JSON) cannot be fully controlled in managed code. The Transit key cache keeps unwrapped
-key versions in pinned memory for up to `Cache:TransitKeyTtl`, as the plaintext cache does for its material.
+buffers and Vault request and response bodies are zeroed too. The Vault API parses a request body in place in its
+zeroed buffer and writes the secret data, also the result of a merge patch, from there into another zeroed buffer; it
+makes no string copies of secret values. Copies remain that managed code cannot zero:
+
+- Kestrel's and `SslStream`'s own buffers, which hold the request and response bytes in transit and are reused, not
+  cleared;
+- the names of the fields in secret data (not their values), and custom metadata, which become strings;
+- string conversions in the KMIP and Vault encodings (base64), and copies made by the cloud SDKs.
+
+With the plaintext cache on, decrypted material stays in memory for at most 1.25 × `Cache:PlaintextTtl` (the sweep runs
+every quarter of the TTL).
+
+The Transit key cache keeps unwrapped key versions in pinned memory for at most 1.25 × `Cache:TransitKeyTtl` (a sweep
+runs every quarter of the TTL), as the plaintext cache does for its material. Transit decryption writes the plaintext
+straight into a pinned buffer. Transit request bodies are parsed in place in their zeroed buffer, like KV bodies. The
+Base64 plaintext and context are decoded from there into zeroed buffers, with no string copy. Ciphertexts, which are not
+secret, are still read as strings. A Base64 value written with JSON escapes is unescaped into a buffer that is cleared
+after use.
 
 ## File permissions
 
@@ -347,14 +407,14 @@ Each item names the setting or behaviour it relies on.
 | 3 | On Azure, wrap with A256KW instead of RSA-OAEP-256. This needs a key of type `oct` or `oct-HSM`; the start-up check refuses a mismatching key type. | `Backends:<n>:Protector:Algorithm: A256KW` |
 | 4 | Serve health probes on their own port, bound to a network only the orchestrator reaches. That port serves only `/health/*`. | `Health:Url` (port different from `Vault:Url`) |
 | 5 | Bind each endpoint to the intended interface. | `Kmip:Address`, `Vault:Url`, `Health:Url` |
-| 6 | Give the gateway's AWS role only the calls it makes: `kms:Encrypt`, `kms:Decrypt`, `kms:DescribeKey` on the KEK; `secretsmanager:CreateSecret`, `GetSecretValue`, `DeleteSecret`, `ListSecrets`, `TagResource` and `UpdateSecretVersionStage` on the record prefix. If you set `Store:KmsKeyId`, add what Secrets Manager needs for that key. | `Backends:<n>:Store`, `Backends:<n>:Protector` |
+| 6 | Give the gateway's AWS role only the calls it makes: `kms:Encrypt`, `kms:Decrypt`, `kms:DescribeKey` on the KEK; `secretsmanager:CreateSecret`, `GetSecretValue`, `DeleteSecret`, `RestoreSecret`, `DescribeSecret`, `ListSecrets`, `TagResource` and `UpdateSecretVersionStage` on the record prefix. If you set `Store:KmsKeyId`, add what Secrets Manager needs for that key. | `Backends:<n>:Store`, `Backends:<n>:Protector` |
 | 7 | In the KMS key policy, deny `ScheduleKeyDeletion` and `DisableKey` to the gateway's roles. A disabled KEK fails the start-up and readiness checks. | KMS key policy; readiness check |
 | 8 | Keep `AllowedKeyArns` empty except during a KEK migration. | `Backends:<n>:Protector:AllowedKeyArns` |
 | 9 | Enable purge protection on the Azure KEK vault (required in Production). Use a production credential kind. | `Backends:<n>:AzureCredential:Kind` (`ManagedIdentity`, `WorkloadIdentity` or `ClientCertificate`) |
 | 10 | Grant clients only what they need. pg_tde needs `DatabaseClient`. Do not grant `Destroy` to database clients. An application that encrypts and decrypts with Transit keys needs `TransitClient`, a preset of `Encrypt`, `Decrypt` and `ReadMetadata`. `Encrypt` and `Decrypt` are separate permissions: a producer can get `Encrypt` only. Give `Create` (which also lets `encrypt` create a missing key), `Lifecycle` (rotate, config) and `Destroy` to administrators only. | `Kmip:ClientRules:<n>:Permissions`, `Vault:Tokens:<n>:Permissions` |
 | 11 | Leave destruction off unless a client needs it; if on, choose the destroy policy on purpose. | `Namespaces:<id>:AllowDestroy`, `Namespaces:<id>:DestroyPolicy` |
 | 12 | Use `WriteOnce` for pg_tde mounts. | `Vault:Mounts:<n>:WritePolicy` |
-| 13 | Scope each Vault token to its own mounts, one token per client host. Name the mounts in every token: an empty mount list covers all KV and Transit mounts of the namespace alike. | `Vault:Tokens:<n>:Mounts` |
+| 13 | Scope each Vault token to its own mounts, one token per client host. Name the mounts in every token: an empty mount list covers all KV mounts of the namespace (Transit mounts must always be named). | `Vault:Tokens:<n>:Mounts` |
 | 14 | Use a dedicated CA for gateway clients, or pin rules to key fingerprints. Turn on revocation checking if the CA publishes CRLs or OCSP. | `Kmip:TrustedClientCaPaths`, `SpkiSha256` / `CertificateSha256`, `Kmip:RevocationMode` |
 | 15 | Give each client host its own certificate and rule (pg_tde standbys included). | `Kmip:ClientRules` |
 | 16 | Use server certificates whose names match the address clients use. | `Kmip:CertificatePath`, `Vault:CertificatePath` |

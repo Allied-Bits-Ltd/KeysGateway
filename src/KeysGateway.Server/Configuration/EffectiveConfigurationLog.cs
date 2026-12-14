@@ -100,7 +100,7 @@ internal static class EffectiveConfigurationLog
 
         foreach (TokenConfiguration token in vault.Tokens)
         {
-            logger.LogEffectiveVaultToken(token.Name, token.Namespace, Permissions(token.Permissions), token.Mounts.Count == 0 ? "*" : List(token.Mounts));
+            logger.LogEffectiveVaultToken(token.Name, token.Namespace, Permissions(token.Permissions), token.Mounts.Count == 0 ? ServerMessages.EffectiveAllKvMounts.CurrentValue : List(token.Mounts));
         }
 
         logger.LogEffectiveHealth(Flag(config.Health.Enabled), Text(config.Health.Url), Duration(config.Health.Interval));

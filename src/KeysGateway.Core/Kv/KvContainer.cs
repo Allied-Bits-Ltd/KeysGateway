@@ -30,4 +30,11 @@ internal sealed record KvContainer
     public IReadOnlyDictionary<string, string>? CustomMetadata { get; init; }
 
     public IReadOnlyList<KvStoredVersion> Versions { get; init; } = [];
+
+    /// <summary>
+    /// Gets the versions dropped by <c>max_versions</c> whose material is still being retired under the namespace's destroy
+    /// policy. They are no longer part of the secret (no API shows or reads them) and leave this list once their deletion
+    /// has been requested.
+    /// </summary>
+    public IReadOnlyList<KvStoredVersion> Trimmed { get; init; } = [];
 }

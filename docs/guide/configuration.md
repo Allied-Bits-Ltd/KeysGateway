@@ -54,6 +54,18 @@ The `admin` commands accept the same `--KeysGateway:<key> <value>` overrides and
 Some shells cannot set environment variable names that contain a hyphen, such as a namespace `pg-a`. Use the command
 line or the JSON file for those settings.
 
+**ASP.NET Core's own listener settings are not used.** The gateway listens only on `Vault:Url`, `Health:Url` and the
+KMIP port. It does not read Kestrel's configuration, and start-up fails with a configuration error when any of these is
+set: `Kestrel:Endpoints`, `Kestrel:EndpointDefaults` or `Kestrel:Certificates` (also as `Kestrel__Endpoints__...`
+environment variables), `preferHostingUrls` set to `true` (`ASPNETCORE_PREFERHOSTINGURLS`), and
+`ASPNETCORE_FORWARDEDHEADERS_ENABLED` set to `true`. Such settings would add plain-HTTP listeners for the Vault API,
+replace the gateway's own listeners with their TLS policy, or let a client choose the address recorded in the audit
+trail. `urls`, `ASPNETCORE_URLS` and `ASPNETCORE_HTTP_PORTS` (set by the container base image) are ignored.
+
+A value that cannot be read as its setting's type (`"Interval": "30s"`, `"MaxConnections": "lots"`) is a configuration
+error at start-up (exit code 1). In a configuration changed while the gateway runs, it is reported (event 6002) and the
+running settings stay. The message names the setting, never the value.
+
 ## How secrets are supplied
 
 Configuration files hold no secrets. They hold only hashes, file paths and the names of environment variables.
@@ -76,7 +88,10 @@ client rule has a credential, point both settings at the same file.
 A pepper file is preferable to an environment variable: the file can be given to the service alone (see
 [Deployment](deployment.md)), while the environment of a service is visible to more accounts than its files. Keep the
 file in a directory only the service account and administrators can read; a relative path resolves against the content
-root. The messages about the file name its path, never its content.
+root. The messages about the file name its path, never its content. A pepper file larger than 64 KiB is refused
+(usually a wrong path), and on Linux and macOS a file that its group or other users can read or change gives a start-up
+warning. On Linux, so does a file owned by another user than the service account or root: that user could change its
+mode and replace the pepper.
 
 The token hashes and KMIP password hashes are HMAC-SHA-256 values keyed with the pepper. If you change the pepper,
 every configured `TokenHash` and `CredentialPasswordHash` stops matching, and you must create new tokens and passwords.
@@ -107,6 +122,8 @@ one client CA, and the Vault API always needs the token pepper.
 A Production deployment therefore needs a cloud key protector (`AwsKms` or `AzureKeyVaultKey`). The material store can
 be a cloud store or, with its safeguards, `SqliteMaterial`.
 
+In Development mode the server logs a start-up warning (event 5302) that says so, every time it starts.
+
 ## Start-up errors
 
 The server validates the configuration before it starts listening. It runs the checks that need no database, store or
@@ -123,6 +140,11 @@ the offline problems are fixed, so a second start can print new messages. `KeysG
 offline checks without starting anything (see [config validate](cli.md#config-validate)); it prints the errors, not the
 warnings, which appear in the log when the server starts. A directory that a setting needs and that does not exist
 (for example the data directory) is an error, because the server does not create it.
+
+Names and lists are checked as well: permissions, write policies and revocation modes must be given by name (a number
+such as `"255"` or a comma-separated list is refused); token, client-rule and mount names must be set and unique; two
+tokens may not have the same `TokenHash`; a token's `Mounts` may name only configured mounts of the token's own
+namespace; and no mount path may lie inside another (`a` and `a/data`).
 
 The validation messages are quoted in the tables below. For their causes, see [Troubleshooting](troubleshooting.md).
 
@@ -230,7 +252,7 @@ Reload: no.
 | Setting | Type | Default | Applies to | Description |
 |---|---|---|---|---|
 | `Type` | string | `InMemory` | all | `AwsSecretsManager`, `AzureKeyVaultSecrets`, `SqliteMaterial`, or `InMemory` (Development only). |
-| `CacheCapacity` | integer | `10000` | all | Number of encrypted records cached in memory. 0 or less turns the cache off. The cache holds ciphertext only. |
+| `CacheCapacity` | integer | `10000` | all | Number of encrypted records cached in memory. 0 or less turns the cache off. The cache holds ciphertext only, at most 64 MiB in total; records larger than 64 KiB are not cached. |
 | `Region` | string | none | `AwsSecretsManager` | AWS Region system name, for example `<region>`. Required. |
 | `Prefix` | string | `keysgateway` (AWS), `kg` (Azure) | `AwsSecretsManager`, `AzureKeyVaultSecrets` | Name prefix of the stored records. |
 | `KmsKeyId` | string | none | `AwsSecretsManager` | The KMS key that Secrets Manager itself uses to encrypt the secrets (key id, ARN or alias). Empty means the account's `aws/secretsmanager` key. This is separate from the gateway's own protector. |
@@ -239,14 +261,16 @@ Reload: no.
 | `AcknowledgeSingleCopy` | boolean | `false` | `SqliteMaterial` | Must be `true`. Confirms that this database is the only copy of the key material, so losing it loses every key. |
 | `BackupDirectory` | string | none | `SqliteMaterial` | Directory for scheduled backups. Required in Production mode. |
 | `BackupInterval` | time span | `01:00:00` | `SqliteMaterial` | How often the database is backed up. At least one minute. |
-| `BackupRetention` | integer | `48` | `SqliteMaterial` | How many scheduled backups of this backend are kept. At least 1. |
+| `BackupRetention` | integer | `48` | `SqliteMaterial` | How many scheduled backups of this backend are kept. Only backups the gateway made and recorded in the material database are counted and deleted. At least 1. |
 
 **`AwsSecretsManager`.** Each record is one secret named `{Prefix}/{namespace}/{recordId}`, created once and never
 changed. A record holds ciphertext and wrapped keys only.
 
 - `Prefix`: 1 to 256 characters of ASCII letters, digits and `/_+=.@-`; it must not start or end with `/` or contain
   `//`.
-- Start-up and readiness check: one `ListSecrets` call filtered by the prefix. A failure is reported as Degraded.
+- Start-up and readiness check: one `ListSecrets` call filtered by the prefix. Access denied is reported as Unsafe (in
+  Production the gateway then does not start, so grant `secretsmanager:ListSecrets`); any other failure, expired or
+  missing credentials included, as Degraded.
 - Validation: "Region is required."
 
 **`AzureKeyVaultSecrets`.** Each record is one secret named `{Prefix}-{namespace}-{recordId}`, with the payload in
@@ -296,12 +320,26 @@ Reload: no.
 and purpose are sent as the KMS encryption context (`kg:ns`, `kg:purpose`), so they are bound to the ciphertext and
 appear in CloudTrail.
 
-- Key pinning: every wrapped key records the full key ARN that KMS returned. Unwrap accepts only the configured key,
-  resolved to its ARN once with `DescribeKey`, plus `AllowedKeyArns`. Records that name any other KMS key are refused
-  before KMS is called. Automatic KMS key rotation keeps the same ARN, so it needs no change here.
+- Key pinning: the configured key (an alias too) is resolved to its key ARN once, at the start-up check. New data keys
+  are wrapped with that ARN, never with the alias, and a wrap answered with any other key is discarded (event 8036).
+  Every wrapped key records the ARN, and unwrap accepts only the resolved key plus `AllowedKeyArns`; records that name
+  any other KMS key are refused before KMS is called. If the alias is later moved to another key, the readiness check
+  reports Unsafe (event 8037) and the gateway keeps using the resolved key until it is restarted. Automatic KMS key
+  rotation keeps the same ARN, so it needs no change here.
 - Start-up and readiness check: `DescribeKey`. Unsafe if the key is not `Enabled`, is not a symmetric
-  `ENCRYPT_DECRYPT` key with spec `SYMMETRIC_DEFAULT`, has imported key material that expires, or does not exist or is
-  not visible. Other failures are Degraded.
+  `ENCRYPT_DECRYPT` key with spec `SYMMETRIC_DEFAULT`, has imported key material that expires, does not exist or is
+  not visible, the gateway is denied access, or an alias now names another key. After an alias was moved, the state
+  checks apply to the key the gateway resolved at start-up, which still wraps new data keys, not to the alias's new
+  target. Other failures, expired or missing credentials included, are Degraded.
+- Endpoints: the KMS and Secrets Manager clients ignore `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_KMS`,
+  `AWS_ENDPOINT_URL_SECRETS_MANAGER` and `endpoint_url` in the shared AWS configuration file, so that a leftover
+  emulator setting cannot send data keys elsewhere. Only the region's public endpoint is used. The AWS SDK's credential
+  providers (web identity and IRSA, profiles with `role_arn`, SSO) create STS and SSO clients of their own, which
+  follow such settings and cannot be told otherwise. So the AWS backends do not start (a configuration error) while
+  `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_STS`, `AWS_ENDPOINT_URL_SSO` or `AWS_ENDPOINT_URL_SSO_OIDC` is set, or while
+  the active profile, or a `source_profile` it names, has `endpoint_url` or a `services` section with an `sts` or `sso`
+  endpoint. Remove the setting, or set `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`, which makes every AWS SDK client in
+  the process ignore configured endpoints.
 - The gateway cannot read the key policy. Deny `kms:ScheduleKeyDeletion` and `kms:DisableKey` to its role yourself
   (see [Deployment](deployment.md#aws)).
 - Validation: "Region and KeyId are required.", "AllowedKeyArns must contain full KMS key ARNs (arn:...:key/...), not
@@ -310,8 +348,17 @@ appear in CloudTrail.
 **`AzureKeyVaultKey`.** Wraps each data key with the Key Vault key. Neither algorithm accepts additional data, so the
 gateway binds the namespace and purpose itself, inside the wrapped plaintext.
 
-- A versionless `KeyId` wraps with the current key version. The versioned identifier is recorded in every wrapped key,
-  and unwrap uses exactly that version. Unwrap refuses a record that names another key or another vault.
+- **Recommended: pin a version.** A versioned `KeyId`
+  (`https://<vault-name>.vault.azure.net/keys/<kek-name>/<version>`, the version being 32 hexadecimal digits) wraps
+  and health-checks only that version, and a wrap answered with another version is refused (event 8161). To rotate,
+  create the new version, change `KeyId` and restart; records wrapped under older versions still unwrap.
+- A versionless `KeyId` wraps with the current key version, and follows a new version at the next health check. Anyone
+  who can create or import a version of the key (`keys/create`, `keys/import`, `keys/rotate`, for example Key Vault
+  Crypto Officer) then chooses the key that new data keys are wrapped under, without being able to unwrap. Each change
+  of the current version is logged as a warning (event 8160).
+- The versioned identifier is recorded in every wrapped key, and unwrap uses exactly that version. Unwrap rebuilds the
+  identifier from the configured vault and key name and the recorded version, and refuses a record that names another
+  key, vault or port, or has a malformed version, a query or extra path segments.
 - For RSA keys, the SDK fetches the public key and wraps locally; unwrap always runs in the vault.
 - Start-up and readiness check: reads the key. Unsafe if the key is disabled, expired or not yet valid, does not permit
   both `wrapKey` and `unwrapKey`, has a type that does not match `Algorithm`, if the vault does not report its recovery
@@ -339,7 +386,7 @@ Used by `AzureKeyVaultSecrets` and `AzureKeyVaultKey` in the same backend. Clien
 | `Kind` | string | `ManagedIdentity` | `ManagedIdentity`, `WorkloadIdentity`, `ClientCertificate`, or the development-only `AzureCli` and `Default` (`DefaultAzureCredential`). Not case-sensitive. |
 | `ClientId` | string | none | `ManagedIdentity`: the client id of a user-assigned identity (empty means the system-assigned identity). `WorkloadIdentity`: optional, otherwise read from the environment. `ClientCertificate`: required, the application id. |
 | `TenantId` | string | none | `WorkloadIdentity`: optional. `ClientCertificate`: required. |
-| `CertificatePath` | string | none | `ClientCertificate`: required. A PEM file, or a PFX file without a password, holding the certificate and its private key. |
+| `CertificatePath` | string | none | `ClientCertificate`: required. A PEM file, or a PFX file without a password, holding the certificate and its private key. Checked at start-up like a pepper file: it must be readable, not empty and at most 64 KiB; on Linux and macOS a file that its group or others may read or change is a start-up warning (`chmod 600`, owned by the service account). |
 
 Validation: "the Azure credential kind '...' is for development only; use ManagedIdentity, WorkloadIdentity or
 ClientCertificate." (Production mode). An unknown kind or a missing required field is a start-up error.
@@ -367,10 +414,13 @@ must not end with a hyphen.
 |---|---|---|---|
 | `Mode` | string | `Grace` | `Grace`: wait `Days`, then ask the backend to delete the material with its recovery window. `Immediate`: ask the backend at once, with its recovery window. `Purge`: force-delete at once, without backend recovery. |
 | `Days` | integer | `30` | Days the gateway waits before requesting deletion (`Grace` only). 0 to 3650. |
-| `BackendRecoveryDays` | integer | `7` | Recovery window requested from the backend (`Grace` and `Immediate`). 0 to 90. Secrets Manager clamps it to 7 to 30 days. Key Vault ignores it and uses the vault's own retention period. |
+| `BackendRecoveryDays` | integer | `7` | Recovery window requested from the backend (`Grace` and `Immediate`). 0 to 90. Secrets Manager clamps it to 7 to 30 days. Key Vault ignores it and uses the vault's own retention period. The material of abandoned registrations always gets at least 7 days, also with 0 or `Purge`. |
 
 A destroyed object is refused at once in every mode; the policy only decides when the material record is deleted.
-With `Purge` on Azure, a vault with purge protection keeps the secret soft-deleted until its retention period ends.
+With `Purge` on Azure, a vault with purge protection keeps the secret soft-deleted until its retention period ends; the
+object then records that date as the end of the material's recovery period, and event 8120 is logged. When a
+backend refuses a deletion while the record still exists (an AWS secret already scheduled for deletion), the object
+does not record the deletion as done; the reconciler retries and logs event 1008.
 
 **`RootKeyCheck`.** Each namespace has a root key, wrapped by the KEK and stored in the metadata store. It is created
 on the first request in the namespace. While `RootKeyCheck` is not set, the server logs the check value once per
@@ -423,9 +473,36 @@ closes its connection at the next request.
 Only the first certificate in `CertificatePath` is used, and there is no setting for intermediate certificates. Issue
 the server certificate directly from a CA that the clients trust, or check that the clients can build the chain.
 
-These limits are fixed and cannot be configured: at most 64 batch items per request, a 4 MiB response limit, 64 TLS
-handshakes in progress (8 per source address), a 10-second handshake timeout and a 30-second limit for reading one
-message.
+These limits are fixed and cannot be configured: at most 64 batch items per request, a 4 MiB response limit, 256 TLS
+handshakes in progress (8 per source address, an IPv6 /64 network counting as one address), 5 seconds for the whole
+ClientHello to arrive, a 10-second handshake timeout and a 30-second limit for reading one message. The 5 seconds
+cover the ClientHello in all the TLS records the client splits it into. A ClientHello larger than 16 KiB, or split into
+more than 32 KiB of records, is refused: the connection is closed at once and logged as a failed handshake (warning
+3003).
+
+Failed handshakes (warning 3003) and connections refused at a limit (warning 3007) are logged once per client address
+and 10 seconds. The number left out follows as warning 3130 or 3131, with the next refusal of that address or, once the
+10 seconds are over, with the next connection of any client. Beyond 100 addresses in 10 seconds, further addresses share
+one warning, and their count shows `(many clients)` as the address. An address counted there gets a warning of its own
+when it is refused again in a later 10 seconds: 10 more warnings per 10 seconds are kept for such addresses, so a flood
+from many addresses cannot hide one client for good.
+
+A quarter of the handshake slots (64) is reserved for known clients: source addresses (IPv6: /64 networks) from which
+a client whose certificate matched a client rule connected in the last 24 hours. Connections from any other address
+share the other 192 slots. Anyone who can reach the port can fill those, for example from 24 addresses with 8 silent
+connections each, renewed every 5 seconds; clients that connected before keep connecting, but a client connecting for
+the first time from a new address, or any client right after a restart of the gateway, is refused while the flood
+lasts (event 3007, with the reason in event 3127 at `Trace`, and `keysgateway.tls.rejected` with `reason=limit`). The gateway remembers up to 4,096
+addresses and forgets the oldest first; only clients with a matching certificate add to the list. A reload that changes
+the client rules, the trusted client CAs or intermediates, or `RevocationMode` empties the list (event 3132 at `Debug`);
+so does a reload that turns KMIP off. A reload that changes only other settings, the server certificate included, keeps
+it. The reserve has limits: see [Security](security.md#accepted-risks). Allow port 5696 only from the database hosts.
+
+A connection whose certificate matches no client rule takes no connection slot. It keeps its handshake slot (from an
+unknown address, one of the 192) until it closes: it gets one denied response to one request, which must start within
+the handshake timeout. The
+request may then take up to the 30-second read limit and the response up to 30 seconds to write, so such a connection
+can hold its slot for about 70 seconds.
 
 Validation messages: "RevocationMode must be NoCheck, Online or Offline (got '...').", "Kmip:Port must be from 1 to
 65535 (got ...).", "Kmip:MaxConnections must be from 1 to 100000 (got ...).", "Kmip:IdleTimeoutSeconds must be from 0 to 604800
@@ -497,16 +574,26 @@ HTTP/2.
 | `CertificateKeyPath` | string | none | TLS private key, PEM, not encrypted. Required with `https`. | yes |
 | `TokenPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 token pepper, at least 32 bytes. Required in both modes unless `TokenPepperFile` is set. | no |
 | `TokenPepperFile` | string | none | File with the base64 token pepper, at least 32 bytes. If set, it is used and the environment variable is ignored (a start-up warning is logged if the variable is set too). A relative path resolves against the content root. | no |
+| `MaxConnections` | integer | `1024` | Maximum number of open connections to the Vault URL (the Vault API, and the health endpoints when they are served there), 1 to 100000. A connection beyond it is closed at once, before its TLS handshake; it does not wait. The request headers must arrive within 10 seconds, and an idle keep-alive connection is closed after 30 seconds. | no |
+| `MaxConnectionsPerAddress` | integer | `64` | How many of `MaxConnections` one client address may hold, 1 to 100000; an IPv6 address counts by its /64 network. Further connections from that address are closed at once, so that one host cannot lock out the other clients. Raise it for many clients behind one NAT address. | no |
+| `MaxConcurrentRequestsPerToken` | integer | `32` | How many requests of one token may be in progress at once, 1 to 10000. A further request of that token gets 429 with `Retry-After: 1` until one finishes. | no |
 | `Mounts` | list | empty | KV v2 and Transit mounts. See [`Vault:Mounts`](#vaultmounts). | no |
 | `Tokens` | list | empty | Tokens. See [`Vault:Tokens`](#vaulttokens). | yes |
 
-The health endpoints are also served on this URL when `Health:Enabled` is `true`.
+The health endpoints are also served on this URL when `Health:Enabled` is `true`. They then share its connection
+limits; set `Health:Url` to give the probes a listener of their own that a flood of the Vault port does not reach.
+
+Refused connections are logged as warning 4126 once per client address, reason and 10 seconds; the number refused in
+the meantime follows as warning 4127. Beyond 100 addresses in 10 seconds, further addresses share one warning, and their
+count shows `(many clients)` as the address. An address counted there gets a warning of its own when it is refused again
+in a later 10 seconds (up to 10 such addresses per 10 seconds).
 
 Validation messages: "Vault:Url: invalid URL '...'.", "Vault:Url: plain HTTP is refused in Production mode; use
 https.", "Vault: Url must use an IP address, localhost, 0.0.0.0 or [::] as its host.", "Vault: CertificatePath and
 CertificateKeyPath are required.", "Vault: cannot load the certificate: ...", "Vault: the token pepper environment
 variable '...' is not set.", "Vault: the token pepper must be at least 32 bytes.", "Vault: the token pepper is not
-valid base64."
+valid base64.", "Vault:MaxConnections must be from 1 to 100000 (got ...).", "Vault:MaxConnectionsPerAddress must be
+from 1 to 100000 (got ...).", "Vault:MaxConcurrentRequestsPerToken must be from 1 to 10000 (got ...)."
 
 #### `Vault:Mounts`
 
@@ -521,16 +608,20 @@ valid base64."
 | `CasRequired` | boolean | `false` | Whether every write must carry the check-and-set parameter. |
 
 `WritePolicy`, `MaxVersions` and `CasRequired` belong to KV mounts; setting one on a `Transit` mount is a configuration
-error. No two mounts of a namespace can have the same path, whatever their types. A token's `Mounts` list may name
-mounts of either type; an empty list covers every mount of the token's namespace, of both types.
+error. No two mounts can have the same path, whatever their types and namespaces. A token's `Mounts` list may name
+mounts of either type; an empty list covers every KV mount of the token's namespace and no Transit mount. A token
+reaches a Transit mount only when its list names it, so that a token made for KV cannot create or rotate Transit keys.
 
 Mounts resolve by longest prefix, so a client can name a deeper mount path, such as the `tde/data/global-key` form in
-the pg_tde documentation, and still reach the `tde` mount.
+the pg_tde documentation, and still reach the `tde` mount. For the same reason a mount may not lie inside another:
+with `tde` and `tde/data` both configured, a request for `tde/data/...` could reach either.
 
 Validation messages: "Vault:Mounts:<path>: invalid mount path." (empty, starting with `sys` or `auth`, or containing an
 empty, `.` or `..` segment), "unknown namespace '...'.", "unknown write policy '...'.", "unknown mount type '...'; use Kv or Transit.",
-"Vault:Mounts:<path>:<setting>: ... is a setting of KV mounts and must not be set on a Transit mount.", "another mount
-of the namespace '...' already uses this path; two mounts of a namespace cannot share a path."
+"Vault:Mounts:<path>:<setting>: ... is a setting of KV mounts and must not be set on a Transit mount.", "the mount lies
+inside the mount '...', so requests for its paths could reach either. Mount paths must not contain one another." Mount
+paths must be unique across all namespaces, whatever the mount types. Mounts need a restart, so in a reload these
+problems are reported as event 6031, and they stop the next start.
 
 Reload: no.
 
@@ -542,20 +633,23 @@ Reload: no.
 | `TokenHash` | string | empty | The keyed hash of the token: 64 hexadecimal characters from `token create`. |
 | `Namespace` | string | empty | A configured namespace. Required. |
 | `Permissions` | list of strings | `DatabaseClient` | Permission names (see the [permissions table](#kmipclientrules)). An empty list means `DatabaseClient`. |
-| `Mounts` | list of strings | empty | Mount paths the token may use. Empty means every mount of its namespace, KV and Transit mounts alike: name the mounts in each token. |
+| `Mounts` | list of strings | empty | Mount paths the token may use. Empty means every KV mount of its namespace and no Transit mount; a Transit mount must be named. Name the mounts in each token. |
 
 Clients send the token as `X-Vault-Token` or `Authorization: Bearer`. The token itself never appears in the
 configuration or the logs.
 
 Validation messages: "Vault:Tokens:<name>: unknown namespace '...'.", "TokenHash must be 64 hexadecimal characters
-(see 'token create').", "unknown permission '...'."
+(see 'token create').", "unknown permission '...'.", "Mounts names '...', which is not a configured mount.",
+"Mounts names '...', a mount of the namespace '...'; the token belongs to '...' and could never use it."
 
 Reload: yes.
 
 ### `RateLimit`
 
 A token bucket per principal, on both protocols. Each KMIP client rule and each Vault token has its own bucket;
-unauthenticated requests share buckets by remote address. A rejected KMIP request gets General Failure for every batch
+unauthenticated requests share buckets by remote address (an IPv6 address by its /64 network), and all unauthenticated
+requests of a protocol together also share one bucket with four times `PermitsPerSecond` and `Burst`, so that a client
+with many addresses cannot multiply its allowance. A rejected KMIP request gets General Failure for every batch
 item; a rejected Vault request gets HTTP 429 with `Retry-After: 1`. Health probes are not limited.
 
 | Setting | Type | Default | Description |
@@ -576,7 +670,7 @@ paths.
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `Enabled` | boolean | `true` | Whether the health endpoints are served. |
-| `Url` | string | none | An extra plain-HTTP endpoint for the health probes only, for example `http://0.0.0.0:8201`. The host must be an IP address, `localhost`, `0.0.0.0` or `[::]`, and the port must differ from the Vault port. This endpoint answers 404 for every path outside `/health`. Bind it to a network that only the orchestrator reaches. |
+| `Url` | string | none | An extra plain-HTTP endpoint for the health probes only, for example `http://0.0.0.0:8201`. The host must be an IP address, `localhost`, `0.0.0.0` or `[::]`, and the port must be given, must not be 0 and must differ from the Vault port. This endpoint answers 404 for every path outside `/health`. It has connection limits of its own (256 connections, 16 per client address), so a flood of the Vault port does not reach the probes. Bind it to a network that only the orchestrator reaches. |
 | `Interval` | time span | `00:00:30` | How often the readiness checks run. 5 seconds to 1 hour. Each run unwraps every namespace's root key once, which is one KEK call per namespace. |
 
 Where the endpoints are served:
@@ -597,8 +691,9 @@ and each material store and protector is reachable. A protector or store that is
 healthy here; the details go to the log when a check changes state. See [Operations](operations.md).
 
 Validation messages: "Health: Interval must be from 5 seconds to 1 hour.", "Health: Url must be an http:// URL with an
-IP address, localhost, 0.0.0.0 or [::] (the probe endpoint carries no secrets).", "Health: Url must use a different
-port from the Vault API." The interval is validated even if `Enabled` is `false`.
+IP address, localhost, 0.0.0.0 or [::] (the probe endpoint carries no secrets).", "Health: Url must name a port other
+than 0.", "Health: Url must use a different port from the Vault API." The interval is validated even if `Enabled` is
+`false`.
 
 Reload: no.
 
@@ -612,9 +707,18 @@ Reload: no.
 
 When the plaintext cache is on, the server logs a warning at start-up; the Transit key cache logs no such warning, although it also
 holds key material in memory. Metadata is still read fresh for every request, and Destroy evicts the object at once on
-the instance that destroyed it (for Transit, the destroyed key version). Validation: "Cache: PlaintextTtl must be from 0
-(off) to 5 minutes." The Transit settings are validated the same way: "Cache: TransitKeyTtl must be from 0 (off) to 24
-hours." and "Cache: TransitKeyCapacity must be from 0 (off) to 1,000,000."
+the instance that destroyed it (for Transit, the destroyed key version). Expired plaintext cache entries are zeroed by a
+sweep that runs every quarter of `PlaintextTtl` (at least every 250 milliseconds), whether or not they are read again,
+so decrypted material stays in memory for at most 1.25 × `PlaintextTtl` (`PlaintextTtl` plus 250 milliseconds below one
+second). The cache holds at most 10,000 entries and 64 MiB; values larger than 64 KiB (big KV secrets) are not cached.
+Validation: "Cache: PlaintextTtl must be from 0 (off) to 5 minutes." The Transit settings are validated the same way:
+"Cache: TransitKeyTtl must be from 0 (off) to 24 hours." and "Cache: TransitKeyCapacity must be from 0 (off) to
+1,000,000."
+
+Expired Transit key cache entries are zeroed the same way: a sweep runs every quarter of `TransitKeyTtl` (at least
+every 250 milliseconds), whether or not the entries are read again. An unwrapped key version therefore stays in memory
+for at most 1.25 × `TransitKeyTtl` (about 19 minutes with the default of 15 minutes), also after its key was deleted on
+another instance or when it is no longer used. The cache holds at most `TransitKeyCapacity` entries.
 
 The ciphertext cache of each material store is set separately with `Backends:<name>:Store:CacheCapacity`.
 
@@ -702,7 +806,11 @@ journal, syslog). Messages are lost until the file can be written again, which i
 number lost is written into the file, and event 5306 is logged. On Windows, a program that holds the file open without
 delete sharing can prevent the roll-over (event 5307). Writing then goes on in the current file, and the roll-over is
 retried every 5 seconds. When the server stops, queued messages are written for up to 3 seconds. An invalid
-`Logging:File` setting stops the start-up with a configuration error.
+`Logging:File` setting stops the start-up with a configuration error, and so does a `Path` that is, or whose
+rolled-over files (`keysgateway.1.log`, `keysgateway.2.log` and so on, in the same folder) would be, a file the gateway
+keeps: a database or its `-wal`, `-shm` or `-journal` file, a file in a backup folder, a pepper file, a certificate,
+private key or CA file, an `appsettings*.json` file or another configuration file. The `admin` commands never write
+this file; it is the running gateway's (see [Logs](operations.md#logs-and-event-ids)).
 
 Example: a service on Windows that keeps everything from `Information` in the file, and warnings in the Event Log:
 
@@ -939,7 +1047,7 @@ identity. The Azure backends have been tested against real Key Vault.
         // A256KW needs an oct-HSM key; use "RSA-OAEP-256" with an RSA key instead.
         "Protector": {
           "Type": "AzureKeyVaultKey",
-          "KeyId": "https://<kek-vault-name>.vault.azure.net/keys/<kek-name>",
+          "KeyId": "https://<kek-vault-name>.vault.azure.net/keys/<kek-name>/<kek-version>",
           "Algorithm": "A256KW"
         },
         // Empty ClientId: the system-assigned identity. Set it for a user-assigned identity.

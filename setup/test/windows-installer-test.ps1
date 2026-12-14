@@ -18,14 +18,18 @@
       1. invalid configuration (/CONFIG without certificates) with /PEPPERFILE and /NOFIREWALL: exit code 10, service
          installed but stopped, the validation run and its result in setup.log, the given pepper installed, no
          firewall rule; then uninstall with /PURGECONFIG: configuration and logs deleted, data kept
-      2. fresh silent install with /CONFIG (a Development configuration), /DATADIR, /DIR (with a space) and /NOSTART:
+      2. fresh silent install with /CONFIG (a Development configuration), /DATADIR, /DIR (with a space) and /NOSTART
+         (service privileges reduced to SeChangeNotifyPrivilege and SeCreateGlobalPrivilege, firewall rule for the
+         Domain and Private profiles only):
          exit 0, service not started; then started: running as NT SERVICE\KeysGateway with delayed start and restart
          on failure, /health/live 200, ACLs exact on the installation, root, config, data and log folders (Users read
          on the installation folder only), pepper file present, firewall rule for the network ports, Event Log
          source, development key in the service environment; neither the pepper nor the development key in setup.log,
          the setup logs, %TEMP%, C:\Windows\Temp or any process command line seen during the installer runs
-      3. upgrade to build N+1 while running: configuration, pepper and data kept, still running
-      4. service stopped and disabled by the administrator, upgrade to build N+2: still stopped and disabled
+      3. upgrade to build N+1 while running, with /FIREWALLPUBLIC: configuration, pepper and data kept, still running,
+         the firewall rule covers the Public profile too
+      4. service stopped and disabled by the administrator, upgrade to build N+2: still stopped and disabled, the
+         firewall rule still covers the Public profile (kept from the installation)
       5. service enabled and started again, repair (same version): still running, configuration unchanged
       6. repair with /LANG=de: the setup log shows the German texts
       7. silent uninstall: service, firewall rule, Event Log source and binaries gone; configuration, data and logs kept;
@@ -77,6 +81,18 @@ function Exit-WithResult {
     }
     Write-Host 'Windows installer test passed.'
     exit 0
+}
+
+# Account name lookups must work: Write-Host in Windows PowerShell 5.1 (the user name of each information record),
+# IsInRole, the installer and kg-setup.ps1 (the service account) translate SIDs through LSA. When LsaOpenPolicy fails
+# with a resource error (seen in an elevated session), .NET reports it as
+# an OutOfMemoryException at the first Write-Host of a child; say what it is instead.
+try { [void] [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+catch [System.OutOfMemoryException] {
+    Write-Host 'Account name lookups (LsaOpenPolicy) fail in this session with a resource error, which .NET reports as'
+    Write-Host '"Insufficient memory". Every Write-Host in Windows PowerShell 5.1 and the installer would fail. This is a state'
+    Write-Host 'of this Windows session, not a test failure: sign out and in again, or restart the computer, and run the test again.'
+    exit 2
 }
 
 # ------------------------------------------------------------------------------------------- part 1: no elevation
@@ -471,6 +487,9 @@ try {
     Check 'service command line' ($facts -and $facts.PathName -eq $expectedPath) "$($facts.PathName)"
     $sidType = (& sc.exe qsidtype KeysGateway) -join ' '
     Check 'service SID type unrestricted' ($sidType -match 'UNRESTRICTED') $sidType
+    $privileges = (& sc.exe qprivs KeysGateway 4096) -join ' '
+    Check 'service privileges: SeChangeNotifyPrivilege and SeCreateGlobalPrivilege only' ($privileges -match 'SeChangeNotifyPrivilege' -and
+        $privileges -match 'SeCreateGlobalPrivilege' -and ([regex]::Matches($privileges, 'Se[A-Za-z]+Privilege')).Count -eq 2) $privileges
     $failure = (& sc.exe qfailure KeysGateway) -join ' '
     Check 'failure actions restart' ($failure -match 'RESTART' -and $failure -match '86400') $failure
     Check '/health/live is 200' (Wait-Health $ports.health)
@@ -499,6 +518,7 @@ try {
         Check 'firewall rule: the KMIP and Vault ports (not the loopback health port)' (($rulePorts -join ',') -eq ((@($ports.kmip, $ports.vault) | Sort-Object) -join ',')) ($rulePorts -join ',')
         $program = ($rule | Get-NetFirewallApplicationFilter).Program
         Check 'firewall rule: program-scoped' ($program -eq (Join-Path $appDir 'KeysGateway.Server.exe')) $program
+        Check 'firewall rule: Domain and Private profiles only (not Public)' ($rule.Profile.ToString() -eq 'Domain, Private') $rule.Profile.ToString()
     }
     Check 'Event Log source KeysGateway registered' ([System.Diagnostics.EventLog]::SourceExists('KeysGateway'))
     $environment = @((Get-ItemProperty -LiteralPath $serviceKey -Name Environment -ErrorAction SilentlyContinue).Environment)
@@ -521,9 +541,11 @@ try {
     $stalePage = Join-Path $appDir 'docs' 'removed-page.md'
     Set-Content -LiteralPath $stalePage -Value 'a page of an earlier version'
     # No /LICENSE= : the license type of the installed version is kept.
-    $code = Invoke-Installer $builds[1].Setup @() -WithoutLicense
+    $code = Invoke-Installer $builds[1].Setup @('/FIREWALLPUBLIC') -WithoutLicense
     Check 'upgrade: exit code 0' ($code -eq 0) "exit $code"
     Check 'upgrade without /LICENSE=: the recorded license type is kept' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'internal')
+    $rule = Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue
+    Check 'upgrade with /FIREWALLPUBLIC: the firewall rule covers the Public profile too' ($rule -and $rule.Profile.ToString() -eq 'Domain, Private, Public') "$(if ($rule) { $rule.Profile })"
     Check 'upgrade: a guide page the new version lacks is removed' (-not (Test-Path -LiteralPath $stalePage))
     Check 'upgrade: the guide is installed' (Test-Path -LiteralPath (Join-Path $appDir 'docs' 'README.md'))
     Check 'upgrade: version' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $builds[1].Version)
@@ -546,6 +568,8 @@ try {
     $facts = Get-ServiceFacts
     Check 'stopped upgrade: still stopped' ($facts.State -eq 'Stopped') $facts.State
     Check 'stopped upgrade: still disabled' ($facts.StartMode -eq 'Disabled') $facts.StartMode
+    $rule = Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue
+    Check 'stopped upgrade: the firewall rule still covers the Public profile' ($rule -and $rule.Profile.ToString() -eq 'Domain, Private, Public') "$(if ($rule) { $rule.Profile })"
     Check 'stopped upgrade: configuration unchanged' ((Get-FileHashOrNull (Join-Path $configDir 'appsettings.json')) -eq $configHash)
     Check 'stopped upgrade: pepper unchanged' ((Get-FileHashOrNull $pepper) -eq $pepperHash)
 

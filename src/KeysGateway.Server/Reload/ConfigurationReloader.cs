@@ -21,8 +21,10 @@ namespace KeysGateway.Server.Reload;
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
-/// <item>A new configuration is validated exactly as at start-up; if anything is wrong, the running settings stay and
-/// the problems are logged.</item>
+/// <item>The reloadable settings of a new configuration are validated exactly as at start-up; if anything is wrong
+/// there, the running settings stay and the problems are logged. A client rule or token for a namespace that the same
+/// edit adds is left out until the restart (event 6030), and invalid restart-only settings are reported (event 6031)
+/// without blocking the rest, so that a revocation in the same edit applies at once.</item>
 /// <item>Changes that need a restart (stores, backends, namespaces, mounts, endpoints, limits) are logged as a warning
 /// and otherwise ignored.</item>
 /// <item>Open KMIP connections re-match their client certificate against the new client rules at their next request
@@ -49,6 +51,7 @@ internal sealed class ConfigurationReloader : BackgroundService
     private List<IDisposable> live = [];
     private string? warnedFingerprint;
     private string fileStamp;
+    private string? lastBindProblem;
     private HashSet<string> ruleNames;
     private HashSet<string> tokenNames;
 
@@ -84,9 +87,17 @@ internal sealed class ConfigurationReloader : BackgroundService
     public bool ReloadNow()
     {
         long started = Stopwatch.GetTimestamp();
-        GatewayConfiguration next = new();
-        configuration.GetSection(GatewayConfiguration.SectionName).Bind(next);
-        ConfigurationPaths.Resolve(next, contentRoot);
+        if (!ConfigurationBinding.TryBind(configuration, contentRoot, out GatewayConfiguration? bound, out string? bindProblem))
+        {
+            // A value of the wrong type (an operator's typo) is an invalid edit like any other: the running settings
+            // stay, and the gateway keeps running.
+            lastBindProblem = bindProblem;
+            logger.LogConfigurationInvalid(Problems: bindProblem!);
+            return false;
+        }
+
+        lastBindProblem = null;
+        GatewayConfiguration next = bound!;
         fileStamp = FileStamp(next);
 
         string fingerprint = GatewayComposer.RestartFingerprint(next);
@@ -119,6 +130,25 @@ internal sealed class ConfigurationReloader : BackgroundService
             logger.LogConfigurationInvalid(Problems: string.Join(" | ", ex.Errors));
             return false;
         }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or FormatException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        {
+            // Not expected (the composer reports problems as GatewayConfigurationException), but a reload must never
+            // stop the gateway: the type only, as the message could quote a file's content.
+            logger.LogConfigurationInvalid(Problems: ex.GetType().Name);
+            return false;
+        }
+
+        // Entries for a namespace that this edit adds, and problems of restart-only settings, do not block the rest: a
+        // token or rule removed in the same edit must stop working at once.
+        foreach ((string setting, string ns) in settings.Deferred)
+        {
+            logger.LogReloadEntryDeferred(setting, ns);
+        }
+
+        if (settings.RestartProblems.Count > 0)
+        {
+            logger.LogReloadRestartSettingsInvalid(string.Join(" | ", settings.RestartProblems));
+        }
 
         try
         {
@@ -134,6 +164,13 @@ internal sealed class ConfigurationReloader : BackgroundService
             {
                 logger.LogReloadNotRunning(nameof(GatewayConfiguration.Kmip));
             }
+            else if (kmip is not null)
+            {
+                // KMIP is disabled in the new configuration: stopping the listener needs a restart, but no client rule
+                // may outlive the edit that removed it.
+                kmip.RefuseAllClients();
+                logger.LogReloadSectionDisabled(nameof(GatewayConfiguration.Kmip));
+            }
 
             if (vaultTokens is not null && settings.VaultTokens is not null)
             {
@@ -142,6 +179,11 @@ internal sealed class ConfigurationReloader : BackgroundService
             else if (settings.VaultTokens is not null)
             {
                 logger.LogReloadNotRunning(nameof(GatewayConfiguration.Vault));
+            }
+            else if (vaultTokens is not null)
+            {
+                vaultTokens.ReplaceTokens([]);
+                logger.LogReloadSectionDisabled(nameof(GatewayConfiguration.Vault));
             }
 
             if (vaultCertificate is not null && settings.VaultCertificate is not null)
@@ -263,11 +305,15 @@ internal sealed class ConfigurationReloader : BackgroundService
             }
             else
             {
-                GatewayConfiguration current = new();
-                configuration.GetSection(GatewayConfiguration.SectionName).Bind(current);
-                ConfigurationPaths.Resolve(current, contentRoot);
-                string stamp = FileStamp(current);
-                if (stamp == fileStamp)
+                if (!ConfigurationBinding.TryBind(configuration, contentRoot, out GatewayConfiguration? current, out string? problem))
+                {
+                    // Reported once by ReloadNow; the poll does not repeat it every interval.
+                    if (problem == lastBindProblem)
+                    {
+                        continue;
+                    }
+                }
+                else if (FileStamp(current!) is var stamp && stamp == fileStamp)
                 {
                     logger.LogReloadFilesUnchanged(stamp.Length == 0 ? 0 : stamp.Split('|').Length);
                     continue;
@@ -284,7 +330,16 @@ internal sealed class ConfigurationReloader : BackgroundService
                 await changed.WaitAsync(stoppingToken).ConfigureAwait(false);
             }
 
-            ReloadNow();
+            try
+            {
+                ReloadNow();
+            }
+#pragma warning disable CA1031 // Last resort: a failed reload must never fault the hosted service, which would stop the gateway.
+            catch (Exception ex) when (ex is not OperationCanceledException)
+#pragma warning restore CA1031
+            {
+                logger.LogConfigurationInvalid(Problems: ex.GetType().Name);
+            }
         }
     }
 

@@ -70,6 +70,12 @@ internal sealed class ReadinessMonitor : BackgroundService
             {
                 health = new BackendHealth(BackendHealthStatus.Degraded, component.GetType().Name, [ServerMessages.HealthCheckTimedOut.CurrentValue]);
             }
+#pragma warning disable CA1031 // A backend's unexpected exception is a failed check, reported by type only.
+            catch (Exception ex) when (ex is not OperationCanceledException)
+#pragma warning restore CA1031
+            {
+                health = new BackendHealth(BackendHealthStatus.Degraded, component.GetType().Name, [ServerMessages.HealthCheckFailed.Filled(ex.GetType().Name)]);
+            }
 
             // Unsafe (for example a KEK that may be deleted) is reported but still serves; Degraded means unreachable.
             string status = health.Status switch
@@ -103,7 +109,16 @@ internal sealed class ReadinessMonitor : BackgroundService
         using PeriodicTimer timer = new(interval, time);
         do
         {
-            await CheckNowAsync(stoppingToken).ConfigureAwait(false);
+            try
+            {
+                await CheckNowAsync(stoppingToken).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // The readiness loop must never fault the host; the next run reports again.
+            catch (Exception ex) when (ex is not OperationCanceledException)
+#pragma warning restore CA1031
+            {
+                logger.LogReadinessRunFailed(ex.GetType().Name);
+            }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
     }

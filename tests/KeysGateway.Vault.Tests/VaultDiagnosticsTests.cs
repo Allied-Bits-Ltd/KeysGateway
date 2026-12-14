@@ -49,9 +49,25 @@ public sealed class VaultDiagnosticsTests
         Assert.Contains("principal=(unauthenticated)", audit[2].Message, StringComparison.Ordinal);
         Assert.Contains("outcome=denied detail=403", audit[2].Message, StringComparison.Ordinal);
 
-        string all = string.Join("\n", logs.Entries.Select(e => e.Message));
+        string all = string.Join("\n", logs.Entries.Select(e => e.Text));
         Assert.DoesNotContain("s3cr3t-value", all, StringComparison.Ordinal);
         Assert.DoesNotContain(host.Token, all, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_path_with_spaces_and_equals_signs_cannot_forge_audit_fields()
+    {
+        // "/v1/other/x outcome=Success detail=200" put forged fields ahead of the
+        // real ones, and a long path pushed the real outcome past the syslog message limit.
+        using CollectingLoggerFactory logs = new();
+        await using Host host = await Host.StartAsync(logs, limiter: null);
+        string path = "/v1/nomount/x%20outcome=success%20detail=200" + new string('p', 3000);
+        Assert.Equal(HttpStatusCode.Forbidden, await host.SendAsync(HttpMethod.Get, path, host.Token));
+
+        CollectingLoggerFactory.LogEntry audit = Assert.Single(logs.For(RequestAudit.Category));
+        Assert.StartsWith("audit outcome=denied detail=403 ", audit.Message, StringComparison.Ordinal);
+        Assert.Contains("target=\"nomount/x outcome=success detail=200ppp", audit.Message, StringComparison.Ordinal);
+        Assert.True(audit.Message.Length < 600, audit.Message.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [Fact]
@@ -82,7 +98,7 @@ public sealed class VaultDiagnosticsTests
         Assert.Contains(entries, e => e.EventId == 4100 && e.Message.Contains("query parameters [x]", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 4103 && e.Message.Contains("status 200", StringComparison.Ordinal));
 
-        string all = string.Join("\n", entries.Select(e => e.Message));
+        string all = string.Join("\n", entries.Select(e => e.Text));
         Assert.DoesNotContain("s3cr3t-value", all, StringComparison.Ordinal);
         Assert.DoesNotContain("field-name-in-data", all, StringComparison.Ordinal);
         Assert.DoesNotContain("hidden-query-value", all, StringComparison.Ordinal);
@@ -90,6 +106,105 @@ public sealed class VaultDiagnosticsTests
         Assert.DoesNotContain(otherToken, all, StringComparison.Ordinal);
         Assert.DoesNotContain(host.Token[VaultTokens.Prefix.Length..], all, StringComparison.Ordinal);
         Assert.DoesNotContain(VaultTokens.Hash(Pepper, host.Token), all, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Refusals_without_a_token_and_rate_limited_requests_do_not_flood_the_audit_trail()
+    {
+        // Invalid paths skipped the rate limit, and every refusal was audited one by one.
+        using CollectingLoggerFactory logs = new();
+        using PrincipalRateLimiter limiter = new(permitsPerSecond: 1, burst: 2);
+        await using Host host = await Host.StartAsync(logs, limiter);
+
+        List<HttpStatusCode> statuses = [];
+        for (int i = 0; i < 20; i++)
+        {
+            statuses.Add(await host.SendAsync(HttpMethod.Get, "/v1/../etc", null));
+            statuses.Add(await host.SendAsync(HttpMethod.Get, "/v1/secret/data/a", "kgt.thisisnotavalidtokenthisisnotavalidtokenxx"));
+        }
+
+        Assert.Contains(HttpStatusCode.TooManyRequests, statuses); // invalid paths are rate limited too
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> audit = logs.For(RequestAudit.Category);
+        Assert.True(audit.Count <= 4, string.Join("\n", audit.Select(e => e.Message))); // at most one per outcome and client
+        Assert.True(logs.Entries.Count(e => e.EventId is 4001 or 4010) <= 2); // the warnings likewise
+    }
+
+    [Fact]
+    public async Task A_request_whose_client_went_away_is_audited_as_cancelled()
+    {
+        // It was audited as success/200.
+        using CollectingLoggerFactory logs = new();
+        NamespaceId ns = NamespaceId.Parse("pg-a");
+        using DevelopmentKeyProtector protector = new();
+        NamespaceRegistry registry = new([new GatewayNamespace(ns, new InMemoryMetadataStore(), new InMemoryMaterialStore(), protector, new NamespaceOptions())]);
+        string token = VaultTokens.Create();
+        VaultApiOptions options = new() { TokenPepper = Pepper };
+        options.Mounts.Add(new KvMount("secret", ns, KvWritePolicy.Versioned));
+        options.Tokens.Add(new VaultTokenEntry { Name = "app", TokenHash = VaultTokens.Hash(Pepper, token), Namespace = ns, Permissions = GatewayPermissions.DatabaseClient });
+        using KvService kv = new(registry, TimeProvider.System, NullLogger<KvService>.Instance);
+        VaultRequestHandler handler = new(
+            kv,
+            new VaultTokenAuthenticator(options),
+            options,
+            logs.CreateLogger<VaultRequestHandler>(),
+            new RequestAudit(logs));
+
+        Microsoft.AspNetCore.Http.DefaultHttpContext context = new();
+        context.Request.Method = "GET";
+        context.Request.Path = "/v1/secret/data/x";
+        context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestFeature>()!.RawTarget = "/v1/secret/data/x";
+        context.Request.Headers["X-Vault-Token"] = token;
+        context.RequestAborted = new CancellationToken(canceled: true);
+        context.Response.Body = new MemoryStream();
+        _ = await Record.ExceptionAsync(() => handler.HandleAsync(context));
+
+        CollectingLoggerFactory.LogEntry audit = Assert.Single(logs.For(RequestAudit.Category));
+        Assert.StartsWith("audit outcome=cancelled ", audit.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_burst_of_refusals_followed_by_silence_is_reported_when_its_window_ends()
+    {
+        // The number left out was reported only with the next refusal of the same client, so a
+        // burst followed by silence never showed up in the audit trail.
+        using CollectingLoggerFactory logs = new();
+        await using Host host = await Host.StartAsync(logs, limiter: null, refusalInterval: TimeSpan.FromMilliseconds(300));
+        const string Wrong = "kgt.thisisnotavalidtokenthisisnotavalidtokenxx";
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, await host.SendAsync(HttpMethod.Get, "/v1/secret/data/a", Wrong));
+        }
+
+        Assert.Single(logs.For(RequestAudit.Category), e => e.Message.Contains("outcome=denied", StringComparison.Ordinal));
+        await Task.Delay(400, Ct);
+
+        // Any later request, here a probe of another kind, reports the count once.
+        Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Get, "/v1/sys/health", null));
+        CollectingLoggerFactory.LogEntry summary = Assert.Single(logs.For(RequestAudit.Category), e => e.Message.Contains("suppressed=3", StringComparison.Ordinal));
+        Assert.Contains("outcome=denied", summary.Message, StringComparison.Ordinal);
+        Assert.Contains("principal=(unauthenticated)", summary.Message, StringComparison.Ordinal);
+        Assert.Contains("remote=127.0.0.1", summary.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("thisisnotavalidtoken", summary.Message, StringComparison.Ordinal);
+        await Task.Delay(400, Ct);
+        Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Get, "/v1/sys/health", null));
+        Assert.Single(logs.For(RequestAudit.Category), e => e.Message.Contains("suppressed=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Anonymous_clients_have_a_bucket_per_address_and_ipv6_network()
+    {
+        // Unauthenticated requests are limited per address (IPv6 per /64), so one client that
+        // exhausts its bucket does not lock out other clients without a token, and changing the interface identifier of
+        // an IPv6 address does not give a new bucket.
+        using PrincipalRateLimiter limiter = new(permitsPerSecond: 1, burst: 1);
+        Assert.True(limiter.TryAcquire("vault", null, "10.0.0.5"));
+        Assert.False(limiter.TryAcquire("vault", null, "10.0.0.5"));
+        Assert.True(limiter.TryAcquire("vault", null, "10.0.0.6"));
+        Assert.True(limiter.TryAcquire("vault", "token-app", "10.0.0.5")); // a token has its own bucket
+        Assert.True(limiter.TryAcquire("kmip", null, "10.0.0.5:5696")); // and so has the other protocol
+        Assert.True(limiter.TryAcquire("vault", null, "2001:db8:1:2::1"));
+        Assert.False(limiter.TryAcquire("vault", null, "2001:db8:1:2:ffff::9"));
+        Assert.True(limiter.TryAcquire("vault", null, "2001:db8:1:3::1"));
     }
 
     [Fact]
@@ -130,7 +245,7 @@ public sealed class VaultDiagnosticsTests
 
         public string Token { get; }
 
-        public static async Task<Host> StartAsync(ILoggerFactory logs, PrincipalRateLimiter? limiter)
+        public static async Task<Host> StartAsync(ILoggerFactory logs, PrincipalRateLimiter? limiter, TimeSpan? refusalInterval = null)
         {
             NamespaceId ns = NamespaceId.Parse("pg-a");
             DevelopmentKeyProtector protector = new();
@@ -155,7 +270,24 @@ public sealed class VaultDiagnosticsTests
                 builder.Services.AddSingleton(limiter);
             }
 
-            builder.Services.AddSingleton<VaultRequestHandler>();
+            if (refusalInterval is { } interval)
+            {
+                builder.Services.AddSingleton(sp => new VaultRequestHandler(
+                    sp.GetRequiredService<KvService>(),
+                    sp.GetRequiredService<VaultTokenAuthenticator>(),
+                    options,
+                    sp.GetRequiredService<ILogger<VaultRequestHandler>>(),
+                    sp.GetRequiredService<RequestAudit>(),
+                    limiter)
+                {
+                    RefusalInterval = interval,
+                });
+            }
+            else
+            {
+                builder.Services.AddSingleton<VaultRequestHandler>();
+            }
+
             WebApplication app = builder.Build();
             app.MapVaultApi();
             await app.StartAsync(Ct);

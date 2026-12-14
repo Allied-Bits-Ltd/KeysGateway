@@ -45,8 +45,10 @@ is logged as a warning. An unreachable backend is logged as a warning in both mo
 
 | Exit code | Meaning |
 |---|---|
-| 0 | stopped normally |
-| 1 | invalid configuration; the problems are written to standard error |
+| 0 | stopped normally, also when a stop signal arrives while the gateway is starting (event 6063) |
+| 1 | invalid configuration (also a SQLite database that is corrupt or not a database); the problems are written to standard error and logged as event 6033. A restart cannot fix it, so the packaged systemd unit does not restart on it (`RestartPreventExitStatus`). Also a listener that may not bind its port (`access-denied`, event 6060): a port below 1024 without the right to bind it, or a port the system reserved |
+| 70 | a background service of the gateway failed and stopped it (see the log), also during start-up, for example the KMIP listener when another process uses its port (event 6063), or ended by an unexpected cancellation while the gateway was running (event 6062); the packaged systemd unit and the Windows service recovery actions restart the gateway |
+| 75 | the gateway could not start for a reason that a later start may not meet: a SQLite database that is busy or locked by another process, an I/O error, a full disk, or an unexpected exception (reported by its type only); a listener port that another process uses (`address-in-use`) or an address that is not on this machine yet (`address-not-available`), event 6060; the packaged systemd unit restarts the gateway, as for 70 |
 
 An invalid configuration prints:
 
@@ -55,6 +57,22 @@ Invalid KeysGateway configuration:
   - <problem>
   - <problem>
 ```
+
+When every problem is one that a later start may not meet (exit code 75), the first line is
+`KeysGateway could not start; a later start may succeed once the cause is gone:` instead. A SQLite store that cannot be
+opened is reported as `<setting>: cannot open the SQLite database: SQLite error <code> (<description>)`, for example
+`Backends:local:Store: cannot open the SQLite database: SQLite error 26 (file is not a database)`; never with a stack
+trace.
+
+When a listener cannot start, the gateway writes one line to standard error and logs it as event 6060 (Critical),
+without a stack trace:
+
+```text
+KeysGateway could not start (address-in-use, IOException): Failed to bind to address http://127.0.0.1:8200: address already in use. The process ends with exit code 75.
+```
+
+The reason is `address-in-use`, `address-not-available`, `access-denied`, `socket-error`, `io-error` or `unexpected`.
+The address and the system's error text are shown for socket and I/O errors only; for other exceptions only the type.
 
 See [troubleshooting.md](troubleshooting.md#start-up-configuration-errors) for the messages.
 
@@ -238,14 +256,17 @@ Host options are `--contentRoot`, `--environment`, `--applicationName`, and any 
 `--KeysGateway:MetadataStores:primary:Path`. Each takes the next argument as its value. All other arguments belong to
 the command.
 
-Reports go to standard output. Problems and log messages go to standard error.
+Reports go to standard output. Problems and log messages go to standard error. Log messages also go to syslog and
+the Event Log as the configuration sets them up for the gateway, but never to the gateway's log file (`Logging:File`):
+the running gateway keeps that file open, and a second writer could corrupt or roll it. The start and the outcome of
+each command are Information events 5380 and 5381 (see [operations.md](operations.md#logs-and-event-ids)).
 
 | Exit code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the command failed, or `check` found errors |
+| 1 | the command failed, or `check` found errors; also a database that is busy or locked by another process, which a later run may find free |
 | 2 | usage or configuration error |
-| 3 | done, but review the result: `check` found warnings only, or `rebuild-metadata` had failed records or conflicts |
+| 3 | done, but review the result: `check` found warnings only, or `rebuild-metadata` had failed records, conflicts or warnings |
 
 Usage errors print the problem, for example `Unknown admin command '<name>'.`, `Unknown option '<option>'.`,
 `Option '<option>' needs a value.`, `Option '<option>' is required.`, `Option '<option>' is given more than once.` or
@@ -348,8 +369,9 @@ Next: review the report, run 'admin check' with MetadataStores:<name>:Path point
 
 Refusals (exit code 2): `The target is a configured metadata store; rebuild into a new file.` and
 `The target file '<path>' already exists; rebuild into a new file.` A failure during the rebuild prints
-`The rebuild failed: <message>` and exits with 1. Exit code 3 means records failed verification or name conflicts were
-resolved.
+`The rebuild failed: <message>` and exits with 1. Exit code 3 means records failed verification, name conflicts were
+resolved, or Transit keys were restored with `min_decryption_version` 1 (a line names how many; the report lists them
+under `Warnings`).
 
 ## Examples
 

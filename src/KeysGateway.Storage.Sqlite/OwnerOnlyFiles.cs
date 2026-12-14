@@ -10,13 +10,44 @@ public static class OwnerOnlyFiles
     private const UnixFileMode FileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private const UnixFileMode DirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
-    /// <summary>Restricts an existing file to its owner (no effect on Windows).</summary>
+    /// <summary>Restricts an existing file and its SQLite companion files (-wal, -shm, -journal) to its owner (no effect on Windows).</summary>
     /// <param name="path">The file.</param>
     public static void Restrict(string path)
     {
-        if (!OperatingSystem.IsWindows() && File.Exists(path))
+        if (OperatingSystem.IsWindows())
         {
-            File.SetUnixFileMode(path, FileMode);
+            return;
+        }
+
+        // The database and SQLite's companion files: the write-ahead log holds recent pages (wrapped keys, ciphertext).
+        foreach (string file in (string[])[path, path + "-wal", path + "-shm", path + "-journal"]) // fixed text: SQLite file name suffixes
+        {
+            if (File.Exists(file))
+            {
+                File.SetUnixFileMode(file, FileMode);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Creates an empty file readable by its owner only, unless the file exists. A new SQLite database is created this
+    /// way before SQLite opens it, so that it is never readable by others, whatever the process's umask.
+    /// </summary>
+    /// <param name="path">The file path.</param>
+    public static void CreateIfMissing(string path)
+    {
+        if (File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            CreateEmpty(path);
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            // Created by another instance in the meantime; it restricts its own file.
         }
     }
 

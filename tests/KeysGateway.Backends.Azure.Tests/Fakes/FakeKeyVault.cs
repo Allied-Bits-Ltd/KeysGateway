@@ -49,9 +49,11 @@ internal sealed class FakeKeyVault : IDisposable
 
     public static Uri VersionedKeyId(string version) => new(VaultUri, $"keys/{KeyName}/{version}");
 
-    public string Rotate()
+    public string Rotate() => Import(Guid.NewGuid().ToString("N"));
+
+    /// <summary>Adds a version and makes it current, as a create, import or rotation does.</summary>
+    public string Import(string version)
     {
-        string version = Guid.NewGuid().ToString("N");
         versions[version] = RSA.Create(2048);
         CurrentVersion = version;
         return version;
@@ -59,14 +61,16 @@ internal sealed class FakeKeyVault : IDisposable
 
     public RSA Rsa(string version) => versions[version];
 
+    public bool HasVersion(string version) => versions.ContainsKey(version);
+
     /// <summary>Decrypts RSA-OAEP-256 ciphertext directly (test inspection of the wrapped plaintext layout).</summary>
     public byte[] DecryptDirect(string version, byte[] ciphertext) => versions[version].Decrypt(ciphertext, RSAEncryptionPadding.OaepSHA256);
 
     public CryptographyClient Client(Uri keyId) => new FakeCryptographyClient(this, keyId);
 
-    public KeyVaultKey Key()
+    public KeyVaultKey Key(string? version = null)
     {
-        string version = CurrentVersion;
+        version = string.IsNullOrEmpty(version) ? CurrentVersion : version;
         KeyProperties properties = KeyModelFactory.KeyProperties(
             VersionedKeyId(version), VaultUri, KeyName, version, managed: false, createdOn: DateTimeOffset.UtcNow.AddDays(-1), updatedOn: null, recoveryLevel: RecoveryLevel);
         properties.Enabled = Enabled;

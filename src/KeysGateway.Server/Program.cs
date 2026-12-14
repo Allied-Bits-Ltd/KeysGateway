@@ -77,45 +77,31 @@ if (args.Length >= 1 && args[0] == "config")
     }
 
     HostApplicationBuilder validateHost = Host.CreateApplicationBuilder(configHostArgs.ToArray());
-    GatewayConfiguration validateConfig = new();
-    try
+    List<string> validateHostErrors = HostSettings.Validate(validateHost.Configuration);
+    if (!ConfigurationBinding.TryBind(validateHost.Configuration, validateHost.Environment.ContentRootPath, out GatewayConfiguration? validateConfig, out string? validateProblem)
+        || validateHostErrors.Count > 0)
     {
-        validateHost.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(validateConfig);
-    }
-    catch (InvalidOperationException ex)
-    {
-        Console.Error.WriteLine(ServerMessages.ConfigProblem.Filled(GatewayConfiguration.SectionName, ex.Message));
+        Console.Error.WriteLine(new GatewayConfigurationException([.. validateHostErrors, .. validateProblem is null ? [] : new[] { validateProblem }]).Message);
         return ConfigCommands.Invalid;
     }
 
-    ConfigurationPaths.Resolve(validateConfig, validateHost.Environment.ContentRootPath);
-    return ConfigCommands.Validate(validateConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error, validateHost.Configuration, validateHost.Environment.ContentRootPath);
+    return ConfigCommands.Validate(validateConfig!, Environment.GetEnvironmentVariable, Console.Out, Console.Error, validateHost.Configuration, validateHost.Environment.ContentRootPath);
 }
 
 if (args.Length >= 1 && args[0] == "admin")
 {
     (List<string> hostArgs, List<string> adminArgs) = SplitHostOptions(args, 1);
-
-    HostApplicationBuilder adminHost = Host.CreateApplicationBuilder(hostArgs.ToArray());
-    adminHost.Logging.ClearProviders();
-    adminHost.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
-    using IHost host = adminHost.Build();
-    if (localizationWarning is not null)
-    {
-        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("KeysGateway.Server").LogLocalizationWarning(localizationWarning);
-    }
-
-    GatewayConfiguration adminConfig = new();
-    adminHost.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(adminConfig);
-    ConfigurationPaths.Resolve(adminConfig, adminHost.Environment.ContentRootPath);
     using CancellationTokenSource cancel = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cancel.Cancel();
     };
-    return await KeysGateway.Server.Admin.AdminCommands.RunAsync(
-        adminArgs, adminConfig, Environment.GetEnvironmentVariable, Console.Out, Console.Error, host.Services.GetRequiredService<ILoggerFactory>(), cancel.Token).ConfigureAwait(false);
+
+    // The console and the configured syslog and Event Log outputs (never the gateway's log file), written out before
+    // the process ends.
+    return await KeysGateway.Server.Admin.AdminHost.RunAsync(
+        hostArgs.ToArray(), adminArgs, localizationWarning, Environment.GetEnvironmentVariable, Console.Out, Console.Error, cancel.Token).ConfigureAwait(false);
 }
 
 if (localizationWarning is not null && args.Length >= 1 && args[0] is "token" or "pepper" or "kmip-credential")
@@ -129,9 +115,30 @@ if (CredentialCommands.TryRun(args, Environment.GetEnvironmentVariable, Console.
 }
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
-GatewayConfiguration config = new();
-builder.Configuration.GetSection(GatewayConfiguration.SectionName).Bind(config);
-ConfigurationPaths.Resolve(config, builder.Environment.ContentRootPath);
+
+// A value that does not convert to its setting's type is a configuration error (exit code 1), not a crash.
+if (!ConfigurationBinding.TryBind(builder.Configuration, builder.Environment.ContentRootPath, out GatewayConfiguration? bound, out string? bindProblem))
+{
+    Console.Error.WriteLine(new GatewayConfigurationException([bindProblem!]).Message);
+    return 1;
+}
+
+GatewayConfiguration config = bound!;
+
+// Kestrel's own endpoint settings and forwarded headers are refused: the gateway's listeners come from the KeysGateway
+// section only. "urls" and "http_ports" (set by the container base image) are overridden by the code endpoints.
+List<string> hostErrors = [.. HostSettings.Validate(builder.Configuration), .. HostSettings.ValidateLogPath(builder.Configuration, config, builder.Environment.ContentRootPath)];
+if (hostErrors.Count > 0)
+{
+    Console.Error.WriteLine(new GatewayConfigurationException(hostErrors).Message);
+    return 1;
+}
+
+builder.WebHost.UseSetting(WebHostDefaults.PreferHostingUrlsKey, "false");
+
+// Kestrel logs up to 128 bytes of a malformed request line or header at Debug, which could hold a token. The floor holds
+// for every output, also for one with a level of its own in the configuration (Logging:File:LogLevel:Default).
+builder.Logging.AddLevelFloor("Microsoft.AspNetCore.Server.Kestrel.BadRequests", LogLevel.Information);
 
 // The optional syslog output (Logging:Syslog) and log file (Logging:File), and the Event Log source
 // (Logging:EventLog:SourceName). They are added before anything logs.
@@ -154,14 +161,31 @@ try
 }
 catch (GatewayConfigurationException ex)
 {
-    // Write the held start-up events (they show how far the start-up came) through the configured providers.
+    // An invalid configuration exits with 1, which the service managers do not restart on; a busy database or an I/O
+    // error, which may be gone at the next start, with 75.
+    return StartupFailed(builder, startupLoggers, ex);
+}
+#pragma warning disable CA1031 // An unexpected exception is a failed start-up, reported by type only, never a stack trace.
+catch (Exception ex) when (ex is not OperationCanceledException)
+#pragma warning restore CA1031
+{
+    // Its message could quote a file or a backend response: the type only.
+    return StartupFailed(builder, startupLoggers, new GatewayConfigurationException([ServerMessages.StartupUnexpectedException.Filled(ex.GetType().Name)], retryable: true));
+}
+
+// Writes the held start-up events (they show how far the start-up came) and the failure through the configured
+// providers, and the problems to standard error.
+static int StartupFailed(WebApplicationBuilder builder, DeferredLoggerFactory startupLoggers, GatewayConfigurationException ex)
+{
+    int exitCode = ex.Retryable ? HostExit.StartupFailed : HostExit.InvalidConfiguration;
     using (WebApplication failed = builder.Build())
     {
         startupLoggers.Attach(failed.Services.GetRequiredService<ILoggerFactory>());
+        failed.Logger.LogStartupFailed(exitCode, string.Join(" | ", ex.Errors));
     }
 
     Console.Error.WriteLine(ex.Message);
-    return 1;
+    return exitCode;
 }
 
 // Under systemd (Type=notify) or the Windows service manager these integrate start-up, shutdown and logging;
@@ -207,15 +231,36 @@ if (runtime.Kmip is not null)
 
 CertificateHolder? vaultCertificate = runtime.VaultCertificate is null ? null : new CertificateHolder(runtime.VaultCertificate);
 bool healthEndpoint = config.Health.Enabled && (runtime.Vault is not null || !string.IsNullOrEmpty(config.Health.Url));
+
+// The probe listener on Health:Url serves a few short requests: a small connection bound of its own is enough.
+const int HealthMaxConnections = 256;
+const int HealthMaxConnectionsPerAddress = 16;
 builder.WebHost.ConfigureKestrel(kestrel =>
 {
+    // Connection bounds of the Vault and health listeners, in all and per client address, each listener with its own:
+    // one host that floods the Vault port cannot lock out the other clients, nor the probes on a separate Health:Url.
+    ILoggerFactory connectionLoggers = kestrel.ApplicationServices.GetRequiredService<ILoggerFactory>();
+    ConnectionLimiter vaultConnections = new("vault", config.Vault.MaxConnections, config.Vault.MaxConnectionsPerAddress, connectionLoggers.CreateLogger<ConnectionLimiter>()); // fixed text: listener name in logs
+    ConnectionLimiter healthConnections = new("health", HealthMaxConnections, HealthMaxConnectionsPerAddress, connectionLoggers.CreateLogger<ConnectionLimiter>()); // fixed text: listener name in logs
+
+    // Detach Kestrel from the "Kestrel" configuration section (which it would also reload on change): only the endpoints
+    // below exist, with the gateway's TLS policy.
+    kestrel.Configure(new ConfigurationBuilder().Build(), reloadOnChange: false);
     kestrel.AddServerHeader = false;
+
+    // Bounds for the Vault and health listeners, as the KMIP listener has. WebSockets are never used. The connection
+    // count is bounded by the ConnectionLimiter of each listener rather than by Kestrel's MaxConcurrentConnections, which
+    // has no per-address bound and logs one warning for every refused connection.
+    kestrel.Limits.MaxConcurrentUpgradedConnections = 0;
+    kestrel.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(30);
+    kestrel.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10);
     if (runtime.Vault is not null)
     {
         Uri url = new(config.Vault.Url);
         IPAddress address = EndpointAddress.Parse(url.Host)!; // validated by the composer
         kestrel.Listen(address, url.Port, listen =>
         {
+            listen.Use(vaultConnections.Apply); // before TLS: an excess connection costs no handshake
             listen.Protocols = vaultCertificate is null ? HttpProtocols.Http1 : HttpProtocols.Http1AndHttp2; // HTTP/2 needs TLS (ALPN)
             if (vaultCertificate is not null)
             {
@@ -260,7 +305,11 @@ builder.WebHost.ConfigureKestrel(kestrel =>
     {
         Uri health = new(config.Health.Url);
         IPAddress address = EndpointAddress.Parse(health.Host)!; // validated by the composer
-        kestrel.Listen(address, health.Port, listen => listen.Protocols = HttpProtocols.Http1);
+        kestrel.Listen(address, health.Port, listen =>
+        {
+            listen.Use(healthConnections.Apply);
+            listen.Protocols = HttpProtocols.Http1;
+        });
     }
 });
 
@@ -351,5 +400,26 @@ app.Lifetime.ApplicationStopped.Register(() =>
     }
 });
 
-await app.RunAsync().ConfigureAwait(false);
-return 0;
+// A background service that failed, or that a stray cancellation ended, stops the host; report it as a failure (exit
+// code 70), so that systemd (Restart=on-failure) and the Windows recovery actions restart the gateway. The code is set
+// while the host stops, because a Windows service reports its exit code before Main returns.
+IReadOnlyList<BackgroundService> backgroundServices = HostExit.BackgroundServices(app.Services);
+Func<int> exitCode = HostExit.ReportWhileStopping(app, backgroundServices);
+try
+{
+    // What RunAsync does, with a failed start (a listener port in use) or a stop during start-up (a background service
+    // that failed at once, a stop signal) reported as an event and an exit code rather than an unhandled exception with
+    // a stack trace.
+    if (await HostExit.StartAsync(app, exitCode, Console.Error).ConfigureAwait(false) is int notStarted)
+    {
+        return notStarted;
+    }
+
+    await app.WaitForShutdownAsync().ConfigureAwait(false);
+}
+finally
+{
+    await app.DisposeAsync().ConfigureAwait(false);
+}
+
+return exitCode();

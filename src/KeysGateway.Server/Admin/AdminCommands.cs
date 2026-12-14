@@ -83,9 +83,11 @@ internal static class AdminCommands
         }
         catch (GatewayConfigurationException ex)
         {
+            // A busy or locked database is no configuration error: the command failed, and may succeed later.
+            int code = ex.Retryable ? Failed : Usage;
             await error.WriteLineAsync(ex.Message).ConfigureAwait(false);
-            logger.LogAdminCommandCompleted(args[0], Usage, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-            return Usage;
+            logger.LogAdminCommandCompleted(args[0], code, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            return code;
         }
 
         int exitCode = Failed;
@@ -248,13 +250,18 @@ internal static class AdminCommands
         await WriteReportAsync(runtime, reportPath, JsonSerializer.Serialize(report, Json), ct).ConfigureAwait(false);
         await output.WriteLineAsync(ServerMessages.AdminRebuildSummary.Filled(
             ns.Id.Value, report.Objects.Count, report.KvSecrets.Count, target, report.MaterialRecords, report.ListingPasses, report.SkippedDestroyed.Count, report.SkippedPendingDeletion.Count, report.FailedVerification.Count, report.Conflicts.Count)).ConfigureAwait(false);
+        if (report.Warnings.Count > 0)
+        {
+            await output.WriteLineAsync(ServerMessages.AdminRebuildWarnings.Filled(report.Warnings.Count)).ConfigureAwait(false);
+        }
+
         await output.WriteLineAsync(ServerMessages.AdminRebuildReport.Filled(reportPath)).ConfigureAwait(false);
         await output.WriteLineAsync(ServerMessages.AdminRebuildRecoveredState.CurrentValue).ConfigureAwait(false);
         await output.WriteLineAsync(ServerMessages.AdminRebuildNewRootKey.Filled(
             report.RootKeyCheck, GatewayComposer.Setting(nameof(GatewayConfiguration.Namespaces), ns.Id.Value, nameof(NamespaceConfiguration.RootKeyCheck)))).ConfigureAwait(false);
         await output.WriteLineAsync(ServerMessages.AdminRebuildNext.Filled(
             CommandLines.AdminCheck, GatewayComposer.Setting(nameof(GatewayConfiguration.MetadataStores), "<name>", nameof(MetadataStoreConfiguration.Path)))).ConfigureAwait(false);
-        return report.FailedVerification.Count + report.Conflicts.Count == 0 ? Ok : Review;
+        return report.FailedVerification.Count + report.Conflicts.Count + report.Warnings.Count == 0 ? Ok : Review;
     }
 
     // Reports are new files, readable by the owner only, and never a configured database.

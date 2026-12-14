@@ -133,13 +133,15 @@ function Invoke-KgPublish {
     $arguments = @(
         'publish', $script:ServerProject, '-c', 'Release', '-r', $Rid, '--self-contained', 'true',
         '-o', $Out, '-p:PublishSingleFile=false', '-p:PublishTrimmed=false',
-        '-p:DebugType=None', '-p:DebugSymbols=false', '-p:TreatWarningsAsErrors=true', '-nologo'
+        '-p:DebugType=None', '-p:DebugSymbols=false', '-p:TreatWarningsAsErrors=true', '-p:RestoreLockedMode=true', '-nologo',
+        # No response files: neither MSBuild.rsp next to MSBuild nor a Directory.Build.rsp (the repository's own is empty).
+        '-noAutoResponse'
     )
     if ($Version) {
         $numeric = ($Version -split '-')[0]
         $arguments += @("-p:Version=$Version", "-p:FileVersion=$numeric", "-p:AssemblyVersion=$numeric")
     }
-    Invoke-KgNative -File 'dotnet' -Arguments $arguments -WorkingDirectory $script:RepoRoot
+    Invoke-KgNative -File (Resolve-KgTool -Name 'dotnet') -Arguments $arguments -WorkingDirectory $script:RepoRoot
 }
 
 # The texts of the two commercial licenses (repository root); every package carries them next to LICENSE.md.
@@ -225,19 +227,544 @@ function New-KgStage {
 function Get-KgGitState {
     $commit = 'unknown'
     $dirty = $false
-    if (Get-Command git -ErrorAction SilentlyContinue) {
-        $head = & git -C $script:RepoRoot rev-parse HEAD 2>$null
+    $git = Resolve-KgTool -Name 'git' -Optional
+    if ($git) {
+        $head = & $git -C $script:RepoRoot rev-parse HEAD 2>$null
         if ($LASTEXITCODE -eq 0 -and $head) {
             $commit = "$head".Trim()
-            $status = & git -C $script:RepoRoot status --porcelain 2>$null
+            $status = & $git -C $script:RepoRoot status --porcelain 2>$null
             $dirty = [bool] $status
         }
     }
     return [pscustomobject]@{ Commit = $commit; Dirty = $dirty }
 }
 
+function Test-KgSigningBuild {
+    <#
+    .SYNOPSIS
+        Whether this process belongs to a build that signs: build.ps1 sets KEYSGATEWAY_SIGNING_BUILD=1 for such a run
+        (and the Linux packager when it signs). Every program the build then runs by name is checked (Resolve-KgTool).
+    #>
+    return $env:KEYSGATEWAY_SIGNING_BUILD -eq '1'
+}
+
+function Resolve-KgTool {
+    <#
+    .SYNOPSIS
+        The full path of an external program, to be run by that path: a full path as given, or the first program of
+        that name on PATH (Get-Command -CommandType Application).
+    .DESCRIPTION
+        With -Trusted, and always in a signing build (Test-KgSigningBuild), the program is refused when other local
+        accounts can change it or a folder above it (Assert-KgTrustedTool): it runs while the signing key is available.
+        Throws when the program is not found, or returns $null with -Optional.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [switch] $Trusted,
+        [switch] $Optional,
+        [string] $What
+    )
+    if (-not $What) { $What = "The program '$Name'" }
+    if ([System.IO.Path]::IsPathRooted($Name)) {
+        if (-not (Test-Path -LiteralPath $Name -PathType Leaf)) {
+            if ($Optional) { return $null }
+            throw "$What was not found: '$Name' does not exist."
+        }
+        $path = (Resolve-Path -LiteralPath $Name).Path
+    }
+    else {
+        $command = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $command) {
+            if ($Optional) { return $null }
+            throw "$What was not found on PATH."
+        }
+        $path = $command.Source
+    }
+    if ($Trusted -or (Test-KgSigningBuild)) { Assert-KgTrustedTool -Path $path -What $What }
+    return $path
+}
+
+function Get-KgUnsafePathFolders {
+    <#
+    .SYNOPSIS
+        The PATH folders from which another local account could have a program run by name: one object per folder
+        (Folder, Reasons). A folder counts when Get-KgBroadWriteAccess reports it, when it is not a full path (it is
+        then searched relative to the current folder), when it is a drive root, or when it does not exist and could be
+        created by another account (its nearest existing folder is a drive root or is itself open). Windows only;
+        elsewhere the result is empty.
+    #>
+    param([AllowEmptyString()][string] $PathValue = $env:PATH)
+    $result = [System.Collections.Generic.List[object]]::new()
+    if (-not $IsWindows -or -not $PathValue) { return @() }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $PathValue.Split(';')) {
+        $folder = $entry.Trim().Trim('"')
+        if (-not $folder) { continue }
+        $key = if ($folder.Length -gt 3) { $folder.TrimEnd('\', '/') } else { $folder }
+        if (-not $seen.Add($key)) { continue }
+        $reasons = @(Get-KgUnsafeFolderReasons -Folder $folder)
+        if ($reasons.Count -gt 0) { $result.Add([pscustomobject]@{ Folder = $folder; Reasons = $reasons }) }
+    }
+    return @($result)
+}
+
+function Get-KgUnsafeFolderReasons {
+    <#
+    .SYNOPSIS
+        Why another local account could put a program into a folder that is searched for programs (a PATH folder, a
+        Docker CLI plug-in folder); empty when none. The folder counts when Get-KgBroadWriteAccess reports it, when it
+        is not a full path, when it is a drive root, or when it does not exist and could be created by another account
+        (its nearest existing folder is a drive root or is itself open). Windows only.
+        With -UpwardSearch (the checkout and the artifacts folder) the rights that let another account add a file to a
+        folder above it count too (Get-KgBroadWriteAccess).
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Folder,
+        [switch] $UpwardSearch
+    )
+    if (-not [System.IO.Path]::IsPathFullyQualified($Folder)) {
+        return @('not a full path, so it is searched relative to the current folder')
+    }
+    if (-not (Split-Path -Parent $Folder)) { return @('a drive root') }
+    # An existing item (a file of that name too: whoever may delete it could put a folder in its place).
+    if (Test-Path -LiteralPath $Folder) {
+        try { return @(Get-KgBroadWriteAccess -Path $Folder -UpwardSearch:$UpwardSearch) }
+        catch { return @("its rights cannot be read ($($_.Exception.Message))") }
+    }
+    $existing = Split-Path -Parent $Folder
+    while ($existing -and -not (Test-Path -LiteralPath $existing -PathType Container)) { $existing = Split-Path -Parent $existing }
+    if (-not $existing -or -not (Split-Path -Parent $existing)) {
+        return @('it does not exist, and any account can create it')
+    }
+    try { return @(Get-KgBroadWriteAccess -Path $existing -UpwardSearch:$UpwardSearch | ForEach-Object { "it does not exist, and $_" }) }
+    catch { return @("it does not exist, and the rights of $existing cannot be read ($($_.Exception.Message))") }
+}
+
+function Get-KgDockerPluginFolders {
+    <#
+    .SYNOPSIS
+        The folders in which the Docker CLI on Windows looks for CLI plug-ins (docker-<name>.exe, such as
+        docker-buildx.exe, which 'docker build' runs): the folders listed in cliPluginsExtraDirs of its config.json,
+        <config folder>\cli-plugins (DOCKER_CONFIG, else %USERPROFILE%\.docker), %ProgramData%\Docker\cli-plugins
+        (searched by Docker CLI 29.1.5 and earlier) and %ProgramFiles%\Docker\cli-plugins. Empty elsewhere than on
+        Windows. A config.json that cannot be read is an error.
+    #>
+    param(
+        [string] $ConfigFolder = $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.docker' }),
+        [string] $ProgramData = $env:ProgramData,
+        [string] $ProgramFiles = $env:ProgramFiles
+    )
+    if (-not $IsWindows) { return @() }
+    $folders = [System.Collections.Generic.List[string]]::new()
+    $configFile = Join-Path $ConfigFolder 'config.json'
+    if (Test-Path -LiteralPath $configFile -PathType Leaf) {
+        try { $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
+        catch { throw "The Docker configuration $configFile cannot be read, so its CLI plug-in folders (cliPluginsExtraDirs) cannot be checked: $($_.Exception.Message)" }
+        if ($config -and $config.PSObject.Properties['cliPluginsExtraDirs']) {
+            foreach ($extra in @($config.cliPluginsExtraDirs)) { if ("$extra") { $folders.Add("$extra") } }
+        }
+    }
+    $folders.Add((Join-Path $ConfigFolder 'cli-plugins'))
+    foreach ($base in $ProgramData, $ProgramFiles) {
+        if ($base) { $folders.Add((Join-Path $base 'Docker' 'cli-plugins')) }
+    }
+    return @($folders)
+}
+
+function Assert-KgSafeDockerPlugins {
+    <#
+    .SYNOPSIS
+        Throws, listing the folders and what to do, when another local account could put a Docker CLI plug-in into a
+        folder that the Docker CLI searches (Get-KgDockerPluginFolders): every docker command a signing build runs
+        would load it. Each folder must exist and be writable only by SYSTEM, Administrators, TrustedInstaller and
+        the build account, or not exist under a folder that other accounts cannot write to.
+        The Docker configuration folder (DOCKER_CONFIG, else %USERPROFILE%\.docker) and its config.json are checked
+        the same way: whoever can change config.json can add a plug-in folder (cliPluginsExtraDirs) or a credential
+        helper (a program that docker runs) after this check.
+    #>
+    param(
+        [string] $ConfigFolder = $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.docker' }),
+        [string[]] $Folders = @(Get-KgDockerPluginFolders -ConfigFolder $ConfigFolder)
+    )
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $missing = [System.Collections.Generic.List[string]]::new()
+    $configFile = Join-Path $ConfigFolder 'config.json'
+    $configReasons = @(Get-KgUnsafeFolderReasons -Folder $ConfigFolder)
+    if (Test-Path -LiteralPath $configFile) {
+        try { $configReasons += @(Get-KgBroadWriteAccess -Path $configFile) }
+        catch { $configReasons += "its rights cannot be read ($($_.Exception.Message))" }
+    }
+    if ($configReasons.Count -gt 0) {
+        $lines.Add("  ${ConfigFolder} (the Docker configuration, with config.json): $(@($configReasons | Select-Object -Unique) -join '; ')")
+    }
+    foreach ($folder in $Folders) {
+        $reasons = @(Get-KgUnsafeFolderReasons -Folder $folder)
+        if ($reasons.Count -eq 0) { continue }
+        $lines.Add("  ${folder}: $($reasons -join '; ')")
+        if (-not (Test-Path -LiteralPath $folder)) { $missing.Add($folder) }
+    }
+    if ($lines.Count -eq 0) { return }
+    $fix = 'Create each missing folder already locked as an administrator, and restrict the rights of the others, as described in setup/README.md (Protect the signing machine)'
+    if ($missing.Count -gt 0) {
+        $fix += ", for example in an elevated console:`n" + (@($missing | ForEach-Object {
+                    # Created with its permissions (owner Administrators; SYSTEM and Administrators full control, Users
+                    # read and execute, nothing inherited), so that nobody else can add a file to it in the meantime.
+                    "  & { `$ErrorActionPreference = 'Stop'; `$s = [System.Security.AccessControl.DirectorySecurity]::new(); `$s.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'); [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo] '$_', `$s) }"
+                }) -join "`n")
+    }
+    throw ("A signing build runs the Docker CLI, which reads its configuration and loads CLI plug-ins (such as docker-buildx.exe) from these folders, and other local accounts can put files into them or change them:`n" +
+        ($lines -join "`n") + "`n" + $fix + '.')
+}
+
+function Assert-KgSafeBuildFolders {
+    <#
+    .SYNOPSIS
+        Throws, listing the folders and what to do, when another local account could change what a signing build
+        compiles or signs: the checkout (sources, the staged files under it) and the artifacts folder (the packages
+        before and after signing). Each folder must be writable only by SYSTEM, Administrators, TrustedInstaller and
+        the build account (Get-KgUnsafeFolderReasons); a missing one must not be creatable by other accounts.
+        The folders above them count with the right to create files as well (-UpwardSearch): MSBuild, NuGet and the
+        dotnet host read files from every folder above the project (Directory.Build.targets, Directory.Build.rsp,
+        NuGet.Config, global.json).
+    .NOTES
+        Only the folders themselves and the folders above them are checked; the files below inherit their rights
+        unless someone with the right to change them gave them others.
+    #>
+    param([Parameter(Mandatory)][string[]] $Folders)
+    $lines = @(foreach ($folder in $Folders) {
+            $reasons = @(Get-KgUnsafeFolderReasons -Folder $folder -UpwardSearch)
+            if ($reasons.Count -gt 0) { "  ${folder}: $($reasons -join '; ')" }
+        })
+    if ($lines.Count -eq 0) { return }
+    throw ("A signing build compiles and signs files in these folders, and other local accounts can change files in them:`n" +
+        ($lines -join "`n") + "`n" +
+        'Build from a checkout and into an artifacts folder that only administrators and the build account can write to, as described in setup/README.md (Protect the signing machine).')
+}
+
+function Assert-KgSafePath {
+    <#
+    .SYNOPSIS
+        Throws, listing the folders and what to do, when another local account could put a program into a PATH folder
+        (Get-KgUnsafePathFolders). A signing build runs programs by name while the signing key is available: the
+        Windows signing command calls signtool, a Linux signing script gpg.
+    #>
+    param([AllowEmptyString()][string] $PathValue = $env:PATH)
+    $unsafe = @(Get-KgUnsafePathFolders -PathValue $PathValue)
+    if ($unsafe.Count -eq 0) { return }
+    $lines = @($unsafe | ForEach-Object { "  $($_.Folder): $($_.Reasons -join '; ')" })
+    $open = @($unsafe | ForEach-Object { $_.Folder })
+    $kept = @($PathValue.Split(';') | Where-Object { $_.Trim() -and ($open -notcontains $_.Trim().Trim('"')) })
+    throw ("A signing build runs programs found on PATH, and other local accounts can put programs into these PATH folders:`n" +
+        ($lines -join "`n") + "`n" +
+        "Remove them from PATH for the build, for example in the build's console:`n" +
+        "  `$env:PATH = '$($kept -join ';')'`n" +
+        'or restrict their rights as described in setup/README.md (Protect the signing machine).')
+}
+
+function Invoke-KgSigningCommand {
+    <#
+    .SYNOPSIS
+        Runs a signing command (a full path, checked with Assert-KgTrustedTool) in its own folder, with
+        NoDefaultCurrentDirectoryInExePath=1 so that cmd.exe does not look for the programs it calls (signtool) in the
+        current folder first. Arguments must be full paths. A .ps1 runs in a new pwsh. Returns the command's output
+        lines (standard output, then standard error); $LASTEXITCODE is its exit code.
+    .NOTES
+        The process is started directly: PowerShell removes NoDefaultCurrentDirectoryInExePath from the environment of
+        the programs it starts itself.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Command,
+        [string[]] $Arguments = @()
+    )
+    $info = [System.Diagnostics.ProcessStartInfo]::new()
+    if ([System.IO.Path]::GetExtension($Command) -eq '.ps1') {
+        $info.FileName = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+        foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $Command)) { $info.ArgumentList.Add($argument) }
+    }
+    else {
+        $info.FileName = $Command
+    }
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    $info.WorkingDirectory = Split-Path -Parent $Command
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.Environment['NoDefaultCurrentDirectoryInExePath'] = '1'
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $errorText = $process.StandardError.ReadToEndAsync()
+        $outputText = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $global:LASTEXITCODE = $process.ExitCode
+        return @(($outputText + $errorText.GetAwaiter().GetResult()) -split '\r?\n' | Where-Object { $_ })
+    }
+    finally { $process.Dispose() }
+}
+
+function Get-KgPeSigningCommand {
+    <#
+    .SYNOPSIS
+        The Windows signing command, or $null when none is configured: KEYSGATEWAY_SIGN_PE_CMD, else
+        C:\Tools\sign_pe.cmd when it exists. A KEYSGATEWAY_SIGN_PE_CMD that names a missing file is an error (a typing
+        mistake must not silently give unsigned files); only the default may be absent.
+    #>
+    $command = $env:KEYSGATEWAY_SIGN_PE_CMD
+    if (-not [string]::IsNullOrWhiteSpace($command)) {
+        if (-not (Test-Path -LiteralPath $command -PathType Leaf)) { throw "KEYSGATEWAY_SIGN_PE_CMD names '$command', which does not exist." }
+        return (Resolve-Path -LiteralPath $command).Path
+    }
+    $command = 'C:\Tools\sign_pe.cmd'
+    if (-not $IsWindows -or -not (Test-Path -LiteralPath $command -PathType Leaf)) { return $null }
+    return $command
+}
+
+function Get-KgLinuxSigningCommand {
+    <#
+    .SYNOPSIS
+        The Linux signing command named by KEYSGATEWAY_SIGN_LINUX_CMD (a path, or a name found on PATH) as a full path,
+        refused when other local accounts can change it; $null when the variable is not set.
+    #>
+    $command = $env:KEYSGATEWAY_SIGN_LINUX_CMD
+    if ([string]::IsNullOrWhiteSpace($command)) { return $null }
+    return Resolve-KgTool -Name $command -Trusted -What 'The Linux signing command (KEYSGATEWAY_SIGN_LINUX_CMD)'
+}
+
+# Ignored files at the repository root that MSBuild, NuGet or the dotnet host read; and the same names in the folders
+# above the repository, which MSBuild (Directory.Build.*, Directory.Build.rsp) and NuGet (nuget.config) search too.
+$script:BuildInputPatterns = @('*.user', 'Directory.Build.*', 'Directory.Packages.*', 'Directory.Solution.*', '*.props', '*.targets', '*.rsp',
+    'nuget.config', 'global.json')
+$script:AncestorBuildInputs = @('Directory.Build.props', 'Directory.Build.targets', 'Directory.Build.rsp', 'Directory.Packages.props',
+    'Directory.Solution.props', 'Directory.Solution.targets', 'nuget.config', 'global.json')
+
+function Clear-KgBuildOutputs {
+    <#
+    .SYNOPSIS
+        Deletes every bin and obj folder under src/ and tests/, so that a signed build imports nothing an earlier build
+        (or anyone else) left there (obj/*.props and obj/*.targets are imported by MSBuild). A bin or obj folder that
+        holds tracked files is an error.
+    #>
+    param([string] $RepoRoot = $script:RepoRoot)
+    $git = Resolve-KgTool -Name 'git' -What 'git'
+    $tracked = @(& $git -C $RepoRoot ls-files -- src tests 2>$null | Where-Object { "/$_/" -match '/(bin|obj)/' })
+    if ($LASTEXITCODE -ne 0) { throw "'git ls-files' failed in $RepoRoot." }
+    if ($tracked.Count -gt 0) { throw "A bin or obj folder under src/ or tests/ holds tracked files, such as $($tracked[0]); they would be deleted." }
+    foreach ($top in 'src', 'tests') {
+        $base = Join-Path $RepoRoot $top
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+        $folders = @(Get-ChildItem -LiteralPath $base -Directory -Recurse -Force | Where-Object { $_.Name -in 'bin', 'obj' } |
+                Sort-Object { $_.FullName.Length })
+        foreach ($folder in $folders) {
+            if (Test-Path -LiteralPath $folder.FullName) { Remove-Item -LiteralPath $folder.FullName -Recurse -Force }
+        }
+    }
+}
+
+function Get-KgIgnoredBuildInputs {
+    <#
+    .SYNOPSIS
+        Ignored files that a build could read without 'git status' showing them: everything ignored under src/ and
+        tests/ (call Clear-KgBuildOutputs first), ignored files at the root that MSBuild, NuGet or the dotnet host read
+        (*.user, Directory.Build.*, *.props, *.targets, *.rsp, nuget.config, global.json), and such files in the
+        folders above the repository. Returns the paths.
+    #>
+    param([string] $RepoRoot = $script:RepoRoot)
+    $git = Resolve-KgTool -Name 'git' -What 'git'
+    $raw = @(& $git -C $RepoRoot ls-files --others --ignored --exclude-standard --directory -z 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "'git ls-files' failed in $RepoRoot." }
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($path in (($raw -join "`n").Split([char] 0) | Where-Object { $_ })) {
+        if ($path -match '^(src|tests)/') { $found.Add($path); continue }
+        if ($path.Contains('/')) { continue }
+        foreach ($pattern in $script:BuildInputPatterns) {
+            if ($path -like $pattern) { $found.Add($path); break }
+        }
+    }
+    foreach ($file in @(Get-KgAncestorBuildInputs -RepoRoot $RepoRoot)) { $found.Add($file) }
+    return @($found)
+}
+
+function Get-KgAncestorBuildInputs {
+    <#
+    .SYNOPSIS
+        Files in the folders above the repository (up to the drive root) that MSBuild, NuGet or the dotnet host read:
+        Directory.Build.*, Directory.Packages.props, Directory.Solution.*, nuget.config, global.json. Returns the paths.
+    .NOTES
+        The repository's own Directory.Build.props, Directory.Build.targets, Directory.Build.rsp, Directory.Packages.props
+        and global.json stop the upward search of MSBuild and the dotnet host, and the build passes -noAutoResponse; NuGet
+        reads every nuget.config on the way and cannot be stopped. A signing build refuses all of them anyway.
+    #>
+    param([string] $RepoRoot = $script:RepoRoot)
+    $found = [System.Collections.Generic.List[string]]::new()
+    $folder = Split-Path -Parent ([System.IO.Path]::GetFullPath($RepoRoot))
+    while ($folder) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue)) {
+            if ($script:AncestorBuildInputs -contains $file.Name) { $found.Add($file.FullName) }
+        }
+        $folder = Split-Path -Parent $folder
+    }
+    return @($found)
+}
+
+function Assert-KgSigningInputs {
+    <#
+    .SYNOPSIS
+        Throws when another local account could change what a signing build compiles or signs: the checkout and the
+        artifacts folder (Assert-KgSafeBuildFolders, which counts the right to create files in every folder above them)
+        and no file in a folder above the checkout that MSBuild, NuGet or the dotnet host read
+        (Get-KgAncestorBuildInputs). build.ps1 calls it before the build and again right before each signing step, so
+        that a file planted while the build runs (a publish takes minutes) is found before anything is signed.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]] $Folders,
+        [string] $RepoRoot = $script:RepoRoot
+    )
+    Assert-KgSafeBuildFolders -Folders $Folders
+    $planted = @(Get-KgAncestorBuildInputs -RepoRoot $RepoRoot)
+    if ($planted.Count -gt 0) {
+        throw ("MSBuild, NuGet or the dotnet host read these files in folders above the checkout, so they could change what a signing build compiles: " +
+            "$($planted -join ', '). Delete them, or build from a checkout in a folder without such files above it.")
+    }
+}
+
+function Get-KgRemoteTagCommit {
+    <#
+    .SYNOPSIS
+        The commit that the tag points at on a remote (git ls-remote; an annotated tag is peeled), or $null when the
+        remote has no such tag. Throws when the remote cannot be read.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Tag,
+        [string] $Remote = 'origin',
+        [string] $RepoRoot = $script:RepoRoot
+    )
+    $git = Resolve-KgTool -Name 'git' -What 'git'
+    $savedPrompt = $env:GIT_TERMINAL_PROMPT
+    $env:GIT_TERMINAL_PROMPT = '0'
+    try {
+        $output = @(& $git -C $RepoRoot ls-remote --tags $Remote 2>&1)
+        $code = $LASTEXITCODE
+    }
+    finally { $env:GIT_TERMINAL_PROMPT = $savedPrompt }
+    if ($code -ne 0) {
+        $reason = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) |
+            Select-Object -Last 1
+        throw "The tags of the remote '$Remote' could not be read ($(if ($reason) { $reason } else { "git exit code $code" }))."
+    }
+    $direct = $null
+    $peeled = $null
+    foreach ($line in $output) {
+        if ($line -is [System.Management.Automation.ErrorRecord]) { continue }
+        $parts = "$line".Trim() -split '\s+', 2
+        if ($parts.Count -ne 2) { continue }
+        if ($parts[1] -ceq "refs/tags/$Tag") { $direct = $parts[0] }
+        elseif ($parts[1] -ceq "refs/tags/$Tag^{}") { $peeled = $parts[0] }
+    }
+    if ($peeled) { return $peeled }
+    return $direct
+}
+
+function Assert-KgReleaseCheckout {
+    <#
+    .SYNOPSIS
+        Throws unless the checkout is clean, has no files marked skip-worktree or assume-unchanged (which 'git status'
+        does not check), has no ignored files that the build could read (Get-KgIgnoredBuildInputs; call
+        Clear-KgBuildOutputs first), HEAD carries the tag v<Version>, and the tag on the remote (origin) points at
+        HEAD too: a signed build must be reproducible from the published tag alone.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Version,
+        [string] $RepoRoot = $script:RepoRoot,
+        [string] $Remote = 'origin'
+    )
+    $git = Resolve-KgTool -Name 'git' -Optional -What 'git'
+    if (-not $git) { throw 'A signed build needs git to check the checkout.' }
+    $status = & $git -C $RepoRoot status --porcelain --untracked-files=normal 2>$null
+    if ($LASTEXITCODE -ne 0) { throw 'A signed build must be made from a git checkout.' }
+    if ($status) { throw "A signed build needs a clean checkout; 'git status' lists $(@($status).Count) changed or untracked paths." }
+    # 'git status' does not look at files marked skip-worktree (tag S) or assume-unchanged (a lower-case tag), so a
+    # local change to them would go into the build unseen.
+    $hidden = @(& $git -C $RepoRoot ls-files -v 2>$null | Where-Object { "$_" -cmatch '^([a-z]|S) ' } | ForEach-Object { "$_".Substring(2) })
+    if ($LASTEXITCODE -ne 0) { throw "'git ls-files' failed in $RepoRoot." }
+    if ($hidden.Count -gt 0) {
+        throw ("A signed build needs a checkout in which 'git status' sees every file; these are marked skip-worktree or assume-unchanged: " +
+            "$(@($hidden | Select-Object -First 10) -join ', ')$(if ($hidden.Count -gt 10) { " and $($hidden.Count - 10) more" }). " +
+            "Clear the marks (git update-index --no-skip-worktree --no-assume-unchanged <file>, or git sparse-checkout disable) and check the files.")
+    }
+    $ignored = @(Get-KgIgnoredBuildInputs -RepoRoot $RepoRoot)
+    if ($ignored.Count -gt 0) {
+        throw "A signed build needs a checkout without ignored files that the build could read; delete these: $($ignored -join ', ')."
+    }
+    $tag = "v$Version"
+    $tags = @(& $git -C $RepoRoot tag --points-at HEAD 2>$null | ForEach-Object { "$_".Trim() })
+    if ($tags -cnotcontains $tag) {
+        throw "A signed build must be made at the tag $tag; HEAD has $(if ($tags.Count) { 'the tags ' + ($tags -join ', ') } else { 'no tag' })."
+    }
+    $head = "$(& $git -C $RepoRoot rev-parse HEAD 2>$null)".Trim()
+    $remoteCommit = Get-KgRemoteTagCommit -Tag $tag -Remote $Remote -RepoRoot $RepoRoot
+    if (-not $remoteCommit) { throw "A signed build must be made at a published tag; the remote '$Remote' has no tag $tag (push it first)." }
+    if ($remoteCommit -ne $head) {
+        throw "The tag $tag on the remote '$Remote' points at $remoteCommit, not at HEAD ($head); the local tag differs from the published one."
+    }
+}
+
+function Get-KgRuntimePacks {
+    <#
+    .SYNOPSIS
+        The runtime and apphost packs a self-contained publish for Rid used, which the lock files do not cover: name,
+        version, source ('nuget' with the SHA-512 NuGet recorded for the package, or 'sdk' for a pack that came with the
+        SDK) for Microsoft.NETCore.App.Runtime, Microsoft.AspNetCore.App.Runtime and Microsoft.NETCore.App.Host.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Rid,
+        # The restore result of the publish (project.assets.json); its downloadDependencies name the packs NuGet fetched.
+        [string] $AssetsFile = (Join-Path (Split-Path -Parent $script:ServerProject) 'obj' 'project.assets.json'),
+        # The runtime version bundled into the stage, for packs that come with the SDK.
+        [string] $RuntimeVersion
+    )
+    $result = [System.Collections.Generic.List[object]]::new()
+    $downloads = @{}
+    if (Test-Path -LiteralPath $AssetsFile -PathType Leaf) {
+        $assets = Get-Content -LiteralPath $AssetsFile -Raw | ConvertFrom-Json
+        foreach ($framework in $assets.project.frameworks.PSObject.Properties) {
+            if (-not $framework.Value.PSObject.Properties['downloadDependencies']) { continue }
+            foreach ($d in @($framework.Value.downloadDependencies)) { $downloads[$d.name] = ($d.version -replace '^\[([^,\]]+).*$', '$1').Trim() }
+        }
+    }
+    $packagesFolder = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.nuget' 'packages' }
+    $dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $dotnetRoot = if ($env:DOTNET_ROOT) { $env:DOTNET_ROOT } elseif ($dotnet) { Split-Path -Parent ((Get-Item -LiteralPath $dotnet.Source).ResolvedTarget ?? $dotnet.Source) } else { $null }
+    foreach ($prefix in 'Microsoft.NETCore.App.Runtime', 'Microsoft.AspNetCore.App.Runtime', 'Microsoft.NETCore.App.Host') {
+        $name = "$prefix.$Rid"
+        if ($downloads.ContainsKey($name)) {
+            $version = $downloads[$name]
+            $shaFile = Join-Path $packagesFolder $name.ToLowerInvariant() $version.ToLowerInvariant() "$($name.ToLowerInvariant()).$($version.ToLowerInvariant()).nupkg.sha512"
+            $sha512 = if (Test-Path -LiteralPath $shaFile -PathType Leaf) { (Get-Content -LiteralPath $shaFile -Raw).Trim() } else { 'unknown' }
+            $result.Add([ordered]@{ name = $name; version = $version; source = 'nuget'; sha512 = $sha512 })
+        }
+        elseif ($dotnetRoot -and $RuntimeVersion -and (Test-Path -LiteralPath (Join-Path $dotnetRoot 'packs' $name $RuntimeVersion) -PathType Container)) {
+            $result.Add([ordered]@{ name = $name; version = $RuntimeVersion; source = 'sdk'; sha512 = $null })
+        }
+    }
+    return , $result.ToArray()
+}
+
+function Get-KgSdkVersion {
+    <#
+    .SYNOPSIS
+        The .NET SDK version that builds the repository ('dotnet --version' run in the repository root, so that its
+        global.json applies and not one in the caller's current folder), or 'unknown'.
+    #>
+    param([string] $RepoRoot = $script:RepoRoot)
+    $dotnet = Resolve-KgTool -Name 'dotnet'
+    Push-Location -LiteralPath $RepoRoot
+    try { $text = & $dotnet --version 2>$null; $code = $LASTEXITCODE }
+    finally { Pop-Location }
+    if ($code -eq 0 -and $text) { return "$text".Trim() }
+    return 'unknown'
+}
+
 function Write-KgManifest {
-    <# .SYNOPSIS Writes build-manifest.json and build-manifest.env (version, rid, commit, dirty, file count) into the stage. #>
+    <# .SYNOPSIS Writes build-manifest.json and build-manifest.env (version, rid, commit, dirty, SDK, bundled runtime, runtime and apphost packs, file count) into the stage. #>
     param(
         [Parameter(Mandatory)][string] $Stage,
         [Parameter(Mandatory)][string] $Rid,
@@ -249,6 +776,21 @@ function Write-KgManifest {
     Remove-Item -LiteralPath $json, $envFile -Force -ErrorAction SilentlyContinue
     $git = Get-KgGitState
     $count = @(Get-ChildItem -LiteralPath $Stage -Recurse -File).Count
+    # The SDK that built the stage and the .NET runtime bundled into it (a self-contained runtimeconfig.json names it).
+    $sdk = Get-KgSdkVersion
+    $runtime = 'unknown'
+    $runtimeConfig = Get-ChildItem -LiteralPath $Stage -Recurse -File -Filter '*.runtimeconfig.json' | Select-Object -First 1
+    if ($runtimeConfig) {
+        $options = (Get-Content -LiteralPath $runtimeConfig.FullName -Raw | ConvertFrom-Json).runtimeOptions
+        $frameworks = @()
+        foreach ($property in 'includedFrameworks', 'frameworks', 'framework') {
+            if ($options.PSObject.Properties[$property]) { $frameworks += @($options.$property) }
+        }
+        $netCore = $frameworks | Where-Object { $_.name -eq 'Microsoft.NETCore.App' } | Select-Object -First 1
+        if ($netCore) { $runtime = "$($netCore.version)" }
+    }
+    # The runtime and apphost packs come from NuGet or the SDK, not through the lock files; record which were used.
+    $packs = Get-KgRuntimePacks -Rid $Rid -RuntimeVersion $runtime
     $manifest = [ordered]@{
         product   = 'KeysGateway'
         version   = $Version
@@ -256,13 +798,17 @@ function Write-KgManifest {
         commit    = $git.Commit
         dirty     = $git.Dirty
         signed    = $Signed
+        sdk       = $sdk
+        runtime   = $runtime
+        runtimePacks = $packs
         fileCount = $count
     }
     $utf8 = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText($json, ((ConvertTo-Json $manifest) + "`n"), $utf8)
+    [System.IO.File]::WriteAllText($json, ((ConvertTo-Json $manifest -Depth 5) + "`n"), $utf8)
     $lines = @(
         "KG_VERSION=$Version", "KG_RID=$Rid", "KG_COMMIT=$($git.Commit)",
-        "KG_DIRTY=$($git.Dirty.ToString().ToLowerInvariant())", "KG_SIGNED=$($Signed.ToString().ToLowerInvariant())", "KG_FILE_COUNT=$count"
+        "KG_DIRTY=$($git.Dirty.ToString().ToLowerInvariant())", "KG_SIGNED=$($Signed.ToString().ToLowerInvariant())", "KG_SDK=$sdk", "KG_RUNTIME=$runtime",
+        "KG_FILE_COUNT=$count"
     )
     [System.IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"), $utf8)
 }
@@ -343,11 +889,323 @@ function Assert-KgStage {
     }
 }
 
+# Access rights in a file system access entry (winnt.h).
+$script:RightWriteData = 0x2          # file: write data; folder: create files
+$script:RightAppendData = 0x4         # file: append data; folder: create folders
+$script:RightDeleteChild = 0x40       # folder: delete (and so rename away) any child
+$script:RightDelete = 0x10000         # delete or rename the item itself
+$script:RightWriteDac = 0x40000       # change the permissions
+$script:RightWriteOwner = 0x80000     # take ownership
+$script:RightGenericAll = 0x10000000
+$script:RightGenericWrite = 0x40000000
+
+# Reads security descriptors and final paths through handles (Windows only; compiled on first use). A link (junction,
+# symbolic link, mount point) is opened itself for its security, and followed for its final path.
+$script:NativeFileSystemSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class KgNativeFileSystem
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+    [DllImport("advapi32.dll")]
+    private static extern uint GetSecurityInfo(SafeFileHandle handle, int objectType, uint information, out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+    [DllImport("advapi32.dll")]
+    private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    private const uint ReadControl = 0x20000;
+    private const uint ShareAll = 7;
+    private const uint OpenExisting = 3;
+    private const uint BackupSemantics = 0x02000000;
+    private const uint OpenReparsePoint = 0x00200000;
+
+    private static SafeFileHandle Open(string path, uint access, bool noFollow)
+    {
+        SafeFileHandle handle = CreateFileW(path, access, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics | (noFollow ? OpenReparsePoint : 0u), IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message + " (" + path + ")");
+        return handle;
+    }
+
+    // The owner and the access entries of the item itself; a link is not followed.
+    public static byte[] GetSecurityDescriptor(string path)
+    {
+        using (SafeFileHandle handle = Open(path, ReadControl, true))
+        {
+            IntPtr owner, group, dacl, sacl, descriptor;
+            uint result = GetSecurityInfo(handle, 1, 0x1 | 0x4, out owner, out group, out dacl, out sacl, out descriptor);
+            if (result != 0) throw new IOException(new Win32Exception((int)result).Message + " (" + path + ")");
+            try
+            {
+                byte[] bytes = new byte[GetSecurityDescriptorLength(descriptor)];
+                Marshal.Copy(descriptor, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally { LocalFree(descriptor); }
+        }
+    }
+
+    // The path of the item that the path leads to, with every link on the way (in the item and its folders) resolved.
+    public static string GetFinalPath(string path)
+    {
+        using (SafeFileHandle handle = Open(path, 0, false))
+        {
+            StringBuilder buffer = new StringBuilder(1024);
+            uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+            if (length >= buffer.Capacity)
+            {
+                buffer = new StringBuilder((int)length + 1);
+                length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+            }
+            if (length == 0) throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message + " (" + path + ")");
+            string text = buffer.ToString();
+            if (text.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) return @"\\" + text.Substring(8);
+            if (text.StartsWith(@"\\?\", StringComparison.Ordinal)) return text.Substring(4);
+            return text;
+        }
+    }
+
+    // The distinct security descriptors (Base64) of a folder and every folder below it, each with the first folder that
+    // has it, without entering links; the links found are added to Links.
+    public static Dictionary<string, string> GetTreeDescriptors(string root, List<string> links)
+    {
+        Dictionary<string, string> result = new Dictionary<string, string>();
+        Stack<string> pending = new Stack<string>();
+        pending.Push(root);
+        EnumerationOptions options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = 0, IgnoreInaccessible = false };
+        while (pending.Count > 0)
+        {
+            string folder = pending.Pop();
+            string key = Convert.ToBase64String(GetSecurityDescriptor(folder));
+            if (!result.ContainsKey(key)) result[key] = folder;
+            foreach (FileSystemInfo entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", options))
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) { links.Add(entry.FullName); continue; }
+                if ((entry.Attributes & FileAttributes.Directory) != 0) pending.Push(entry.FullName);
+            }
+        }
+        return result;
+    }
+}
+'@
+
+function Initialize-KgNativeFileSystem {
+    if (-not ('KgNativeFileSystem' -as [type])) { Add-Type -TypeDefinition $script:NativeFileSystemSource }
+}
+
+function Get-KgFinalPath {
+    <# .SYNOPSIS The path an existing item really has: every junction, symbolic link and mount point on the way resolved. #>
+    param([Parameter(Mandatory)][string] $Path)
+    Initialize-KgNativeFileSystem
+    return [KgNativeFileSystem]::GetFinalPath($Path)
+}
+
+function ConvertTo-KgSecurity {
+    param([Parameter(Mandatory)][byte[]] $Descriptor)
+    $security = [System.Security.AccessControl.FileSecurity]::new()
+    $security.SetSecurityDescriptorBinaryForm($Descriptor, [System.Security.AccessControl.AccessControlSections] 'Owner, Access')
+    return $security
+}
+
+function Get-KgSecurityProblems {
+    <# The owner and the access entries of one security descriptor that let accounts outside Trusted use Mask. #>
+    param(
+        [Parameter(Mandatory)][System.Security.AccessControl.FileSystemSecurity] $Security,
+        [Parameter(Mandatory)][int64] $Mask,
+        [Parameter(Mandatory)][string[]] $Trusted,
+        [Parameter(Mandatory)][string] $Where
+    )
+    $owner = $Security.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($null -ne $owner -and $Trusted -notcontains $owner.Value) { "owner $(Get-KgAccountName $owner) of $Where" }
+    foreach ($rule in $Security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        if ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if ($Trusted -contains $rule.IdentityReference.Value) { continue }
+        # App container and capability SIDs (S-1-15-2-*, S-1-15-3-*) only restrict app containers further: such a
+        # process also needs access as its own user, so these entries give no other account any access.
+        if ($rule.IdentityReference.Value -match '^S-1-15-[23]-') { continue }
+        if (([int64] $rule.FileSystemRights -band $Mask) -eq 0) { continue }
+        "$(Get-KgAccountName $rule.IdentityReference): $($rule.FileSystemRights) on $Where"
+    }
+}
+
+function Get-KgTrustedSids {
+    return @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+}
+
+function Get-KgBroadWriteAccess {
+    <#
+    .SYNOPSIS
+        On Windows, why accounts other than SYSTEM, Administrators, TrustedInstaller and the current user could change
+        or replace a file or folder, or add a file that a tool reads to a folder above it: an owner outside that set,
+        or an access entry that grants another account a right that does so. Returns descriptions such as
+        "NT AUTHORITY\Authenticated Users: Modify on C:\Tools"; empty when none.
+    .DESCRIPTION
+        Which rights count depends on how the item is used:
+          - on a file (a program): write data, append data, delete, change permissions, take ownership;
+          - on a folder that is the item (a PATH folder, a plug-in folder, the checkout, the artifacts folder, the
+            nearest existing folder of a missing one): create files, create folders, delete children, delete, change
+            permissions, take ownership;
+          - on the folder that holds a program: the same. A program loads libraries from its own folder, and from
+            subfolders of it (a <program>.local folder redirects its libraries; dotnet loads host\fxr, sdk and shared);
+          - on the folders above a program: delete children, delete, change permissions, take ownership. A program
+            reads nothing from these folders, so creating files or folders there (for example the "create folders /
+            append data" right that Windows grants Users on a drive root and that folders below it inherit) changes
+            nothing it runs. The drive root is not checked.
+          - with -UpwardSearch (the checkout and the artifacts folder): tools read files from every folder above them.
+            MSBuild looks for Directory.Build.props, Directory.Build.targets and Directory.Build.rsp up to the drive
+            root, NuGet reads every NuGet.Config on the way, and the dotnet host looks for global.json. So on those
+            folders create files counts as well, and on the drive root create files, change permissions and take
+            ownership (on a data drive Windows lets Authenticated Users create files in the root). Create folders alone
+            does not count: a folder in an ancestor is not a file that these tools read.
+        Generic write counts as create files and create folders, generic all as every right.
+        Links (junctions, symbolic links, mount points) count twice: the path as given is checked up to and including
+        each link (whoever can replace the link changes what the path leads to), and the final path, with every link
+        resolved, is checked as well (the folders above the target are what really holds the item).
+    .NOTES
+        Any user can create a folder directly under a drive root and then owns it, so owners count as well as
+        entries. The security is read from the item itself, without following a link.
+    #>
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [switch] $UpwardSearch
+    )
+    if (-not $IsWindows) { return @() }
+    Initialize-KgNativeFileSystem
+    $trusted = Get-KgTrustedSids
+    $replace = $script:RightDelete -bor $script:RightWriteDac -bor $script:RightWriteOwner -bor $script:RightGenericAll
+    $fileMask = $replace -bor $script:RightWriteData -bor $script:RightAppendData -bor $script:RightGenericWrite
+    $folderMask = $replace -bor $script:RightWriteData -bor $script:RightAppendData -bor $script:RightDeleteChild -bor $script:RightGenericWrite
+    $ancestorMask = $replace -bor $script:RightDeleteChild
+    if ($UpwardSearch) { $ancestorMask = $ancestorMask -bor $script:RightWriteData -bor $script:RightGenericWrite }
+    $rootMask = $script:RightWriteData -bor $script:RightGenericWrite -bor $script:RightGenericAll -bor $script:RightWriteDac -bor $script:RightWriteOwner
+    $given = (Resolve-Path -LiteralPath $Path).ProviderPath
+    if ($given.Length -gt 3) { $given = $given.TrimEnd('\') }
+    $final = Get-KgFinalPath $given
+    $isFile = Test-Path -LiteralPath $final -PathType Leaf
+    $chains = @($given)
+    if (-not [string]::Equals($given, $final, [StringComparison]::OrdinalIgnoreCase)) { $chains += $final }
+    $found = [System.Collections.Generic.List[string]]::new()
+    for ($c = 0; $c -lt $chains.Count; $c++) {
+        $item = $chains[$c]
+        $level = 0
+        while ($item) {
+            $parent = Split-Path -Parent $item
+            $mask = if (-not $parent) { if ($UpwardSearch) { $rootMask } else { 0 } }
+            elseif ($level -eq 0) { if ($isFile) { $fileMask } else { $folderMask } }
+            elseif ($level -eq 1 -and $isFile) { $folderMask }
+            else { $ancestorMask }
+            $check = $mask -ne 0
+            if ($check -and $c -eq 0 -and $chains.Count -gt 1) {
+                # The path as given: a link itself, and the folders above every link; what is below a link is in the
+                # final path.
+                $isLink = ([System.IO.File]::GetAttributes($item) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+                $check = $isLink -or [string]::Equals((Get-KgFinalPath $item), $item, [StringComparison]::OrdinalIgnoreCase)
+            }
+            if ($check) {
+                $security = ConvertTo-KgSecurity ([KgNativeFileSystem]::GetSecurityDescriptor($item))
+                foreach ($problem in @(Get-KgSecurityProblems -Security $security -Mask $mask -Trusted $trusted -Where $item)) {
+                    if (-not $found.Contains($problem)) { $found.Add($problem) }
+                }
+            }
+            if (-not $parent) { break }
+            $item = $parent
+            $level++
+        }
+    }
+    return @($found)
+}
+
+function Get-KgTreeWriteAccess {
+    <#
+    .SYNOPSIS
+        On Windows, why accounts other than SYSTEM, Administrators, TrustedInstaller and the current user could add,
+        change or replace something in any folder below Folder (for a program such as dotnet that loads files from its
+        subfolders): the owner and entries of each subfolder, with the rights that count on a folder that is the item
+        (Get-KgBroadWriteAccess). A link below Folder is checked with Get-KgBroadWriteAccess (the link and its final
+        path), and the folder it leads to is checked the same way. Files are not checked one by one: they inherit
+        their folder's rights unless someone with the right to change them gave them others.
+    #>
+    param([Parameter(Mandatory)][string] $Folder)
+    if (-not $IsWindows) { return @() }
+    Initialize-KgNativeFileSystem
+    $trusted = Get-KgTrustedSids
+    $folderMask = $script:RightDelete -bor $script:RightWriteDac -bor $script:RightWriteOwner -bor $script:RightGenericAll -bor
+    $script:RightWriteData -bor $script:RightAppendData -bor $script:RightDeleteChild -bor $script:RightGenericWrite
+    $found = [System.Collections.Generic.List[string]]::new()
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push((Get-KgFinalPath $Folder))
+    while ($pending.Count -gt 0) {
+        $root = $pending.Pop()
+        if (-not $visited.Add($root)) { continue }
+        $links = [System.Collections.Generic.List[string]]::new()
+        $descriptors = [KgNativeFileSystem]::GetTreeDescriptors($root, $links)
+        foreach ($entry in $descriptors.GetEnumerator()) {
+            $where = if ($entry.Value -eq $root) { "$root (and folders below it)" } else { "$($entry.Value) (and other folders below $root)" }
+            foreach ($problem in @(Get-KgSecurityProblems -Security (ConvertTo-KgSecurity ([Convert]::FromBase64String($entry.Key))) -Mask $folderMask -Trusted $trusted -Where $where)) {
+                if (-not $found.Contains($problem)) { $found.Add($problem) }
+            }
+        }
+        foreach ($link in $links) {
+            foreach ($problem in @(Get-KgBroadWriteAccess -Path $link)) { if (-not $found.Contains($problem)) { $found.Add($problem) } }
+            $target = Get-KgFinalPath $link
+            if (Test-Path -LiteralPath $target -PathType Container) { $pending.Push($target) }
+        }
+    }
+    return @($found)
+}
+
+function Get-KgAccountName {
+    param([System.Security.Principal.SecurityIdentifier] $Sid)
+    try { return $Sid.Translate([System.Security.Principal.NTAccount]).Value } catch { return $Sid.Value }
+}
+
+# Programs that load files from the subfolders of their own folder; those folders are checked as a whole.
+$script:TreeTools = @('dotnet.exe', 'dotnet')
+# Tool trees already found safe in this process (the check of a dotnet installation takes seconds).
+$script:CheckedToolTrees = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+function Assert-KgTrustedTool {
+    <#
+    .SYNOPSIS
+        Throws when another account can change a build tool that runs while the signing token is present: the program
+        and the folders above it (Get-KgBroadWriteAccess, links resolved), and for dotnet every folder below its own
+        (Get-KgTreeWriteAccess: it loads hostfxr, the SDK and the runtime from there).
+    #>
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $What)
+    try {
+        $found = @(Get-KgBroadWriteAccess -Path $Path)
+        if ($found.Count -eq 0 -and $IsWindows -and $script:TreeTools -contains [System.IO.Path]::GetFileName($Path)) {
+            $folder = Split-Path -Parent (Get-KgFinalPath $Path)
+            if (-not $script:CheckedToolTrees.Contains($folder)) {
+                $found = @(Get-KgTreeWriteAccess -Folder $folder)
+                if ($found.Count -eq 0) { [void] $script:CheckedToolTrees.Add($folder) }
+            }
+        }
+    }
+    catch { throw "$What '$Path' cannot be checked: its rights or those of a folder above or below it cannot be read ($($_.Exception.Message))." }
+    if ($found.Count -gt 0) {
+        throw "$What '$Path' can be changed by other local accounts ($($found -join '; ')). Restrict the folder as described in setup/README.md (Protect the signing machine)."
+    }
+}
+
 function Find-KgInnoCompiler {
     <#
     .SYNOPSIS
         The path of Inno Setup's ISCC.exe: -InnoSetupPath (the folder or the file), then KEYSGATEWAY_ISCC, then
-        C:\Libs\Inno Setup 6, then the location Inno Setup's own installer registered, then Program Files.
+        the location Inno Setup's own installer registered, then Program Files. A folder that any user could create
+        (such as C:\Libs) is never searched: the compiler runs while the signing token is present.
     #>
     param([string] $InnoSetupPath)
     $candidates = [System.Collections.Generic.List[string]]::new()
@@ -356,9 +1214,10 @@ function Find-KgInnoCompiler {
         $file = if (Test-Path -LiteralPath $given -PathType Container) { Join-Path $given 'ISCC.exe' } else { $given }
         # An explicit choice that does not exist is an error, not a reason to look elsewhere.
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "ISCC.exe not found at '$file' (from -InnoSetupPath or KEYSGATEWAY_ISCC)." }
-        return (Resolve-Path -LiteralPath $file).Path
+        $found = (Resolve-Path -LiteralPath $file).Path
+        Assert-KgTrustedTool -Path $found -What 'The Inno Setup compiler'
+        return $found
     }
-    $candidates.Add('C:\Libs\Inno Setup 6\ISCC.exe')
     foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
         'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') {
         $entry = Get-ItemProperty -LiteralPath (Join-Path $root 'Inno Setup 6_is1') -ErrorAction SilentlyContinue
@@ -370,7 +1229,11 @@ function Find-KgInnoCompiler {
         if ($programFiles) { $candidates.Add((Join-Path $programFiles 'Inno Setup 6' 'ISCC.exe')) }
     }
     foreach ($file in $candidates) {
-        if (Test-Path -LiteralPath $file -PathType Leaf) { return (Resolve-Path -LiteralPath $file).Path }
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            $found = (Resolve-Path -LiteralPath $file).Path
+            Assert-KgTrustedTool -Path $found -What 'The Inno Setup compiler'
+            return $found
+        }
     }
     throw "Inno Setup 6 (ISCC.exe) was not found. Install Inno Setup 6.3 or later, or name it with -InnoSetupPath or KEYSGATEWAY_ISCC."
 }
@@ -475,7 +1338,7 @@ function Test-KgSshHost {
         $null when the host answers, otherwise the reason (ssh's last error line).
     #>
     param([Parameter(Mandatory)][string] $Target)
-    $ssh = if ($env:KEYSGATEWAY_SSH) { $env:KEYSGATEWAY_SSH } else { 'ssh' }
+    $ssh = Resolve-KgTool -Name $(if ($env:KEYSGATEWAY_SSH) { $env:KEYSGATEWAY_SSH } else { 'ssh' }) -What 'ssh'
     # -n: no standard input. Started from a console, the Windows ssh otherwise keeps reading it after the command has
     # ended and returns only when a key is pressed.
     $output = @(& $ssh -n -o BatchMode=yes -o ConnectTimeout=10 $Target true 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
@@ -521,5 +1384,7 @@ function Wait-KgSshHost {
     }
 }
 
-Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler,
-    Invoke-KgPublish, Get-KgRepositoryUrl, Get-KgGuideUrl, Copy-KgGuide, ConvertTo-KgLicenseText, Export-KgLicenseTexts, New-KgStage, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost
+Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler, Get-KgBroadWriteAccess, Assert-KgTrustedTool, Assert-KgReleaseCheckout,
+    Test-KgSigningBuild, Resolve-KgTool, Get-KgUnsafePathFolders, Get-KgUnsafeFolderReasons, Assert-KgSafeBuildFolders, Assert-KgSafePath, Get-KgDockerPluginFolders, Assert-KgSafeDockerPlugins, Invoke-KgSigningCommand, Get-KgPeSigningCommand, Get-KgLinuxSigningCommand,
+    Clear-KgBuildOutputs, Get-KgIgnoredBuildInputs, Get-KgAncestorBuildInputs, Assert-KgSigningInputs, Get-KgRemoteTagCommit, Get-KgFinalPath, Get-KgTreeWriteAccess,
+    Invoke-KgPublish, Get-KgRuntimePacks, Get-KgRepositoryUrl, Get-KgGuideUrl, Copy-KgGuide, ConvertTo-KgLicenseText, Export-KgLicenseTexts, New-KgStage, Get-KgSdkVersion, Write-KgManifest, Assert-KgStage, New-KgTarGz, New-KgZip, Test-KgSshHost, Wait-KgSshHost

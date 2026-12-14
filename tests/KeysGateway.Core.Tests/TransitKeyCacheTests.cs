@@ -56,6 +56,26 @@ public sealed class TransitKeyCacheTests
     }
 
     [Fact]
+    public void Setting_the_wall_clock_back_does_not_extend_the_ttl()
+    {
+        // Expiry was measured on the wall clock: setting the system clock back an hour kept unwrapped key versions an hour
+        // longer than the TTL.
+        ServiceFixture.ManualClock clock = new(DateTimeOffset.UnixEpoch.AddDays(1));
+        using CollectingLoggerFactory logs = new();
+        using TransitKeyCache cache = new(TimeSpan.FromSeconds(60), clock) { Logger = logs.CreateLogger("test") };
+        cache.Put(Ns, "r1", [1]);
+        cache.Put(Ns, "r2", [2]);
+        clock.SetWallClock(DateTimeOffset.UnixEpoch);
+        clock.Advance(TimeSpan.FromSeconds(61));
+
+        Assert.Null(cache.TryGet(Ns, "r1"));
+        Assert.Equal(1, cache.Sweep());
+        Assert.Equal(0, cache.Count);
+        Assert.Single(Events(logs, 1502));
+        Assert.Single(Events(logs, 1607));
+    }
+
+    [Fact]
     public void The_oldest_entry_is_evicted_at_capacity()
     {
         ServiceFixture.ManualClock clock = new(DateTimeOffset.UnixEpoch);
@@ -148,6 +168,100 @@ public sealed class TransitKeyCacheTests
     }
 
     [Fact]
+    public void Expired_entries_are_zeroed_by_the_sweep_without_being_read_again()
+    {
+        // A key that was deleted or is no longer used stayed unwrapped in memory until the cache filled up.
+        ServiceFixture.ManualClock clock = new(DateTimeOffset.UnixEpoch);
+        using CollectingLoggerFactory logs = new();
+        using TransitKeyCache cache = new(TimeSpan.FromMinutes(15), clock) { Logger = logs.CreateLogger("test") };
+        cache.Put(Ns, "r1", [1, 2, 3]);
+        clock.Advance(TimeSpan.FromMinutes(5));
+        cache.Put(Ns, "r2", [4, 5]);
+        Assert.Equal(0, cache.Sweep());
+
+        clock.Advance(TimeSpan.FromMinutes(10));
+        Assert.Equal(1, cache.Sweep()); // r1 expired, r2 lives 5 more minutes
+        Assert.Equal(1, cache.Count);
+        CollectingLoggerFactory.LogEntry swept = Assert.Single(Events(logs, 1607));
+        Assert.Equal(LogLevel.Debug, swept.Level);
+        Assert.Contains("1 expired entries", swept.Message, StringComparison.Ordinal);
+
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(1, cache.Sweep());
+        Assert.Equal(0, cache.Count);
+    }
+
+    [Fact]
+    public void Unwrapped_keys_stay_in_memory_at_most_a_quarter_ttl_past_their_expiry()
+    {
+        TimerClock clock = new(DateTimeOffset.UnixEpoch);
+        using TransitKeyCache cache = new(TimeSpan.FromMinutes(15), clock);
+        Assert.Equal(TimeSpan.FromSeconds(225), cache.SweepPeriod);
+        Assert.Equal(cache.SweepPeriod, clock.Period);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.Put(Ns, "r1", [1, 2, 3]); // expires at 901 s; the timer fires every 225 s
+        TimeSpan elapsed = TimeSpan.FromSeconds(1);
+        while (cache.Count > 0)
+        {
+            TimeSpan next = TimeSpan.FromTicks(((elapsed.Ticks / clock.Period.Ticks) + 1) * clock.Period.Ticks);
+            clock.Advance(next - elapsed);
+            elapsed = next;
+            clock.Fire();
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(1125), elapsed); // the first sweep after 901 s
+        Assert.True(elapsed <= TimeSpan.FromSeconds(1) + TimeSpan.FromMinutes(15) + cache.SweepPeriod);
+
+        using TransitKeyCache shortLived = new(TimeSpan.FromMilliseconds(500), clock);
+        Assert.Equal(TimeSpan.FromMilliseconds(250), shortLived.SweepPeriod); // never more often than every 250 ms
+
+        TimerClock unused = new(DateTimeOffset.UnixEpoch);
+        using TransitKeyCache off = new(TimeSpan.Zero, unused);
+        Assert.Equal(TimeSpan.Zero, unused.Period); // a cache that is off has no timer
+    }
+
+    [Fact]
+    public void A_refreshed_entry_moves_behind_the_others_for_eviction()
+    {
+        ServiceFixture.ManualClock clock = new(DateTimeOffset.UnixEpoch);
+        using TransitKeyCache cache = new(TimeSpan.FromMinutes(5), clock, capacity: 2);
+        cache.Put(Ns, "a", [1]);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.Put(Ns, "b", [2]);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.Put(Ns, "a", [3]); // stored again: now the newest
+        cache.Put(Ns, "c", [4]);
+
+        Assert.Null(cache.TryGet(Ns, "b"));
+        using KeyMaterial? a = cache.TryGet(Ns, "a");
+        Assert.Equal([3], a!.Span.ToArray());
+        Assert.NotNull(cache.TryGet(Ns, "c"));
+        Assert.Equal(2, cache.Count);
+    }
+
+    [Fact]
+    public void Eviction_at_capacity_does_not_scan_the_entries()
+    {
+        // At capacity every Put scanned all entries under the lock: 100,000 Puts into a full cache of 50,000 entries took
+        // billions of steps. Now each one removes the oldest entry directly.
+        ServiceFixture.ManualClock clock = new(DateTimeOffset.UnixEpoch);
+        const int Capacity = 50_000;
+        using TransitKeyCache cache = new(TimeSpan.FromMinutes(15), clock, Capacity);
+        byte[] material = [1, 2, 3, 4];
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        for (int i = 0; i < 3 * Capacity; i++)
+        {
+            cache.Put(Ns, "r" + i.ToString(System.Globalization.CultureInfo.InvariantCulture), material);
+        }
+
+        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(20));
+        Assert.Equal(Capacity, cache.Count);
+        Assert.Null(cache.TryGet(Ns, "r" + ((2 * Capacity) - 1).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        Assert.NotNull(cache.TryGet(Ns, "r" + (2 * Capacity).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    [Fact]
     public void Log_entries_never_carry_material()
     {
         using CollectingLoggerFactory logs = new();
@@ -159,5 +273,48 @@ public sealed class TransitKeyCacheTests
         string all = string.Join('\n', logs.Entries.Select(e => e.Message));
         Assert.DoesNotContain(Convert.ToBase64String(secret), all, StringComparison.Ordinal);
         Assert.DoesNotContain(Convert.ToHexString(secret), all, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // A manual clock that remembers the last timer created on it, so that a test can fire it.
+    private sealed class TimerClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset now = start;
+        private long elapsed;
+        private TimerCallback? callback;
+        private object? state;
+
+        public TimeSpan Period { get; private set; }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override DateTimeOffset GetUtcNow() => now;
+
+        public override long GetTimestamp() => elapsed;
+
+        public void Advance(TimeSpan by)
+        {
+            now += by;
+            elapsed += by.Ticks;
+        }
+
+        public void Fire() => callback?.Invoke(state);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            (this.callback, this.state, Period) = (callback, state, period);
+            return new NoTimer();
+        }
+
+        private sealed class NoTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+
+            public void Dispose()
+            {
+                // Nothing runs on its own.
+            }
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
     }
 }

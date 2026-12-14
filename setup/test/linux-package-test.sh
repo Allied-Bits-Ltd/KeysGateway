@@ -270,7 +270,24 @@ install -d -m 0700 -o nobody /srv/kgother
 run_script bash "$n/install.sh" --silent --data-dir /srv/kgother
 expect_rc "a --data-dir owned by another user is refused" 1
 expect_output "the owner problem is reported" "belongs neither to root nor to keysgateway"
-rm -rf /srv/kgreal /srv/kglink /srv/kgfull /srv/kgother
+install -d -m 0770 /srv/kggroupw
+run_script bash "$n/install.sh" --silent --data-dir /srv/kggroupw
+expect_rc "a --data-dir writable by its group is refused" 1
+expect_output "the writable directory is reported" "can be changed by its group or by other users"
+install -d -m 0700 /srv/kgforeign
+install -m 0600 -o nobody /dev/null /srv/kgforeign/keys.db
+run_script bash "$n/install.sh" --silent --data-dir /srv/kgforeign
+expect_rc "a --data-dir holding a store owned by another user is refused" 1
+expect_output "the foreign entry is named" "/srv/kgforeign/keys.db"
+install -d -m 0700 /srv/kgentrylink
+ln -s /etc/hostname /srv/kgentrylink/keys.db
+run_script bash "$n/install.sh" --silent --data-dir /srv/kgentrylink
+expect_rc "a --data-dir holding a link is refused" 1
+install -d -m 0700 /srv/kgentryw /srv/kgentryw/backups
+install -m 0622 /dev/null /srv/kgentryw/backups/keys.db
+run_script bash "$n/install.sh" --silent --data-dir /srv/kgentryw
+expect_rc "a --data-dir holding a backup others can write to is refused" 1
+rm -rf /srv/kgreal /srv/kglink /srv/kgfull /srv/kgother /srv/kggroupw /srv/kgforeign /srv/kgentrylink /srv/kgentryw
 run_script bash "$n/install.sh" --silent --config /nonexistent.json
 expect_rc "a missing --config file" 1
 bad=$work/bad-checksum
@@ -324,10 +341,14 @@ check "the service process runs as keysgateway" test "$(ps -o user= -p "$pid" | 
 show=$(systemctl show keysgateway -p Type -p User -p NoNewPrivileges -p ProtectSystem -p ProtectHome -p PrivateTmp \
     -p CapabilityBoundingSet -p RestrictAddressFamilies -p LockPersonality -p ProtectKernelTunables \
     -p ProtectKernelModules -p ProtectKernelLogs -p ReadWritePaths -p UMask -p RestartPreventExitStatus \
-    -p AssertPathExists 2> /dev/null)
+    -p PrivateDevices -p ProtectControlGroups -p ProtectClock -p ProtectHostname -p RestrictNamespaces \
+    -p RestrictRealtime -p RestrictSUIDSGID -p ProtectProc -p RemoveIPC -p SystemCallArchitectures \
+    -p SystemCallErrorNumber -p AssertPathExists 2> /dev/null)
 printf '%s\n' "$show" | sed 's/^/     > /'
 for expected in Type=notify User=keysgateway NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes \
-    LockPersonality=yes ProtectKernelTunables=yes ProtectKernelModules=yes ProtectKernelLogs=yes UMask=0077; do
+    LockPersonality=yes ProtectKernelTunables=yes ProtectKernelModules=yes ProtectKernelLogs=yes UMask=0077 \
+    PrivateDevices=yes ProtectControlGroups=yes ProtectClock=yes ProtectHostname=yes RestrictNamespaces=yes \
+    RestrictRealtime=yes RestrictSUIDSGID=yes ProtectProc=invisible RemoveIPC=yes SystemCallArchitectures=native; do
     check "systemctl show: $expected" grep -qx "$expected" <<< "$show"
 done
 check "systemctl show: CapabilityBoundingSet is empty" bash -c "grep -Eqx 'CapabilityBoundingSet=' <<< \"\$1\"" _ "$show"
@@ -341,6 +362,10 @@ check "process: NoNewPrivs is 1" grep -Eq '^NoNewPrivs:[[:space:]]+1$' <<< "$sta
 check "process: the capability bounding set is empty" grep -Eq '^CapBnd:[[:space:]]+0+$' <<< "$status"
 check "process: seccomp filter active (RestrictAddressFamilies, LockPersonality)" grep -Eq '^Seccomp:[[:space:]]+2$' <<< "$status"
 check "process: umask 0077" grep -Eq '^Umask:[[:space:]]+0077$' <<< "$status"
+check "systemctl show: SystemCallErrorNumber is EPERM" bash -c "grep -Eqx 'SystemCallErrorNumber=(EPERM|1)' <<< \"\$1\"" _ "$show"
+check "systemctl show: SystemCallFilter is set (@system-service)" bash -c "systemctl show -p SystemCallFilter --value keysgateway | grep -qw read"
+check "process: private /dev (PrivateDevices)" bash -c "nsenter -t $pid -m -- test -c /dev/null && test \"\$(nsenter -t $pid -m -- ls /dev | wc -l)\" -lt \"\$(ls /dev | wc -l)\""
+check "process: other processes are invisible in /proc (ProtectProc=invisible)" nsenter -t "$pid" -m -- runuser -u keysgateway -- sh -c '! test -e /proc/1/status'
 check "process: /usr is read-only (ProtectSystem=strict)" bash -c "! nsenter -t $pid -m -- touch /usr/kgtest-ro 2> /dev/null"
 check "process: /etc is read-only (ProtectSystem=strict)" bash -c "! nsenter -t $pid -m -- touch /etc/kgtest-ro 2> /dev/null"
 check "process: /var/lib/keysgateway is writable (ReadWritePaths)" nsenter -t "$pid" -m -- sh -c 'touch /var/lib/keysgateway/.kgtest && rm /var/lib/keysgateway/.kgtest'
@@ -354,7 +379,10 @@ check "the store files belong to keysgateway" bash -c "test -z \"\$(find /var/li
 # Name resolution under the unit's address-family restriction (glibc getaddrinfo, as used by .NET): it must work with
 # AF_INET AF_INET6 AF_UNIX, and fail with AF_UNIX only (which shows that the restriction is in force).
 sandbox=(-p User=keysgateway -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes
-    -p CapabilityBoundingSet= -p LockPersonality=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes)
+    -p CapabilityBoundingSet= -p LockPersonality=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+    -p PrivateDevices=yes -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes
+    -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p ProtectProc=invisible -p RemoveIPC=yes
+    -p SystemCallArchitectures=native -p SystemCallFilter=@system-service -p SystemCallErrorNumber=EPERM)
 if getent ahosts github.com > /dev/null 2>&1; then
     check "name resolution works under the unit's sandbox (RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX)" \
         systemd-run --quiet --wait --pipe --collect "${sandbox[@]}" -p 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' getent ahosts github.com

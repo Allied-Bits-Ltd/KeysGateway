@@ -35,9 +35,13 @@ internal static class AwsErrors
         {
             return await call(cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new StorageUnavailableException(AwsMessages.CallTimedOut.Filled(service, operation), ex);
+            // No inner exception: SDK exceptions can carry request and response text, and log outputs write inner
+            // exceptions.
+#pragma warning disable MA0054 // The SDK exception can embed the raw request or response; only its classification is kept (see AwsErrors.Unavailable).
+            throw new StorageUnavailableException(AwsMessages.CallTimedOut.Filled(service, operation));
+#pragma warning restore MA0054
         }
     }
 
@@ -108,6 +112,41 @@ internal static class AwsErrors
 
         return code;
     }
+
+    /// <summary>
+    /// Creates the gateway's exception for a service failure. The SDK exception is never attached as an inner exception
+    /// (its message can contain the raw response); what callers need from it is recorded in
+    /// <see cref="Exception.Data"/>, which log outputs do not write: <see cref="ErrorCodeKey"/> (the safe error code)
+    /// and <see cref="AccessDeniedKey"/>.
+    /// </summary>
+    /// <param name="message">The safe message.</param>
+    /// <param name="ex">The service exception.</param>
+    /// <returns>The exception to throw.</returns>
+    public static StorageUnavailableException Unavailable(string message, AmazonServiceException ex)
+    {
+        StorageUnavailableException mapped = new(message);
+        mapped.Data[ErrorCodeKey] = SafeCode(ex);
+        // Only a refusal of a valid identity: invalid or expired credentials are an outage of the credential source,
+        // reported as Degraded (a start-up with expired credentials is not refused).
+        mapped.Data[AccessDeniedKey] = ex.StatusCode == HttpStatusCode.Forbidden || ex.ErrorCode is "AccessDeniedException" or "AccessDenied";
+        return mapped;
+    }
+
+    /// <summary>Gets a value indicating whether a mapped exception came from an access-denied service error.</summary>
+    /// <param name="ex">The mapped exception.</param>
+    /// <returns><see langword="true"/> for access denied and invalid or expired credentials.</returns>
+    public static bool WasAccessDenied(Exception ex) => ex.Data[AccessDeniedKey] is true;
+
+    /// <summary>Gets the safe AWS error code recorded on a mapped exception.</summary>
+    /// <param name="ex">The mapped exception.</param>
+    /// <returns>The code, or <see langword="null"/>.</returns>
+    public static string? ErrorCodeOf(Exception ex) => ex.Data[ErrorCodeKey] as string;
+
+    /// <summary>The <see cref="Exception.Data"/> key of the safe AWS error code.</summary>
+    public const string ErrorCodeKey = "KeysGateway.Aws.ErrorCode"; // fixed text: dictionary key
+
+    /// <summary>The <see cref="Exception.Data"/> key of the access-denied flag.</summary>
+    public const string AccessDeniedKey = "KeysGateway.Aws.AccessDenied"; // fixed text: dictionary key
 
     /// <summary>Returns the milliseconds elapsed since a <see cref="Stopwatch"/> timestamp, for logs.</summary>
     /// <param name="start">The start timestamp.</param>

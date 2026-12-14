@@ -1,11 +1,12 @@
-﻿<#
+<#
 .SYNOPSIS
     Unit tests of setup/Windows/kg-setup.ps1 that need no elevation (Windows PowerShell 5.1 and PowerShell 7).
 .DESCRIPTION
     Command-line quoting (checked against CommandLineToArgvW), the service command line, the folder permission rules
     (applied to a temporary folder with the current user instead of the service account), the folder safety check,
     the 'config init' argument building, the configuration reader (ports, development key variables), the message
-    file format, and the Stop and Purge actions where no service is installed.
+    file format, setup.log through one held handle, the firewall profiles, the service privileges, deletion without
+    following links, and the Stop and Purge actions where no service is installed.
     windows-installer-test.ps1 runs this file with both PowerShell editions.
 .PARAMETER ServerPath
     Optional KeysGateway.Server.exe of a stage; when given, the configuration reader is also tested on a file written
@@ -88,6 +89,18 @@ Check 'service SID of TrustedInstaller computed' ((Get-KgServiceSidFor 'TrustedI
 $shown = (& sc.exe showsid KeysGateway) -join ' '
 Check 'service SID of KeysGateway equals sc.exe showsid' ($shown -match [regex]::Escape((Get-KgServiceSidFor 'KeysGateway'))) $shown
 
+# Service privileges (sc.exe privs): no SeImpersonatePrivilege or other token privilege beyond these two.
+Check 'service privileges: SeChangeNotifyPrivilege and SeCreateGlobalPrivilege only' (($script:ServicePrivileges -join '/') -eq 'SeChangeNotifyPrivilege/SeCreateGlobalPrivilege') ($script:ServicePrivileges -join '/')
+
+# Firewall profiles: Domain and Private by default, Public only when asked for.
+Check 'firewall profiles: Domain and Private by default' ((Get-KgFirewallProfiles $false) -eq 'Domain, Private') (Get-KgFirewallProfiles $false)
+Check 'firewall profiles: Public with -FirewallPublic' ((Get-KgFirewallProfiles $true) -eq 'Domain, Private, Public') (Get-KgFirewallProfiles $true)
+Check 'only Public networks are detected (cloud VM)' ((Test-KgOnlyPublicNetworks @('Public')) -and (Test-KgOnlyPublicNetworks @('Public', 'Public')))
+Check 'a Private or domain network is not only Public' (-not (Test-KgOnlyPublicNetworks @('Public', 'Private')) -and -not (Test-KgOnlyPublicNetworks @('DomainAuthenticated')))
+Check 'no known network is not only Public' (-not (Test-KgOnlyPublicNetworks @()))
+$categories = @(Get-KgNetworkCategories)
+Check 'the network categories of this computer can be read' (@($categories | Where-Object { @('Public', 'Private', 'DomainAuthenticated') -notcontains $_ }).Count -eq 0) ($categories -join ', ')
+
 # Permission rules.
 $sid = 'S-1-5-80-1'
 $config = Get-KgAclSpec 'config' $sid
@@ -166,6 +179,18 @@ try {
     Set-KgDirectoryAcl -Path $newFolder -Rules $rules
     $problems = @(Test-KgDirectoryAcl -Path $newFolder -Rules $rules)
     Check 'a new folder is created with its protected ACL' ((Test-Path -LiteralPath $newFolder) -and $problems.Count -eq 0) ($problems -join '; ')
+    # A folder owned by an account that is not trusted (here: the current user, left out of the trusted owners) is
+    # refused before its ACL is touched, as a folder planted after the planted-folder check would be.
+    $foreign = Join-Path $work 'foreign'
+    New-Item -ItemType Directory -Path $foreign | Out-Null
+    Set-TestOwner $foreign $me
+    $before = (Get-Acl -LiteralPath $foreign).Sddl
+    $message = ''
+    try { Set-KgDirectoryAcl -Path $foreign -Rules $rules -TrustedOwners @('S-1-5-18', 'S-1-5-32-544') } catch { $message = $_.Exception.Message }
+    Check 'a folder owned by an untrusted account is refused and its ACL is left alone' ($message -match 'owned by another account' -and (Get-Acl -LiteralPath $foreign).Sddl -eq $before) $message
+    $message = ''
+    try { Set-KgDirectoryAcl -Path $foreign -Rules $rules } catch { $message = $_.Exception.Message }
+    Check 'a folder of a trusted owner gets the ACL and is read back' ($message -eq '' -and @(Test-KgDirectoryAcl -Path $foreign -Rules $rules).Count -eq 0) $message
 
     $ancestorSpec = @(Get-KgAncestorSpec | ForEach-Object { "$($_.Sid)=$($_.Rights)" })
     Check 'missing parents are created with SYSTEM, Administrators full and Users read' (($ancestorSpec -join ';') -eq 'S-1-5-18=FullControl;S-1-5-32-544=FullControl;S-1-5-32-545=ReadAndExecute')
@@ -237,6 +262,80 @@ try {
     Check 'setup.log is not opened in a folder owned by a non-administrator' ($null -eq $script:LogFile -and -not (Test-Path -LiteralPath (Join-Path $LogDir 'setup.log')))
     $InstallDir, $ConfigDir, $DataDir, $LogDir = $savedDirs
 
+    # setup.log through one held handle (an administrator-owned log folder cannot be made unelevated, so the handle is
+    # opened here as Open-KgLogFile opens it).
+    $heldLog = Join-Path $work 'held-setup.log'
+    $stream = New-Object System.IO.FileStream($heldLog, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try {
+        Check 'setup.log handle: a file of this account is accepted' ($null -eq (Get-KgLogHandleProblem $stream $heldLog)) "$(Get-KgLogHandleProblem $stream $heldLog)"
+        $linkName = Join-Path $work 'held-link'
+        & cmd.exe /c mklink /J $linkName $target | Out-Null
+        Check 'setup.log handle: a name that is a link is refused' ((Get-KgLogHandleProblem $stream $linkName) -match 'link') "$(Get-KgLogHandleProblem $stream $linkName)"
+        & cmd.exe /c rmdir $linkName
+        $script:LogStream = $stream
+        $script:LogFile = $heldLog
+        Write-KgLog 'line written through the held handle'
+        $replaced = $true
+        try { Remove-Item -LiteralPath $heldLog -Force -ErrorAction Stop } catch { $replaced = $false }
+        Check 'setup.log handle: the file cannot be deleted (or replaced) while it is held' (-not $replaced)
+        $renamed = $true
+        try { [System.IO.File]::Move($heldLog, (Join-Path $work 'held-renamed.log')) } catch { $renamed = $false }
+        Check 'setup.log handle: the file cannot be renamed while it is held' (-not $renamed)
+        $readable = [System.IO.File]::Open($heldLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try { $text = (New-Object System.IO.StreamReader($readable)).ReadToEnd() } finally { $readable.Dispose() }
+        Check 'setup.log handle: lines are written and flushed at once' ($text -match 'line written through the held handle') $text
+    }
+    finally { Close-KgLogFile; $stream.Dispose() }
+    Check 'setup.log handle: closed' ($null -eq $script:LogStream -and $null -eq $script:LogFile)
+    Remove-Item -LiteralPath $heldLog -Force
+
+    # Deletion without following links (Purge; Remove-Item -Recurse follows junctions in Windows PowerShell 5.1).
+    $tree = Join-Path $work 'tree'
+    New-Item -ItemType Directory -Path (Join-Path $tree 'a\b') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $tree 'a\b\file.txt') -Value 'x'
+    Set-Content -LiteralPath (Join-Path $tree 'readonly.txt') -Value 'x'
+    Set-ItemProperty -LiteralPath (Join-Path $tree 'readonly.txt') -Name IsReadOnly -Value $true
+    & cmd.exe /c mklink /J (Join-Path $tree 'a\junction') $target | Out-Null
+    $dangling2 = Join-Path $tree 'dangling'
+    $gone2 = Join-Path $work 'gone2'
+    New-Item -ItemType Directory -Path $gone2 | Out-Null
+    & cmd.exe /c mklink /J $dangling2 $gone2 | Out-Null
+    Remove-Item -LiteralPath $gone2 -Force
+    Remove-KgTree $tree
+    Check 'Remove-KgTree deletes the tree (read-only files, links and a dangling junction included)' (-not (Test-Path -LiteralPath $tree) -and $null -eq (Get-KgItemAttributes $tree))
+    Check 'Remove-KgTree does not follow a junction: its target and the files in it are kept' ((Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath (Join-Path $target 'inside.txt')))
+    $linkRoot = Join-Path $work 'link-root'
+    & cmd.exe /c mklink /J $linkRoot $target | Out-Null
+    Remove-KgTree $linkRoot
+    Check 'Remove-KgTree on a junction deletes the junction only' ($null -eq (Get-KgItemAttributes $linkRoot) -and (Test-Path -LiteralPath (Join-Path $target 'inside.txt')))
+
+    # A folder replaced by a junction while the tree is deleted (between its check and its listing, or between the
+    # listing and the deletion of its files): nothing in the junction's target is deleted.
+    $raceTarget = Join-Path $work 'race-target'
+    New-Item -ItemType Directory -Path (Join-Path $raceTarget 'b') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $raceTarget 'x.txt') -Value 'keep'
+    Set-Content -LiteralPath (Join-Path $raceTarget 'b\file.txt') -Value 'keep'
+    foreach ($swapAt in 'a', 'a\b') {
+        $race = Join-Path $work 'race'
+        New-Item -ItemType Directory -Path (Join-Path $race 'a\b') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $race 'a\x.txt') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $race 'a\b\file.txt') -Value 'x'
+        $moved = Join-Path $work ('race-moved-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        $state = @{ Swapped = $false }
+        $swap = {
+            param([string] $Folder)
+            if ($state.Swapped -or $Folder -ne (Join-Path $race $swapAt)) { return }
+            $state.Swapped = $true
+            [System.IO.Directory]::Move((Join-Path $race 'a'), $moved)
+            & cmd.exe /c mklink /J (Join-Path $race 'a') $raceTarget | Out-Null
+        }.GetNewClosure()
+        $failure = try { Remove-KgTree $race -OnListed $swap; '' } catch { $_.Exception.Message }
+        Check "Remove-KgTree: a folder swapped for a junction after listing $swapAt is not followed" ($failure -eq '' -and $state.Swapped -and
+            (Test-Path -LiteralPath (Join-Path $raceTarget 'x.txt')) -and (Test-Path -LiteralPath (Join-Path $raceTarget 'b\file.txt'))) $failure
+        Check "Remove-KgTree: the swapped-in junction is deleted itself (listing $swapAt)" ($null -eq (Get-KgItemAttributes $race))
+        if (Test-Path -LiteralPath $moved) { Remove-KgTree $moved }
+    }
+
     # Data folder of a fresh installation.
     $dataTest = Join-Path $work 'datatest'
     Check 'data folder: missing is usable' (Test-KgDataDirectoryUsable $dataTest)
@@ -280,6 +379,41 @@ try {
     Check 'Prepare -Fresh: the files of the refused folder are kept' (Test-Path -LiteralPath (Join-Path $InstallDir 'tool.dll'))
     $InstallDir, $ConfigDir, $DataDir, $LogDir = $savedDirs
     $script:Messages.Clear()
+
+    # Purge first ends every process of the service account; the processes of an account are found by its SID.
+    $selfSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $ownIds = @(Get-KgAccountProcessIds $selfSid)
+    Check 'processes of an account: this process is listed under its own user' ($ownIds -contains $PID) ($ownIds -join ',')
+    Check 'processes of an account: none for the service account of a service that does not exist' (@(Get-KgAccountProcessIds (Get-KgServiceSidFor 'KgNoSuchService')).Count -eq 0)
+    $child = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\ping.exe') -ArgumentList '-n', '60', '127.0.0.1' -WindowStyle Hidden -PassThru
+    $listChild = { param([string] $AccountSid) if ($AccountSid -eq $selfSid -and (Get-Process -Id $child.Id -ErrorAction SilentlyContinue)) { $child.Id } }
+    Check 'processes of an account: the test process is listed' (@(Get-KgAccountProcessIds $selfSid) -contains $child.Id)
+    $ended = Stop-KgAccountProcesses $selfSid -List $listChild
+    Check 'processes of an account: they are ended' ($ended -and $child.WaitForExit(5000)) "returned $ended"
+    $ended = Stop-KgAccountProcesses $selfSid -Rounds 2 -List { param([string] $AccountSid) 4 }
+    Check 'processes of an account: a process that cannot be ended is reported' (-not $ended)
+    if (-not (Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue)) {
+        $savedDirs = $ConfigDir, $LogDir
+        $ConfigDir = Join-Path $work 'purge\config'
+        $LogDir = Join-Path $work 'purge\logs'
+        New-Item -ItemType Directory -Path $ConfigDir, $LogDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $ConfigDir 'appsettings.json') -Value '{}'
+        # A process of the service account that cannot be ended (stands in for Stop-KgAccountProcesses).
+        $realStop = ${function:Stop-KgAccountProcesses}
+        function Stop-KgAccountProcesses { param([string] $Sid) return $false }
+        $script:Messages.Clear()
+        $code = Invoke-KgPurge
+        Check 'Purge: nothing is deleted while a process of the service account runs' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $ConfigDir 'appsettings.json')) -and
+            ($script:Messages -contains "PurgeBusy|$ConfigDir") -and ($script:Messages -contains "PurgeBusy|$LogDir")) ($script:Messages -join '; ')
+        Set-Item -Path Function:\Stop-KgAccountProcesses -Value $realStop
+        $script:Messages.Clear()
+        $code = Invoke-KgPurge
+        Check 'Purge: without such processes the folders are deleted' ($code -eq 0 -and -not (Test-Path -LiteralPath $ConfigDir) -and -not (Test-Path -LiteralPath $LogDir) -and
+            ($script:Messages -contains "Purged|$ConfigDir")) ($script:Messages -join '; ')
+        $ConfigDir, $LogDir = $savedDirs
+        $script:Messages.Clear()
+    }
+    else { Write-Host '  skip Purge with the real helper (a KeysGateway service is installed)' }
 
     # Development key names only (never values) from the service's Environment value; no service, no names.
     [string[]] $names = Get-KgServiceDevelopmentKeyNames @('KEYSGATEWAY_DEVELOPMENT_KEY')
@@ -380,6 +514,11 @@ try {
         # The folder is owned by the current user, not an administrator: setup.log must not be written there.
         Check 'setup.log is not written into a log folder owned by a non-administrator' (-not (Test-Path -LiteralPath (Join-Path $logDir 'setup.log')))
         Check 'the init arguments file is deleted' (-not (Test-Path -LiteralPath $argsFile))
+        # A message file planted under the expected name is neither overwritten nor used.
+        $plantedMessage = Join-Path $work 'planted.txt'
+        Set-Content -LiteralPath $plantedMessage -Value 'planted'
+        & $engine -NoProfile -ExecutionPolicy Bypass -File $helper -Action Stop -LogDir $logDir -MessageFile $plantedMessage | Out-Null
+        Check 'a planted message file is not overwritten' (([System.IO.File]::ReadAllText($plantedMessage)).Trim() -eq 'planted')
     }
     else {
         Write-Host '  skip Stop action test: a KeysGateway service is installed'

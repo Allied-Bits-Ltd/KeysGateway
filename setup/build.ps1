@@ -24,6 +24,23 @@
     reports UNSIGNED). A configured command that fails always fails the build; use -SkipSigning to build unsigned.
     Applies to the Windows binaries (KEYSGATEWAY_SIGN_PE_CMD) and, with -Packages linux, to the Linux packages and
     SHA256SUMS (KEYSGATEWAY_SIGN_LINUX_CMD).
+    A build that signs (with this switch, or whenever a signing command is configured and -SkipSigning is not given)
+    refuses to start unless:
+      - no PATH folder can be written by accounts other than SYSTEM, Administrators, TrustedInstaller and the current
+        user, and the signing commands and every program the build runs (dotnet, git, docker, ssh, scp, pwsh, bsdtar)
+        cannot be changed by them, nor (with Linux packages built in a container) the folders the Docker CLI loads its
+        plug-ins from and its configuration; the programs are then run by their full paths;
+      - nobody else can change the checkout, the artifacts folder or the NuGet packages folder (NUGET_PACKAGES, set to
+        the default folder when it is not set, so that no NuGet.Config can move it), nor create files in a folder above
+        the checkout or the artifacts folder, and no folder above the checkout holds a file that MSBuild, NuGet or the
+        dotnet host read; this is checked again right before each signing step;
+      - the checkout is clean, has no files marked skip-worktree or assume-unchanged, holds no ignored files that the
+        build could read (every bin and obj folder under src/ and tests/ is deleted first), HEAD carries the tag
+        v<Version>, and the tag v<Version> on the remote origin points at HEAD too. -SkipPublish is refused, because
+        the publish output would not come from this checkout.
+    -VersionOverride is refused in such a build.
+    KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING=1 lifts the checkout checks for a test of the signing set-up; it is refused
+    together with -RequireSigning, so a release build always has them.
 .PARAMETER SkipSigning
     Do not sign (for local builds when the signing command is configured but unusable, for example without the token).
 .PARAMETER LinuxBuild
@@ -35,7 +52,7 @@
     The Docker context to use for container builds. Passed to the Linux packager.
 .PARAMETER VersionOverride
     TEST ONLY: builds with this version instead of the one in Directory.Build.props, to produce an "older" or "newer"
-    build for upgrade tests. Release builds never use it.
+    build for upgrade tests. Refused in a build that signs (add -SkipSigning).
 .PARAMETER ArtifactsDir
     The output directory. Default: <repository>/artifacts.
 .PARAMETER InnoSetupPath
@@ -62,7 +79,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $transcript = $false
+$savedSigningBuild = $env:KEYSGATEWAY_SIGNING_BUILD
+$savedNuGetPackages = $env:NUGET_PACKAGES
 try {
+    # A release build always has the checkout checks; the bypass is only for a test-signed build (checked before
+    # anything else, so that nothing runs with it).
+    if ($RequireSigning -and $env:KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING) {
+        throw 'KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING is refused with -RequireSigning: a release build is made from a clean checkout of its published tag. Unset the variable, or leave out -RequireSigning for a test-signed build.'
+    }
     Import-Module (Join-Path $PSScriptRoot 'Common' 'KgBuild.psm1') -Force
     $repo = Get-KgRepoRoot
     if (-not $ArtifactsDir) { $ArtifactsDir = Join-Path $repo 'artifacts' }
@@ -121,8 +145,69 @@ try {
     if ($RequireSigning -and $env:KEYSGATEWAY_SIGN_LINUX_KEY) {
         throw 'KEYSGATEWAY_SIGN_LINUX_KEY is for tests with a throwaway key only and is refused with -RequireSigning; unset it.'
     }
-
+    # Signing happens with -RequireSigning, and also without it whenever a signing command is configured.
+    $willSign = -not $SkipSigning -and ($RequireSigning -or $env:KEYSGATEWAY_SIGN_PE_CMD -or $env:KEYSGATEWAY_SIGN_LINUX_CMD -or
+        ($IsWindows -and (Test-Path -LiteralPath 'C:\Tools\sign_pe.cmd' -PathType Leaf)))
     if ($LinuxBuild -notin 'container', 'remote') { throw "Unknown -LinuxBuild '$LinuxBuild'. Use container or remote." }
+    # A signed build carries the version of Directory.Build.props at its tag; another version is for unsigned test builds.
+    if ($willSign -and $VersionOverride) {
+        throw '-VersionOverride is refused in a build that signs: a signed build has the version in Directory.Build.props. Leave it out, or add -SkipSigning for a test build.'
+    }
+    if ($willSign) {
+        # The signing key is available while the build runs: nothing it runs may be replaceable by another local
+        # account. From here on every program run by name is resolved to a full path and checked (Resolve-KgTool),
+        # here and in the packagers and sign.ps1, which inherit the variable.
+        $env:KEYSGATEWAY_SIGNING_BUILD = '1'
+        # The packages are compiled from the NuGet packages folder. NUGET_PACKAGES takes precedence over the
+        # globalPackagesFolder of every NuGet.Config, so a NuGet.Config elsewhere cannot point the restore at another
+        # folder; it is the default folder in the build account's profile unless the variable is already set.
+        if (-not $env:NUGET_PACKAGES) { $env:NUGET_PACKAGES = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.nuget' 'packages' }
+        $buildFolders = @($repo, $ArtifactsDir, $env:NUGET_PACKAGES)
+        $problems = [System.Collections.Generic.List[string]]::new()
+        $checks = [System.Collections.Generic.List[scriptblock]]::new()
+        $checks.Add({ Assert-KgSafePath })
+        # Any account that can change the checkout or the artifacts folder could replace a staged file between staging
+        # and signing, and it would be signed; one that can add a file to a folder above the checkout could add a
+        # Directory.Build.targets or a NuGet.Config that the build reads. Checked again before each signing step.
+        $checks.Add({ Assert-KgSigningInputs -Folders $buildFolders })
+        $checks.Add({ [void] (Resolve-KgTool -Name 'dotnet') })
+        $checks.Add({ [void] (Resolve-KgTool -Name 'git' -Optional) })
+        if (@($rids | Where-Object { $_ -like 'win-*' }).Count -gt 0) {
+            $checks.Add({ $pe = Get-KgPeSigningCommand; if ($pe) { Assert-KgTrustedTool -Path $pe -What 'The signing command (KEYSGATEWAY_SIGN_PE_CMD)' } })
+        }
+        if ($kinds.Contains('windows')) { $checks.Add({ [void] (Resolve-KgTool -Name 'pwsh') }) }
+        if ($kinds.Contains('linux')) {
+            $checks.Add({ [void] (Get-KgLinuxSigningCommand) })
+            if ($LinuxBuild -eq 'container') {
+                $checks.Add({ [void] (Resolve-KgTool -Name $(if ($env:KEYSGATEWAY_DOCKER) { [System.IO.Path]::GetFullPath($env:KEYSGATEWAY_DOCKER) } else { 'docker' }) -Optional) })
+                # Every docker command loads CLI plug-ins (docker build runs docker-buildx) from folders outside PATH.
+                $checks.Add({ Assert-KgSafeDockerPlugins })
+            }
+            else {
+                $checks.Add({ [void] (Resolve-KgTool -Name $(if ($env:KEYSGATEWAY_SSH) { $env:KEYSGATEWAY_SSH } else { 'ssh' }) -Optional) })
+                $checks.Add({ [void] (Resolve-KgTool -Name 'scp' -Optional) })
+            }
+        }
+        foreach ($check in $checks) {
+            try { & $check } catch { $problems.Add($_.Exception.Message) }
+        }
+        if ($problems.Count -gt 0) {
+            throw "This build would sign, and other local accounts could change what it runs:`n$($problems -join "`n")`nFix these, or use -SkipSigning for an unsigned build."
+        }
+        # A signed build is made from a clean checkout of its published tag, so that it can be rebuilt and checked.
+        if ($env:KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING) {
+            Write-Host 'KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING is set: the checkout is not checked (a test-signed build, never a release).'
+        }
+        else {
+            if ($SkipPublish) { throw '-SkipPublish is refused in a build that signs: the publish output must come from this checkout. Leave it out, or use -SkipSigning.' }
+            try {
+                Clear-KgBuildOutputs
+                Assert-KgReleaseCheckout -Version (Get-KgVersion)
+            }
+            catch { throw "$($_.Exception.Message) Use -SkipSigning for an unsigned build of this checkout." }
+        }
+    }
+
     if ($DockerContext -and $DockerContext -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
         throw "'$DockerContext' is not a valid Docker context name."
     }
@@ -168,6 +253,17 @@ try {
         $version = Get-KgVersion
     }
 
+    # Right before each signing step the folders are checked again: a file added above the checkout while the build
+    # ran (a publish takes minutes) would have been read by the build. The checkout's own Directory.Build.targets and
+    # Directory.Build.rsp and -noAutoResponse already keep MSBuild from reading such files; a NuGet.Config cannot be
+    # kept out that way.
+    $recheck = {
+        param([string] $Step)
+        if (-not $willSign) { return }
+        try { Assert-KgSigningInputs -Folders $buildFolders }
+        catch { throw "Before $Step`: $($_.Exception.Message)" }
+    }
+
     $windowsPackager = Join-Path $PSScriptRoot 'Windows' 'make-setup-windows.ps1'
     $linuxPackager = Join-Path $PSScriptRoot 'Linux' 'make-packages-linux.ps1'
     if ($kinds.Contains('windows')) {
@@ -207,6 +303,7 @@ try {
             $toSign = @(Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Name -like 'KeysGateway*.dll' -or $_.Name -eq 'KeysGateway.Server.exe' } |
                     ForEach-Object { $_.FullName })
             if ($toSign.Count -eq 0) { throw "No KeysGateway binaries to sign were found in the stage of $rid." }
+            & $recheck "signing the binaries of $rid"
             $signArguments = @{ Files = $toSign }
             if ($RequireSigning) { $signArguments['Require'] = $true }
             $global:LASTEXITCODE = 0
@@ -230,6 +327,7 @@ try {
     }
     # The platform packagers take the stage directories; they are called only when they exist (see the README).
     if ($kinds.Contains('windows')) {
+        & $recheck 'the Windows installers'
         $global:LASTEXITCODE = 0
         & $windowsPackager -StageRoot $stageRoot -Rids $windowsRids -Version $version -PackagesDir $packagesDir -ArtifactsDir $ArtifactsDir -InnoSetupPath $iscc
         if ($LASTEXITCODE -ne 0) { throw "The Windows packager failed (exit code $LASTEXITCODE)." }
@@ -240,6 +338,7 @@ try {
         if ($DockerContext) { $linuxArguments['DockerContext'] = $DockerContext }
         if ($RequireSigning) { $linuxArguments['RequireSigning'] = $true }
         if ($SkipSigning) { $linuxArguments['SkipSigning'] = $true }
+        & $recheck 'the Linux packages'
         $global:LASTEXITCODE = 0
         & $linuxPackager @linuxArguments
         if ($LASTEXITCODE -ne 0) { throw "The Linux packager failed (exit code $LASTEXITCODE)." }
@@ -257,6 +356,7 @@ try {
         $checksumArguments = @{ Rids = $linuxRids; PackagesDir = $packagesDir; ArtifactsDir = $ArtifactsDir; LinuxBuild = $LinuxBuild; SignChecksums = $true }
         if ($hosts.Count -gt 0) { $checksumArguments['LinuxBuildHosts'] = $hosts }
         if ($DockerContext) { $checksumArguments['DockerContext'] = $DockerContext }
+        & $recheck 'signing SHA256SUMS'
         $global:LASTEXITCODE = 0
         & $linuxPackager @checksumArguments
         if ($LASTEXITCODE -ne 0) { throw "Signing SHA256SUMS failed (exit code $LASTEXITCODE)." }
@@ -273,7 +373,11 @@ try {
 catch {
     Write-Host "BUILD FAILED: $($_.Exception.Message)"
     if ($transcript) { Stop-Transcript | Out-Null }
+    $env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
+    $env:NUGET_PACKAGES = $savedNuGetPackages
     exit 1
 }
 if ($transcript) { Stop-Transcript | Out-Null }
+$env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
+$env:NUGET_PACKAGES = $savedNuGetPackages
 exit 0

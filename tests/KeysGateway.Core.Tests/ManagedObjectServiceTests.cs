@@ -3,6 +3,9 @@ using System.Text;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Security;
 using KeysGateway.Storage;
+using KeysGateway.TestUtilities;
+
+using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Core.Tests;
 
@@ -229,7 +232,7 @@ public sealed class ManagedObjectServiceTests
         f.Clock.Advance(f.Options.ProvisionalTimeout + TimeSpan.FromSeconds(1));
         Assert.Equal(1, await f.Service.ReconcileAsync(f.Namespace, Ct));
         ManagedObject reused = await f.Service.RegisterAsync(f.Client, ServiceFixture.AesKey("crash"), Ct);
-        Assert.Equal([2], reused.NameGenerations);
+        Assert.Equal([1], reused.NameGenerations); // the abandoned registration's generation is taken over
         Assert.Single((await f.Service.LocateAsync(f.Client, new LocateQuery { Name = "crash" }, Ct)).Ids);
     }
 
@@ -243,7 +246,89 @@ public sealed class ManagedObjectServiceTests
         await Assert.ThrowsAsync<StorageUnavailableException>(() => crashing.RegisterAsync(f.Client, ServiceFixture.AesKey("again"), Ct));
         f.Clock.Advance(f.Options.ProvisionalTimeout);
         ManagedObject created = await f.Service.RegisterAsync(f.Client, ServiceFixture.AesKey("again"), Ct);
-        Assert.Equal([2], created.NameGenerations);
+        Assert.Equal([1], created.NameGenerations); // abandoned, then its generation taken over
+    }
+
+    [Fact]
+    public async Task A_registration_abandoned_while_it_stores_material_purges_that_material()
+    {
+        // The slow registration stores its material after another registration took
+        // over its name (and marked it abandoned); its commit then fails, and the orphaned record must not stay behind.
+        using ServiceFixture f = new();
+        MaterialRecordId? slowRecord = null;
+        ManagedObject? winner = null;
+        HookedMaterialStore hooked = new(f.Material, async (id, ct) =>
+        {
+            slowRecord = id;
+            f.Clock.Advance(f.Options.ProvisionalTimeout + TimeSpan.FromSeconds(1));
+            winner = await f.Service.RegisterAsync(f.Client, ServiceFixture.AesKey("contested", 0x22), ct);
+        });
+        NamespaceRegistry registry = new([new GatewayNamespace(f.Namespace, f.Metadata, hooked, f.Protector, f.Options)]);
+        using ManagedObjectService slow = new(registry, f.Clock, Microsoft.Extensions.Logging.Abstractions.NullLogger<ManagedObjectService>.Instance);
+
+        GatewayException ex = await Assert.ThrowsAsync<GatewayException>(() => slow.RegisterAsync(f.Client, ServiceFixture.AesKey("contested", 0x11), Ct));
+        Assert.Equal(GatewayError.Conflict, ex.Error);
+        Assert.NotNull(winner);
+        Assert.NotNull(slowRecord);
+        Assert.Null(await f.Material.GetAsync(new MaterialPartition(f.Namespace), slowRecord.Value, Ct));
+        using ManagedObjectWithMaterial got = await f.Service.GetAsync(f.Client, winner.Uid, Ct);
+        Assert.Equal(0x22, got.Material.Span[0]);
+    }
+
+    [Fact]
+    public async Task A_purge_that_fails_after_abandoning_is_logged_and_does_not_stop_the_reconciler()
+    {
+        using ServiceFixture f = new();
+        using CollectingLoggerFactory logs = new();
+        FailingMaterialStore failing = new(f.Material, failDeletion: true);
+        NamespaceRegistry registry = new([new GatewayNamespace(f.Namespace, f.Metadata, failing, f.Protector, f.Options)]);
+        using ManagedObjectService service = new(registry, f.Clock, logs.CreateLogger<ManagedObjectService>());
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => service.RegisterAsync(f.Client, ServiceFixture.AesKey("x"), Ct));
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => service.RegisterAsync(f.Client, ServiceFixture.AesKey("y"), Ct));
+
+        f.Clock.Advance(f.Options.ProvisionalTimeout + TimeSpan.FromSeconds(1));
+        Assert.Equal(2, await service.ReconcileAsync(f.Namespace, Ct));
+        Assert.Equal(2, logs.Entries.Count(e => e is { EventId: 1007, Level: LogLevel.Warning } && e.Message.Contains("StorageUnavailableException", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Abandoned_material_keeps_a_recovery_window_even_when_the_policy_asks_for_none(int recoveryDays)
+    {
+        // DestroyPolicy.Purge has BackendRecoveryDays 0, and 0 is accepted: a window of 0 days is an immediate purge in
+        // the SQLite store, which a rolled-back Provisional document could trigger for a committed key.
+        DestroyPolicy policy = recoveryDays == 0 ? DestroyPolicy.Purge : DestroyPolicy.Grace(30) with { BackendRecoveryDays = recoveryDays };
+        using ServiceFixture f = new(new NamespaceOptions { DestroyPolicy = policy });
+        RefusingMaterialStore store = new(f.Material, refusal: null);
+        NamespaceRegistry registry = new([new GatewayNamespace(f.Namespace, f.Metadata, store, f.Protector, f.Options)]);
+        using ManagedObjectService service = new(registry, f.Clock, Microsoft.Extensions.Logging.Abstractions.NullLogger<ManagedObjectService>.Instance);
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => service.RegisterAsync(f.Client, ServiceFixture.AesKey("x"), Ct));
+
+        f.Clock.Advance(f.Options.ProvisionalTimeout + TimeSpan.FromSeconds(1));
+        Assert.Equal(1, await service.ReconcileAsync(f.Namespace, Ct));
+        DeletionMode mode = Assert.Single(store.Deletions);
+        Assert.Equal(DeletionKind.Window, mode.Kind);
+        Assert.Equal(7, mode.WindowDays);
+    }
+
+    [Fact]
+    public async Task A_refused_deletion_of_abandoned_material_is_logged_as_refused_not_as_gone()
+    {
+        using ServiceFixture f = new();
+        using CollectingLoggerFactory logs = new();
+        RefusingMaterialStore store = new(f.Material, new StorageConflictException("The store refused the deletion (ReplicaExists).", StorageConflictReason.Refused));
+        NamespaceRegistry registry = new([new GatewayNamespace(f.Namespace, f.Metadata, store, f.Protector, f.Options)]);
+        using ManagedObjectService service = new(registry, f.Clock, logs.CreateLogger<ManagedObjectService>());
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => service.RegisterAsync(f.Client, ServiceFixture.AesKey("x"), Ct));
+
+        f.Clock.Advance(f.Options.ProvisionalTimeout + TimeSpan.FromSeconds(1));
+        Assert.Equal(1, await service.ReconcileAsync(f.Namespace, Ct));
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == 1390);
+        Assert.Equal(LogLevel.Warning, refused.Level);
+        Assert.Contains("ReplicaExists", refused.Message, StringComparison.Ordinal);
+        Assert.Contains(f.Namespace.Value, refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 1041); // not "already gone"
     }
 
     [Theory]
@@ -287,7 +372,62 @@ public sealed class ManagedObjectServiceTests
         }
     }
 
-    private sealed class FailingMaterialStore(IMaterialStore inner) : IMaterialStore
+    // Runs a hook before the first PutAsync reaches the inner store.
+    private sealed class HookedMaterialStore(IMaterialStore inner, Func<MaterialRecordId, CancellationToken, Task> beforeFirstPut) : IMaterialStore
+    {
+        private int calls;
+
+        public MaterialStoreCapabilities Capabilities => inner.Capabilities;
+
+        public async Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                await beforeFirstPut(id, cancellationToken);
+            }
+
+            await inner.PutAsync(partition, id, record, cancellationToken);
+        }
+
+        public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.GetAsync(partition, id, cancellationToken);
+
+        public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+            => inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+
+        public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.MarkDestroyedAsync(partition, id, cancellationToken);
+
+        public IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, CancellationToken cancellationToken) => inner.ListAsync(partition, cancellationToken);
+    }
+
+    // Fails every write (so registrations stay Provisional), records the deletion modes it is asked for and, if given,
+    // refuses deletions the way a backend does when the record stays (protected, replicated).
+    private sealed class RefusingMaterialStore(IMaterialStore inner, StorageConflictException? refusal) : IMaterialStore
+    {
+        public List<DeletionMode> Deletions { get; } = [];
+
+        public MaterialStoreCapabilities Capabilities => inner.Capabilities;
+
+        public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
+            => throw new StorageUnavailableException("Simulated outage.");
+
+        public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.GetAsync(partition, id, cancellationToken);
+
+        public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
+        {
+            Deletions.Add(mode);
+            return refusal is null ? Task.FromResult<DateTimeOffset?>(null) : throw refusal;
+        }
+
+        public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public Task MarkDestroyedAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.MarkDestroyedAsync(partition, id, cancellationToken);
+
+        public IAsyncEnumerable<MaterialRecordInfo> ListAsync(MaterialPartition partition, CancellationToken cancellationToken) => inner.ListAsync(partition, cancellationToken);
+    }
+
+    private sealed class FailingMaterialStore(IMaterialStore inner, bool failDeletion = false) : IMaterialStore
     {
         public MaterialStoreCapabilities Capabilities => inner.Capabilities;
 
@@ -297,7 +437,7 @@ public sealed class ManagedObjectServiceTests
         public Task<ProtectedRecord?> GetAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.GetAsync(partition, id, cancellationToken);
 
         public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
-            => inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+            => failDeletion ? throw new StorageUnavailableException("Simulated outage.") : inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
 
         public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken) => inner.CancelDeletionAsync(partition, id, cancellationToken);
 

@@ -372,13 +372,19 @@ public sealed class VaultClientInteropTests
             options.Mounts.Add(new KvMount("secret", ns, KvWritePolicy.Versioned));
             options.Mounts.Add(new KvMount("tde", ns, KvWritePolicy.WriteOnce));
             options.TransitMounts.Add(new TransitMount("transit", ns));
-            options.Tokens.Add(new VaultTokenEntry
+            VaultTokenEntry admin = new()
             {
                 Name = "interop-admin",
                 TokenHash = VaultTokens.Hash(Pepper, AdminToken),
                 Namespace = ns,
                 Permissions = GatewayPermissions.DatabaseClient | GatewayPermissions.TransitClient | GatewayPermissions.Lifecycle | GatewayPermissions.ModifyAttributes | GatewayPermissions.Destroy,
-            });
+            };
+            foreach (string mount in (string[])["secret", "tde", "transit"])
+            {
+                admin.Mounts.Add(mount); // a Transit mount is reached only when the token names it
+            }
+
+            options.Tokens.Add(admin);
             VaultTokenEntry scoped = new() { Name = "interop-scoped", TokenHash = VaultTokens.Hash(Pepper, ScopedToken), Namespace = ns };
             scoped.Mounts.Add("tde");
             options.Tokens.Add(scoped);

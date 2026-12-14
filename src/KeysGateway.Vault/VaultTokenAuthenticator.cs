@@ -119,15 +119,15 @@ public sealed class VaultTokenAuthenticator
     }
 
     /// <summary>
-    /// Returns the Transit mounts a token may use. A token's mount list names mounts of either type; an empty list
-    /// covers every mount of the token's namespace, of both types.
+    /// Returns the Transit mounts a token may use: those its mount list names. An empty list covers the KV mounts of the
+    /// token's namespace only, so that a token made for KV (a pg_tde token with its default permissions can create
+    /// objects) cannot create Transit keys, each with a KMS wrap and a material record, or rotate them.
     /// </summary>
     /// <param name="entry">The token entry.</param>
     /// <returns>The mounts.</returns>
     public IEnumerable<TransitMount> TransitMountsFor(VaultTokenEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        return options.TransitMounts.Where(m => m.Namespace == entry.Namespace
-            && (entry.Mounts.Count == 0 || entry.Mounts.Contains(m.Path, StringComparer.Ordinal)));
+        return options.TransitMounts.Where(m => m.Namespace == entry.Namespace && entry.Mounts.Contains(m.Path, StringComparer.Ordinal));
     }
 }

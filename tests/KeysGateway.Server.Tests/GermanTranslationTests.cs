@@ -162,7 +162,7 @@ public sealed class GermanTranslationTests
             int code = await AdminCommands.RunAsync(["check"], new GatewayConfiguration(), _ => null, output, error, loggers, TestContext.Current.CancellationToken);
 
             CollectingLoggerFactory.LogEntry started = Assert.Single(loggers.Entries, e => e.EventId == 5380);
-            Assert.Equal(LogLevel.Debug, started.Level);
+            Assert.Equal(LogLevel.Information, started.Level);
             Assert.Equal("Admin-Befehl check mit den Optionen - gestartet", started.Message);
             CollectingLoggerFactory.LogEntry completed = Assert.Single(loggers.Entries, e => e.EventId == 5381);
             Assert.StartsWith($"Admin-Befehl check in ", completed.Message, StringComparison.Ordinal);

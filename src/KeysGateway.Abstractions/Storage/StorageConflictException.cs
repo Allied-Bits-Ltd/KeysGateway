@@ -27,4 +27,16 @@ public sealed class StorageConflictException : Exception
         : base(message, innerException)
     {
     }
+
+    /// <summary>Initializes a new instance of the <see cref="StorageConflictException"/> class with a reason.</summary>
+    /// <param name="message">The message.</param>
+    /// <param name="reason">Why the operation was refused.</param>
+    public StorageConflictException(string message, StorageConflictReason reason)
+        : base(message)
+    {
+        Reason = reason;
+    }
+
+    /// <summary>Gets why the operation was refused.</summary>
+    public StorageConflictReason Reason { get; }
 }

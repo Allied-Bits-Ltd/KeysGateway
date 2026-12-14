@@ -40,6 +40,9 @@ public sealed class KmipOperationContext
     /// <summary>Gets or sets the ID Placeholder: the Unique Identifier produced by the previous batch item.</summary>
     public string? IdPlaceholder { get; set; }
 
+    /// <summary>Gets or sets the number of Locate operations without a Name filter in this request so far.</summary>
+    internal int IndexLocates { get; set; }
+
     /// <summary>
     /// Returns the Unique Identifier of a request payload, or the ID Placeholder if the payload omits it.
     /// </summary>

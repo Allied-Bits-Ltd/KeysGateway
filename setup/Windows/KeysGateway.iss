@@ -2,7 +2,7 @@
 ; Compiled by setup/Windows/make-setup-windows.ps1, which defines the values below; see setup/README.md.
 ; All user-visible texts are in setup/Localization/SetupMessages*.arb (Win* and Common* keys).
 ; Service, permission and configuration steps are in kg-setup.ps1 (Windows PowerShell 5.1), installed to {app}\setup;
-; setup and the uninstaller always run a copy of it from their own temporary folder.
+; setup runs a copy of it from its own temporary folder, the uninstaller the installed one.
 
 #ifndef AppVersion
   #error Define AppVersion, NumericVersion, InnoArch, StageDir, OutputDir, OutputBaseFilename, LicenseDir, LanguagesFile, GuideUrl and RepositoryUrl (make-setup-windows.ps1 does).
@@ -377,7 +377,11 @@ var
   I: Integer;
 begin
   SetArrayLength(HelperMessages, 0);
-  MessageFile := AddBackslash(GetTempDir) + 'kg-setup-' + Action + '-' + GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) + '.txt';
+  { In Setup's (or Uninstall's) own temporary folder, which other accounts cannot write to: a name in the shared
+    temporary folder could be created first by another account, and its contents shown as the helper's results. }
+  MessageFile := AddBackslash(ExpandConstant('{tmp}')) + 'kg-setup-' + Action + '-' + GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) + '.txt';
+  if FileExists(MessageFile) then
+    DeleteFile(MessageFile);
   PowerShell := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe');
   Command := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + Q(Script) + ' -Action ' + Action +
     ' -InstallDir ' + Q(ExpandConstant('{app}')) + ' -ConfigDir ' + Q(ConfigDir) + ' -LogDir ' + Q(LogDir) +
@@ -648,6 +652,13 @@ begin
   UpdateEndpointControls(nil);
 end;
 
+{ The firewall rule also covers the Public network profile: /FIREWALLPUBLIC, or kept from the installation that is
+  updated. By default it covers the Domain and Private profiles only. }
+function FirewallPublic: Boolean;
+begin
+  Result := HasSwitch('/FIREWALLPUBLIC') or (IsUpdate and (GetPreviousData('FirewallPublic', '0') = '1'));
+end;
+
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 var
   Firewall: String;
@@ -661,6 +672,10 @@ begin
   else
     Firewall := '0';
   SetPreviousData(PreviousDataKey, 'Firewall', Firewall);
+  if FirewallPublic then
+    SetPreviousData(PreviousDataKey, 'FirewallPublic', '1')
+  else
+    SetPreviousData(PreviousDataKey, 'FirewallPublic', '0');
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -1024,7 +1039,11 @@ begin
   else
     Firewall := FirewallCheck.Checked;
   if Firewall then
+  begin
     Params := Params + ' -Firewall';
+    if FirewallPublic then
+      Params := Params + ' -FirewallPublic';
+  end;
 
   WizardForm.StatusLabel.Caption := CustomMessage('WinConfiguring');
   // The copy in the temporary folder (extracted by PrepareToInstall) runs, not the one in the installation folder.
@@ -1059,6 +1078,9 @@ begin
       ResultText := Msg('WinHelperServiceStartFailed', [SetupLogFile]);
     end;
   end;
+  // Only Public networks are connected (typical of cloud VMs): the firewall rule for Domain and Private applies to none.
+  if HasHelperMessage('FirewallPublicNetwork') then
+    ResultText := ResultText + #13#10#13#10 + HelperMessageText('FirewallPublicNetwork');
   Log(ResultText);
 end;
 
@@ -1121,10 +1143,13 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    // A copy in the administrator's temporary folder runs, not the file in the installation folder.
+    // The installed helper runs where it is: the installation folder can be changed only by SYSTEM and administrators
+    // (the same trust as the server it installed), and its files are deleted only after this step. No copy is made in
+    // a temporary folder, which other accounts may be able to write to (C:\Windows\Temp when the uninstaller runs as
+    // SYSTEM on older Windows versions).
     Installed := ExpandConstant('{app}\setup\kg-setup.ps1');
-    Helper := AddBackslash(GetTempDir) + 'kg-setup-' + GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) + '.ps1';
-    if not (FileExists(Installed) and CopyFile(Installed, Helper, False)) then
+    Helper := Installed;
+    if not FileExists(Installed) then
       Helper := '';
     if Helper <> '' then
     begin
@@ -1143,8 +1168,6 @@ begin
       RunHelper(Helper, 'Purge', ' -DataDir ' + Q(UninstallDataDir))
     else
       Log('The configuration and the logs are kept.');
-    if Helper <> '' then
-      DeleteFile(Helper);
   end
   else if CurUninstallStep = usPostUninstall then
   begin

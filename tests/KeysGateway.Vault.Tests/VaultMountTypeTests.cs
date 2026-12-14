@@ -134,8 +134,17 @@ public sealed class VaultMountTypeTests
             mounts(options, a, b);
             string tokenA = VaultTokens.Create();
             string tokenB = VaultTokens.Create();
-            options.Tokens.Add(new VaultTokenEntry { Name = "a", TokenHash = VaultTokens.Hash(Pepper, tokenA), Namespace = a, Permissions = FullPermissions });
-            options.Tokens.Add(new VaultTokenEntry { Name = "b", TokenHash = VaultTokens.Hash(Pepper, tokenB), Namespace = b, Permissions = FullPermissions });
+            // Each token names every mount of its namespace: Transit mounts are reached only when named.
+            foreach ((string name, string token, NamespaceId ns) in (ReadOnlySpan<(string, string, NamespaceId)>)[("a", tokenA, a), ("b", tokenB, b)])
+            {
+                VaultTokenEntry entry = new() { Name = name, TokenHash = VaultTokens.Hash(Pepper, token), Namespace = ns, Permissions = FullPermissions };
+                foreach (string path in options.Mounts.Where(m => m.Namespace == ns).Select(m => m.Path).Concat(options.TransitMounts.Where(m => m.Namespace == ns).Select(m => m.Path)))
+                {
+                    entry.Mounts.Add(path);
+                }
+
+                options.Tokens.Add(entry);
+            }
 
             WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");

@@ -1,8 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 using KeysGateway.Core;
+using KeysGateway.Core.Diagnostics;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Transit;
 using KeysGateway.Core.Translations;
@@ -51,6 +51,13 @@ public sealed class TransitRequestHandler
     private const string ReasonBadBase64 = "bad-base64";
     private const string ReasonInvalidValue = "invalid-value";
     private const string ReasonUnsupported = "unsupported-field";
+    private const string ReasonDuplicate = "duplicate-field";
+
+    // The most items of one encrypt, decrypt or rewrap request: the service's limit, checked here before any item is read.
+    private const int MaxBatchItems = 1000;
+
+    // The value of an empty body.
+    private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement;
 
     private readonly TransitService transit;
     private readonly VaultApiOptions options;
@@ -151,6 +158,17 @@ public sealed class TransitRequestHandler
             return;
         }
 
+        if (endpoint == Endpoint.Key && write && !IsVaultKeyName(key))
+        {
+            // Vault's routes take a key name only if it matches framework.GenericNameRegex; any other name matches no
+            // route, and Vault's router answers such a path with 404 "unsupported path", as the gateway answers its own
+            // unknown paths. Only a create is refused: keys that an earlier version created with such names can still be
+            // read, used, configured and deleted.
+            logger.LogVaultTransitKeyNameRefused(operation, mount.Path, key, "create-refused");
+            await ErrorAsync(context, 404, "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
+            return;
+        }
+
         Request request = new(context, principal, mount, key, operation, ct);
         switch (endpoint)
         {
@@ -167,12 +185,30 @@ public sealed class TransitRequestHandler
                 context.Response.StatusCode = 204;
                 return;
             case Endpoint.Key:
+            {
                 // As Vault: 200 with the key's information, also when the key exists.
-                await WriteKeyInfoAsync(context, await transit.EnsureKeyAsync(principal, mount, key, ReadKeySettings(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false)).ConfigureAwait(false);
+                TransitKeySettings settings;
+                using (JsonBody body = await ReadObjectAsync(request, Endpoint.Key).ConfigureAwait(false))
+                {
+                    settings = ReadKeySettings(request, ObjectOf(body));
+                }
+
+                await WriteKeyInfoAsync(context, await transit.EnsureKeyAsync(principal, mount, key, settings, ct).ConfigureAwait(false)).ConfigureAwait(false);
                 return;
+            }
+
             case Endpoint.Config:
-                await WriteKeyInfoAsync(context, await transit.ConfigureKeyAsync(principal, mount, key, ReadConfigChange(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false)).ConfigureAwait(false);
+            {
+                TransitKeyConfigChange change;
+                using (JsonBody body = await ReadObjectAsync(request, Endpoint.Config).ConfigureAwait(false))
+                {
+                    change = ReadConfigChange(request, ObjectOf(body));
+                }
+
+                await WriteKeyInfoAsync(context, await transit.ConfigureKeyAsync(principal, mount, key, change, ct).ConfigureAwait(false)).ConfigureAwait(false);
                 return;
+            }
+
             case Endpoint.Rotate:
                 // The body (optional) has no field the gateway implements; it is not read.
                 await WriteKeyInfoAsync(context, await transit.RotateKeyAsync(principal, mount, key, ct).ConfigureAwait(false)).ConfigureAwait(false);
@@ -302,7 +338,7 @@ public sealed class TransitRequestHandler
             MountType);
 
     // keys/<name> create: the settings Vault accepts; the service refuses the values it does not implement.
-    private TransitKeySettings ReadKeySettings(Request r, JsonObject body)
+    private TransitKeySettings ReadKeySettings(Request r, JsonElement body)
     {
         if (Int(r, body, "key_size") is not null and not 0)
         {
@@ -313,7 +349,7 @@ public sealed class TransitRequestHandler
 
         foreach (string managed in (string[])["managed_key_name", "managed_key_id"])
         {
-            if (!string.IsNullOrEmpty(Str(r, body, managed)))
+            if (HasText(r, body, managed))
             {
                 throw Unsupported(r, managed);
             }
@@ -330,7 +366,7 @@ public sealed class TransitRequestHandler
         };
     }
 
-    private TransitKeyConfigChange ReadConfigChange(Request r, JsonObject body) => new()
+    private TransitKeyConfigChange ReadConfigChange(Request r, JsonElement body) => new()
     {
         MinDecryptionVersion = Int(r, body, "min_decryption_version"),
         MinEncryptionVersion = Int(r, body, "min_encryption_version"),
@@ -342,17 +378,21 @@ public sealed class TransitRequestHandler
 
     // auto_rotate_period: seconds as a number or a string, or a duration string. Only zero is implemented; any other
     // duration is passed on as a non-zero value, which the service refuses.
-    private long? AutoRotatePeriod(Request r, JsonObject body)
+    private long? AutoRotatePeriod(Request r, JsonElement body)
     {
-        JsonNode? node = body[FieldAutoRotatePeriod];
-        switch (node?.GetValueKind())
+        if (!body.TryGetProperty(FieldAutoRotatePeriod, out JsonElement value))
         {
-            case null or JsonValueKind.Null:
+            return null;
+        }
+
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Null:
                 return null;
-            case JsonValueKind.Number when node.AsValue().TryGetValue(out long seconds):
+            case JsonValueKind.Number when value.TryGetInt64(out long seconds):
                 return seconds;
             case JsonValueKind.String:
-                string text = node.GetValue<string>();
+                string text = value.GetString()!;
                 if (long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out long parsed))
                 {
                     return parsed;
@@ -367,21 +407,28 @@ public sealed class TransitRequestHandler
 
     private async Task DataKeyAsync(Request r, bool includePlaintext)
     {
-        JsonObject body = await ReadObjectAsync(r).ConfigureAwait(false);
-        RefusePaddingScheme(r, body);
-        if (!string.IsNullOrEmpty(Str(r, body, FieldNonce)))
+        int bits;
+        int? keyVersion;
+        using (JsonBody received = await ReadObjectAsync(r, includePlaintext ? Endpoint.DataKeyPlaintext : Endpoint.DataKeyWrapped).ConfigureAwait(false))
         {
-            throw Unsupported(r, FieldNonce);
+            JsonElement body = ObjectOf(received);
+            RefusePaddingScheme(r, body);
+            if (HasText(r, body, FieldNonce))
+            {
+                throw Unsupported(r, FieldNonce);
+            }
+
+            // A context is ignored for keys without derivation, as Vault does; it must still be Base64.
+            if (ContextLength(r, body, out _) < 0)
+            {
+                throw BadBase64(r, FieldContext);
+            }
+
+            bits = Int(r, body, "bits") ?? 256;
+            keyVersion = Int(r, body, FieldKeyVersion);
         }
 
-        // A context is ignored for keys without derivation, as Vault does; it must still be Base64.
-        if (ContextLength(r, body, out _) < 0)
-        {
-            throw BadBase64(r, FieldContext);
-        }
-
-        int bits = Int(r, body, "bits") ?? 256;
-        TransitDataKey dataKey = await transit.GenerateDataKeyAsync(r.Principal, r.Mount, r.Key, bits, Int(r, body, FieldKeyVersion), includePlaintext, r.Ct).ConfigureAwait(false);
+        TransitDataKey dataKey = await transit.GenerateDataKeyAsync(r.Principal, r.Mount, r.Key, bits, keyVersion, includePlaintext, r.Ct).ConfigureAwait(false);
         using (dataKey.Plaintext)
         {
             await EnvelopeAsync(
@@ -406,23 +453,20 @@ public sealed class TransitRequestHandler
     // encrypt, decrypt and rewrap: a single item (the body itself) or batch_input.
     private async Task CryptAsync(Request r, Endpoint endpoint)
     {
-        JsonObject body = await ReadObjectAsync(r).ConfigureAwait(false);
-        if (!string.IsNullOrEmpty(Str(r, body, "associated_data")))
-        {
-            // Vault authenticates associated data with the ciphertext; the gateway has no associated data.
-            throw Unsupported(r, "associated_data");
-        }
-
-        RefusePaddingScheme(r, body);
-        (List<JsonObject> nodes, bool batch) = ItemNodes(r, body);
+        // The permission is checked before the body is read, the number of items before any item is read or logged.
+        using JsonBody received = await ReadObjectAsync(r, endpoint).ConfigureAwait(false);
+        JsonElement body = ObjectOf(received);
+        RefuseItemOptions(r, body);
+        (List<JsonElement> nodes, bool batch) = ItemNodes(r, body);
         if (batch)
         {
-            foreach (JsonObject node in nodes)
+            // Each item can carry the same options as the body; ignoring one would answer as if it had been applied.
+            foreach (JsonElement node in nodes)
             {
-                RefusePaddingScheme(r, node);
+                RefuseItemOptions(r, node);
             }
 
-            if (nodes.Select(n => string.IsNullOrEmpty(Str(r, n, FieldContext))).Distinct().Count() > 1)
+            if (nodes.Select(n => HasText(r, n, FieldContext)).Distinct().Count() > 1)
             {
                 logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldContext, "context-in-some-items");
                 throw new GatewayException(GatewayError.InvalidRequest, "context should be set either in all the request blocks or in none"); // fixed text: Vault-compatible error that clients match on
@@ -502,10 +546,19 @@ public sealed class TransitRequestHandler
         // As Vault: 400 when an item failed, unless some succeeded and the request names a valid status for that. A rewrap
         // batch answers 200 whatever its items.
         int status = failed == 0 || endpoint == Endpoint.Rewrap ? 200 : 400;
-        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 1 and <= 599 && endpoint != Endpoint.Rewrap)
+        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 200 and <= 599 && endpoint != Endpoint.Rewrap)
         {
+            // Vault takes 1 to 599 and falls back to 400 for other values; a status below 200 is not a final answer in
+            // HTTP, so the gateway falls back for those too.
             status = partialFailureCode.Value;
         }
+
+        // The status is the client's choice here; the audit outcome comes from the items. A batch with any success has
+        // released ciphertexts or plaintexts, whatever status the client asked for.
+        VaultHttp.SetOutcome(
+            r.Context,
+            failed == refused.Length ? RequestOutcome.Rejected : RequestOutcome.Success,
+            string.Create(CultureInfo.InvariantCulture, $"{status} items={refused.Length} failed={failed}")); // fixed text: machine-readable audit value
 
         logger.LogVaultTransitOutcome(r.Operation, r.Mount.Path, r.Key, refused.Length, failed, true, status);
         await EnvelopeAsync(
@@ -569,38 +622,61 @@ public sealed class TransitRequestHandler
         _ => !TransitCiphertext.TryParse(item.Ciphertext, out int version, out _, out _) || version != result.KeyVersion,
     };
 
-    // padding_scheme selects an RSA padding; no key type the gateway has uses one, and a value would change the result.
-    private void RefusePaddingScheme(Request r, JsonObject node)
+    // Options of an encrypt, decrypt or rewrap item (or the body) that the gateway does not implement. Vault authenticates
+    // associated_data with the ciphertext: a ciphertext made without it would decrypt under any associated data.
+    private void RefuseItemOptions(Request r, JsonElement node)
     {
-        if (!string.IsNullOrEmpty(Str(r, node, "padding_scheme")))
+        if (HasText(r, node, "associated_data"))
+        {
+            throw Unsupported(r, "associated_data");
+        }
+
+        RefusePaddingScheme(r, node);
+    }
+
+    // padding_scheme selects an RSA padding; no key type the gateway has uses one, and a value would change the result.
+    private void RefusePaddingScheme(Request r, JsonElement node)
+    {
+        if (HasText(r, node, "padding_scheme"))
         {
             throw Unsupported(r, "padding_scheme");
         }
     }
 
     // The single item (the body) or the objects of batch_input.
-    private (List<JsonObject> Nodes, bool Batch) ItemNodes(Request r, JsonObject body)
+    private (List<JsonElement> Nodes, bool Batch) ItemNodes(Request r, JsonElement body)
     {
-        switch (body[FieldBatchInput])
+        if (!body.TryGetProperty(FieldBatchInput, out JsonElement batch) || batch.ValueKind == JsonValueKind.Null)
         {
-            case null:
-                return ([body], false);
-            case JsonArray { Count: 0 }:
-                logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldBatchInput, "missing-batch-input");
-                throw new GatewayException(GatewayError.InvalidRequest, "missing batch input to process"); // fixed text: Vault-compatible error that clients match on
-            case JsonArray array when array.All(n => n is JsonObject):
-                return ([.. array.Cast<JsonObject>()], true);
-            default:
-                throw FieldInvalid(r, FieldBatchInput);
+            return ([body], false);
         }
+
+        if (batch.ValueKind == JsonValueKind.Array && batch.GetArrayLength() == 0)
+        {
+            logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldBatchInput, "missing-batch-input");
+            throw new GatewayException(GatewayError.InvalidRequest, "missing batch input to process"); // fixed text: Vault-compatible error that clients match on
+        }
+
+        if (batch.ValueKind != JsonValueKind.Array || batch.EnumerateArray().Any(n => n.ValueKind != JsonValueKind.Object))
+        {
+            throw FieldInvalid(r, FieldBatchInput);
+        }
+
+        List<JsonElement> nodes = [.. batch.EnumerateArray()];
+        foreach (JsonElement node in nodes)
+        {
+            RefuseDuplicateNames(r, node);
+        }
+
+        return (nodes, true);
     }
 
     // Reads one item: the item, or the text of the error that refuses it. Values of the wrong kind refuse the request.
-    private (TransitItem? Item, string? Error) ReadItem(Request r, Endpoint endpoint, JsonObject node)
+    private (TransitItem? Item, string? Error) ReadItem(Request r, Endpoint endpoint, JsonElement node)
     {
         int? keyVersion = endpoint == Endpoint.Decrypt ? null : Int(r, node, FieldKeyVersion);
         string? ciphertext = endpoint == Endpoint.Encrypt ? null : Str(r, node, FieldCiphertext);
-        bool hasNonce = !string.IsNullOrEmpty(Str(r, node, FieldNonce));
+        bool hasNonce = HasText(r, node, FieldNonce);
         int contextLength = ContextLength(r, node, out int contextError);
         if (contextLength < 0)
         {
@@ -620,7 +696,7 @@ public sealed class TransitRequestHandler
             return (item, null);
         }
 
-        if (node[FieldPlaintext] is { } value && value.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Null))
+        if (node.TryGetProperty(FieldPlaintext, out JsonElement value) && value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
         {
             throw FieldInvalid(r, FieldPlaintext);
         }
@@ -644,9 +720,9 @@ public sealed class TransitRequestHandler
 
     // The decoded length of an item's context (0 when absent or empty), or -1 when it is not Base64 (with the offset of the
     // error). The decoded bytes are zeroed at once: keys without derivation ignore the context.
-    private int ContextLength(Request r, JsonObject node, out int errorOffset)
+    private int ContextLength(Request r, JsonElement node, out int errorOffset)
     {
-        if (node[FieldContext] is { } value && value.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Null))
+        if (node.TryGetProperty(FieldContext, out JsonElement value) && value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
         {
             throw FieldInvalid(r, FieldContext);
         }
@@ -659,45 +735,153 @@ public sealed class TransitRequestHandler
     }
 
     // Encrypt creates a missing key (with Create) as Vault's upsert does: with the request's type, and as a derived key
-    // when the first item has a context (refused: the gateway has no derived keys).
-    private TransitKeySettings AutoCreateSettings(Request r, JsonObject body, List<JsonObject> nodes) => new()
+    // when the first item has a context (refused: the gateway has no derived keys). A name that Vault's routes would not
+    // take is never created (see IsVaultKeyName); an existing key with such a name is still served.
+    private TransitKeySettings? AutoCreateSettings(Request r, JsonElement body, List<JsonElement> nodes)
     {
-        Type = Str(r, body, "type"),
-        ConvergentEncryption = Bool(r, body, "convergent_encryption") ?? false,
-        Derived = !string.IsNullOrEmpty(Str(r, nodes[0], FieldContext)),
-    };
-
-    // Reads the body as a JSON object (an empty body is an empty object) and traces its shape: field names only.
-    private async Task<JsonObject> ReadObjectAsync(Request r)
-    {
-        JsonObject body = await ReadBodyAsync(r.Context, options.MaxRequestBodySize, logger).ConfigureAwait(false) switch
+        TransitKeySettings settings = new()
         {
-            null => [],
-            JsonObject o => o,
-            _ => throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.BodyMustBeJsonObject.GetValue(c))),
+            Type = Str(r, body, "type"),
+            ConvergentEncryption = Bool(r, body, "convergent_encryption") ?? false,
+            Derived = HasText(r, nodes[0], FieldContext),
         };
-        if (logger.IsEnabled(LogLevel.Trace))
+        if (!IsVaultKeyName(r.Key))
         {
-            JsonArray? batch = body[FieldBatchInput] as JsonArray;
-            List<JsonObject> items = batch is null ? [body] : [.. batch.OfType<JsonObject>()];
-            string itemFields = batch is null
-                ? string.Empty
-                : string.Join(", ", items.SelectMany(o => o.Select(p => p.Key)).Distinct(StringComparer.Ordinal));
-
-            // Lengths only (characters of the Base64 or ciphertext text, summed over the items); never the values.
-            long Length(string field) => items.Sum(o => o[field] is JsonValue v && v.TryGetValue(out string? text) ? (long)text.Length : 0);
-            string fields = string.Join(", ", body.Select(p => p.Key));
-            logger.LogVaultTransitBody(r.Operation, r.Mount.Path, r.Key, fields, batch?.Count ?? -1, itemFields, Length(FieldPlaintext), Length(FieldCiphertext), Length(FieldContext));
+            logger.LogVaultTransitKeyNameRefused(r.Operation, r.Mount.Path, r.Key, "no-auto-create");
+            return null;
         }
 
-        return body;
+        return settings;
     }
 
-    private int? Int(Request r, JsonObject o, string field) => TransitJson.TryGetInt(o, field, out int? value) ? value : throw FieldInvalid(r, field);
+    /// <summary>
+    /// Whether a key name matches Vault's <c>framework.GenericNameRegex</c>, <c>\w(([\w-.]+)?\w)?</c>, with Go's ASCII
+    /// <c>\w</c>: letters, digits and <c>_</c>, and <c>-</c> and <c>.</c> inside the name only.
+    /// </summary>
+    /// <param name="name">The key name.</param>
+    /// <returns><see langword="true"/> if Vault's routes would take the name.</returns>
+    internal static bool IsVaultKeyName(string name)
+    {
+        static bool IsWord(char c) => char.IsAsciiLetterOrDigit(c) || c == '_';
+        return name.Length > 0 && IsWord(name[0]) && IsWord(name[^1]) && name.All(c => IsWord(c) || c is '-' or '.');
+    }
 
-    private bool? Bool(Request r, JsonObject o, string field) => TransitJson.TryGetBool(o, field, out bool? value) ? value : throw FieldInvalid(r, field);
+    // Reads the body as a JSON object (an empty body is an empty object) and traces its shape: field names only. The
+    // permission is checked before the body is read and, for encrypt, decrypt and rewrap, the number of items before any
+    // item is read, so that a refused request costs no work and no log event per item. The caller disposes the body,
+    // which zeroes its buffer.
+    private async Task<JsonBody> ReadObjectAsync(Request r, Endpoint endpoint)
+    {
+        RequireAccess(r, endpoint);
+        JsonBody received = await ReadJsonBodyAsync(r.Context, options.MaxRequestBodySize, logger).ConfigureAwait(false);
+        try
+        {
+            if (received.Root is { ValueKind: not JsonValueKind.Object })
+            {
+                throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.BodyMustBeJsonObject.GetValue(c)));
+            }
 
-    private string? Str(Request r, JsonObject o, string field) => TransitJson.TryGetString(o, field, out string? value) ? value : throw FieldInvalid(r, field);
+            JsonElement body = ObjectOf(received);
+            if (endpoint is Endpoint.Encrypt or Endpoint.Decrypt or Endpoint.Rewrap)
+            {
+                RefuseTooManyItems(r, body);
+            }
+
+            RefuseDuplicateNames(r, body);
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                TraceBody(r, body);
+            }
+
+            return received;
+        }
+        catch
+        {
+            received.Dispose();
+            throw;
+        }
+    }
+
+    private void TraceBody(Request r, JsonElement body)
+    {
+        bool batch = body.TryGetProperty(FieldBatchInput, out JsonElement input) && input.ValueKind == JsonValueKind.Array;
+        List<JsonElement> items = batch ? [.. input.EnumerateArray().Where(n => n.ValueKind == JsonValueKind.Object)] : [body];
+        string itemFields = batch
+            ? string.Join(", ", items.SelectMany(o => o.EnumerateObject().Select(p => p.Name)).Distinct(StringComparer.Ordinal))
+            : string.Empty;
+
+        // Lengths only (characters of the Base64 or ciphertext text, summed over the items); never the values.
+        long Length(string field) => items.Sum(o => TransitJson.TextLength(o, field));
+        string fields = string.Join(", ", body.EnumerateObject().Select(p => p.Name));
+        logger.LogVaultTransitBody(r.Operation, r.Mount.Path, r.Key, fields, batch ? input.GetArrayLength() : -1, itemFields, Length(FieldPlaintext), Length(FieldCiphertext), Length(FieldContext));
+    }
+
+    // The service checks the same permission and namespace; checking them here refuses the request before its body is
+    // read, so a token without the permission cannot make the gateway read, parse and decode a body's worth of input.
+    // The permission depends only on the endpoint (an encrypt that would create its key also needs Create; the service
+    // checks that once it knows the key is missing).
+    private void RequireAccess(Request r, Endpoint endpoint)
+    {
+        GatewayPermissions required = endpoint switch
+        {
+            Endpoint.Key => GatewayPermissions.Create,
+            Endpoint.Config => GatewayPermissions.Lifecycle,
+            Endpoint.Encrypt or Endpoint.DataKeyPlaintext or Endpoint.DataKeyWrapped => GatewayPermissions.Encrypt,
+            Endpoint.Decrypt => GatewayPermissions.Decrypt,
+            Endpoint.Rewrap => GatewayPermissions.Encrypt | GatewayPermissions.Decrypt,
+            _ => throw new ArgumentOutOfRangeException(nameof(endpoint)),
+        };
+        GatewayPermissions missing = required & ~r.Principal.Permissions;
+        string reason;
+        if (missing != GatewayPermissions.None)
+        {
+            reason = "permission-missing";
+        }
+        else if (r.Principal.Namespace != r.Mount.Namespace)
+        {
+            reason = "namespace-mismatch";
+        }
+        else
+        {
+            return;
+        }
+
+        logger.LogVaultTransitAccessRefused(r.Operation, r.Mount.Path, r.Key, r.Principal.Id, reason, missing.ToString());
+        throw new GatewayException(GatewayError.PermissionDenied, "permission denied"); // fixed text: Vault-compatible error that clients match on
+    }
+
+    // The service's limit, checked before the items are read.
+    private void RefuseTooManyItems(Request r, JsonElement body)
+    {
+        if (body.TryGetProperty(FieldBatchInput, out JsonElement batch) && batch.ValueKind == JsonValueKind.Array && batch.GetArrayLength() > MaxBatchItems)
+        {
+            int count = batch.GetArrayLength();
+            logger.LogVaultTransitBatchTooLarge(r.Operation, r.Mount.Path, r.Key, count, MaxBatchItems);
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TransitBatchTooLarge.Filled(c, count, MaxBatchItems)));
+        }
+    }
+
+    // Vault takes the last of duplicated fields; the gateway refuses them (a documented difference).
+    private void RefuseDuplicateNames(Request r, JsonElement o)
+    {
+        if (TransitJson.FindDuplicateName(o) is { } name)
+        {
+            logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, name, ReasonDuplicate);
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => VaultMessages.InvalidValueInRequestBody.GetValue(c)));
+        }
+    }
+
+    private static JsonElement ObjectOf(JsonBody body) => body.Root ?? EmptyObject;
+
+    private int? Int(Request r, JsonElement o, string field) => TransitJson.TryGetInt(o, field, out int? value) ? value : throw FieldInvalid(r, field);
+
+    private bool? Bool(Request r, JsonElement o, string field) => TransitJson.TryGetBool(o, field, out bool? value) ? value : throw FieldInvalid(r, field);
+
+    // Not for secret values (plaintext, context): those are read with TransitJson.TryGetBase64 or HasText.
+    private string? Str(Request r, JsonElement o, string field) => TransitJson.TryGetString(o, field, out string? value) ? value : throw FieldInvalid(r, field);
+
+    // Whether a field is a non-empty string, without copying it.
+    private bool HasText(Request r, JsonElement o, string field) => TransitJson.TryHasText(o, field, out bool present) ? present : throw FieldInvalid(r, field);
 
     private GatewayException FieldInvalid(Request r, string field)
     {

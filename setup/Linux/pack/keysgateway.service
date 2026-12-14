@@ -22,13 +22,19 @@ UMask=0077
 Restart=on-failure
 RestartSec=10
 # Exit code 1 is an invalid configuration and 243 a credential that cannot be loaded: restarting does not help.
+# Exit codes 70 (a failed background service) and 75 (a start-up failure that may pass, such as a locked database)
+# are restarted.
 RestartPreventExitStatus=1 243
 # The start-up checks each backend (up to 20 seconds per check) before it reports ready.
 TimeoutStartSec=180
+# No core dump: one would hold the process memory, which includes key material, in a file. The gateway reports its
+# failures as log events and exit codes instead.
+LimitCORE=0
 
 # Hardening. Each option is verified with the running service by the package tests
 # (NoNewPrivileges, ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, CapabilityBoundingSet,
-# RestrictAddressFamilies, LockPersonality, ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs).
+# RestrictAddressFamilies, LockPersonality, ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs, and the
+# options from PrivateDevices on).
 # CapabilityBoundingSet is empty, so the service cannot listen on ports below 1024. AF_NETLINK is not allowed;
 # name resolution (getaddrinfo) under these settings is verified by the package tests; the cloud SDKs are still to be
 # verified without it on a real host.
@@ -45,6 +51,26 @@ LockPersonality=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
+# No physical devices (/dev/null, /dev/urandom and the like remain), no cgroup, clock or hostname changes, no new
+# namespaces, realtime scheduling or set-user-ID/set-group-ID files; /proc shows only the service's own processes, and
+# System V IPC objects and POSIX message queues of the user are removed when the service stops.
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectProc=invisible
+RemoveIPC=yes
+# System calls: the native architecture only, and the @system-service set (what ordinary services need; CoreCLR, the
+# JIT and Kestrel use nothing outside it). A call outside the set fails with EPERM instead of killing the process, so
+# an optional call (such as membarrier on an old kernel, or ptrace by createdump) takes its fallback.
+# MemoryDenyWriteExecute is deliberately not set: the .NET JIT needs memory that is writable and then executable.
+# ProcSubset=pid is not set either: .NET reads /proc/meminfo, /proc/stat and /proc/cpuinfo.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

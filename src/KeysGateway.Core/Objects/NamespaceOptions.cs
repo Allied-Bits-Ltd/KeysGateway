@@ -35,4 +35,11 @@ public sealed record NamespaceOptions
 
     /// <summary>Gets the maximum name length in characters (default 1024).</summary>
     public int MaxNameLength { get; init; } = 1024;
+
+    /// <summary>
+    /// Gets the most Object Groups one object may have (default 64). Groups are repeatable attributes, so without a
+    /// bound one client could grow an object's signed document, its index rows and the cost of every attribute operation
+    /// without limit.
+    /// </summary>
+    public int MaxGroupsPerObject { get; init; } = 64;
 }

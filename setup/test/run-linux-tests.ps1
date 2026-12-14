@@ -11,7 +11,7 @@
 
     Run the builds first, both with -Packages linux for the architecture under test:
       pwsh setup/build.ps1 -Targets linux-x64 -Packages linux -DockerContext <name> -ArtifactsDir <dir N>
-      pwsh setup/build.ps1 -Targets linux-x64 -Packages linux -DockerContext <name> -ArtifactsDir <dir N+1> -VersionOverride <higher version>
+      pwsh setup/build.ps1 -Targets linux-x64 -Packages linux -DockerContext <name> -ArtifactsDir <dir N+1> -VersionOverride <higher version> -SkipSigning
     The output of each container is written to <ArtifactsDir>/logs/linux-test-<distribution>-<arch>.log.
 .PARAMETER ArtifactsDir
     The artifacts directory of build N. Default: <repository>/artifacts.

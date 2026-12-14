@@ -17,6 +17,9 @@ hashes, passwords, peppers, cloud credentials, or a part, prefix, hash or encodi
 - Log a **length** instead (`32-byte data key`, `489-byte record`).
 - **Identifiers are fine:** object IDs, namespace names, KV paths, principal and rule names, key IDs and ARNs,
   certificate subjects and thumbprints, configuration paths, SQL statement names.
+- **One deliberate exception:** the root-key check value (event 1010, `RootKeyCheck`). It is an HKDF output of the root
+  key under its own label, reveals nothing usable about the key, and is what an operator must copy into the
+  configuration to pin the root key.
 - **Exceptions from cloud SDKs** can embed raw requests and responses. Log the exception type, the HTTP status and
   the service error code, never the SDK exception's message or the exception object itself.
 - The same rule applies to exception messages, test output and configuration examples (use placeholders).

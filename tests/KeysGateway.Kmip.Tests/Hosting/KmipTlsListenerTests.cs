@@ -102,7 +102,7 @@ public sealed class KmipTlsListenerTests : IAsyncLifetime
         Assert.Contains(entries, e => e.EventId == 3111 && e.Message.Contains("after 3 requests", StringComparison.Ordinal) && e.Message.Contains("client-closed", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 3111 && e.Message.Contains("unknown-client", StringComparison.Ordinal));
 
-        string all = string.Join("\n", entries.Select(e => e.Message));
+        string all = string.Join("\n", entries.Select(e => e.Text));
         Assert.DoesNotContain(Convert.ToHexString(Key), all, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(Convert.ToBase64String(Key), all, StringComparison.Ordinal);
     }
@@ -230,6 +230,19 @@ public sealed class KmipTlsListenerTests : IAsyncLifetime
         KmipServerOptions options = new();
         options.ClientRules.Add(new KmipClientRule { Name = "everyone", Namespace = NamespaceId.Parse("a") });
         Assert.Throws<ArgumentException>(() => new ClientCertificateAuthenticator(options));
+    }
+
+    [Fact]
+    public async Task Refusing_all_clients_denies_open_and_new_connections()
+    {
+        await using KmipClient open = await KmipClient.ConnectAsync(port, pki.IssueClient("pg-tde-1"), pki);
+        Assert.Equal(KmipResultStatus.Success, Status(Assert.Single(BatchItems(await open.SendAsync(Request(KmipVersion.V14, [PgTdeLocate("x")]))))));
+
+        listener.RefuseAllClients(); // a reload that disables KMIP
+
+        Assert.Equal(KmipResultReason.PermissionDenied, Reason(Assert.Single(BatchItems(await open.SendAsync(Request(KmipVersion.V14, [PgTdeLocate("x")]))))));
+        await using KmipClient later = await KmipClient.ConnectAsync(port, pki.IssueClient("pg-tde-1"), pki);
+        Assert.Equal(KmipResultReason.PermissionDenied, Reason(Assert.Single(BatchItems(await later.SendAsync(Request(KmipVersion.V14, [PgTdeLocate("x")]))))));
     }
 
     [Fact]

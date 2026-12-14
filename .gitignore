@@ -71,3 +71,8 @@ Archive/
 
 # Emulator test CA and settings (interop/emulators/run-emulators.sh)
 .emulators/
+
+# Graphify
+
+/graphify-out/
+/.mcp.local.json

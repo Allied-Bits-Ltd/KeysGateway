@@ -12,13 +12,18 @@ name: Release
 #   - the run is for a tag vX.Y.Z that matches <Version> in Directory.Build.props, and CHANGELOG.md has "## [X.Y.Z]";
 #   - the repository variable KEYSGATEWAY_PUBLISH is "true" (unset: tag pushes are dry runs too);
 #   - for a manual run, the "publish" input is set;
-#   - the "release" environment approves the job (configure required reviewers on it).
-# It then pushes the packages to nuget.org, the image to ghcr.io/allied-bits-ltd/keysgateway, and creates the GitHub
-# release with the changelog section as notes. nuget.org is reached through Trusted Publishing: NuGet/login exchanges
+#   - the "release" environment approves the job (configure required reviewers on it, and restrict its deployment
+#     branches and tags to the tag pattern v*: the workflow file comes from the ref being run, so only the environment's
+#     rules, not this file, can stop a branch with a modified copy of it; see setup/README.md).
+# It then pushes the packages to nuget.org, the image to ghcr.io/allied-bits-ltd/keysgateway (with a signed build
+# provenance attestation for the image index and each platform image, stored in the registry and on GitHub), and
+# creates the GitHub release with the changelog section and the image digests as notes. nuget.org is reached through Trusted Publishing: NuGet/login exchanges
 # the job's GitHub OIDC token for an API key valid for one hour, so no NuGet key is stored in the repository. This
 # needs a Trusted Publishing policy on nuget.org (owner Allied-Bits-Ltd, repository KeysGateway, workflow release.yml,
 # environment release) and the repository variable NUGET_USER (the nuget.org account name that owns the policy).
-# A dry run never reaches the publish job, so the first real exchange is the first published release.
+# A dry run never reaches the publish job, so the first real exchange is the first published release. The key is
+# passed to nuget.org in a request header read from a file in the runner's temporary folder (owner-only, deleted at
+# the end of the step), never on a command line.
 
 on:
   push:
@@ -116,9 +121,8 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: |
-            11.0.100
-            10.0.x
+          # The SDK that global.json asks for (the latest 10.0 feature band, with the runtime the projects target).
+          global-json-file: global.json
 
       - name: Restore
         run: dotnet restore KeysGateway.slnx
@@ -215,9 +219,8 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: |
-            11.0.100
-            10.0.x
+          # The SDK that global.json asks for (the latest 10.0 feature band, with the runtime the projects target).
+          global-json-file: global.json
 
       # setup/build.ps1 needs Inno Setup 6.3 or later. Since 6.7 its programs carry no version resource (they read as
       # 0.0.0.0), so the version and the folder come from the uninstall entry its installer registers. The checked
@@ -276,9 +279,13 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: |
-            11.0.100
-            10.0.x
+          # The SDK that global.json asks for (the latest 10.0 feature band, with the runtime the projects target).
+          global-json-file: global.json
+
+      # The packages the builder returns are compared with the stage on the runner (setup/Linux/PayloadCheck.psm1),
+      # which reads them with bsdtar.
+      - name: Install bsdtar
+        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libarchive-tools
 
       # The Linux packages are built in a builder container on the runner's Docker engine and checked by validate.sh
       # inside it.
@@ -320,14 +327,16 @@ jobs:
   publish:
     name: Publish
     needs: [prepare, packages, image, platform-packages-windows, platform-packages-linux]
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
     permissions:
       contents: write
       packages: write
-      id-token: write # the GitHub OIDC token that NuGet/login exchanges for a short-lived nuget.org API key
+      id-token: write # the GitHub OIDC token that NuGet/login exchanges for a short-lived nuget.org API key, and that
+                      # signs the image attestations (Sigstore)
+      attestations: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -357,27 +366,58 @@ jobs:
         with:
           user: ${{ vars.NUGET_USER }}
 
+      # The push is the request dotnet nuget push makes (PUT, multipart "package", X-NuGet-ApiKey), sent with curl so
+      # that the key is read from a header file instead of being an argument (dotnet nuget push takes it only as
+      # --api-key, which any process on the runner can read from the command line). 409 means the version is already
+      # there (as --skip-duplicate). Symbol packages go to the symbol endpoint after their package.
       - name: Push the NuGet packages
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
-          # Symbol packages next to the packages are pushed to the nuget.org symbol server with them.
+          umask 077
+          header=$(mktemp "$RUNNER_TEMP/nuget-key.XXXXXXXX")
+          response=$(mktemp "$RUNNER_TEMP/nuget-response.XXXXXXXX")
+          trap 'rm -f "$header" "$response"' EXIT
+          # printf is a shell builtin: the key is not on any command line.
+          printf 'X-NuGet-ApiKey: %s\n' "$NUGET_API_KEY" > "$header"
+          unset NUGET_API_KEY
+          index=$(curl -fsSL --proto '=https' https://api.nuget.org/v3/index.json)
+          endpoint() { jq -er --arg t "$1" '[.resources[] | select(."@type" == $t) | ."@id"][0]' <<< "$index"; }
+          package_url=$(endpoint PackagePublish/2.0.0)
+          symbol_url=$(endpoint SymbolPackagePublish/4.9.0)
+          push() { # <file> <url>
+            status=$(curl -sS --proto '=https' -o "$response" -w '%{http_code}' -X PUT -H @"$header" \
+              -H 'X-NuGet-Protocol-Version: 4.1.0' -F "package=@$1;type=application/octet-stream" "$2")
+            case "$status" in
+              200|201|202) echo "Pushed $(basename "$1") (HTTP $status)" ;;
+              409) echo "Already on nuget.org: $(basename "$1")" ;;
+              *) echo "::error::Pushing $(basename "$1") failed: HTTP $status"; cat "$response"; echo; exit 1 ;;
+            esac
+          }
           for p in artifacts/nuget-packages/*.nupkg; do
-            dotnet nuget push "$p" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+            push "$p" "$package_url"
+            if [ -f "${p%.nupkg}.snupkg" ]; then push "${p%.nupkg}.snupkg" "$symbol_url"; fi
           done
 
+      # The digests of the pushed index and platform images are step outputs (for the attestations) and are appended
+      # to the release notes, so that users can pull and verify by digest.
       - name: Push the server image
+        id: image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          digest_re='^sha256:[0-9a-f]{64}$'
           for arch in amd64 arm64; do
             gunzip -c "artifacts/image-$arch/keysgateway-$VERSION-linux-$arch.tar.gz" | docker load
             docker tag "keysgateway:$VERSION-$arch" "$IMAGE:$VERSION-$arch"
             docker push "$IMAGE:$VERSION-$arch"
+            digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION-$arch" --format '{{json .Manifest}}' | jq -r .digest)
+            [[ "$digest" =~ $digest_re ]] || { echo "::error::No digest for $IMAGE:$VERSION-$arch"; exit 1; }
+            echo "digest-$arch=$digest" >> "$GITHUB_OUTPUT"
           done
           tags=("$VERSION")
           case "$VERSION" in *-*) ;; *) tags+=(latest) ;; esac
@@ -385,15 +425,69 @@ jobs:
             docker manifest create "$IMAGE:$tag" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
             docker manifest push "$IMAGE:$tag"
           done
-          docker logout ghcr.io
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ $digest_re ]] || { echo "::error::No digest for $IMAGE:$VERSION"; exit 1; }
+          echo "digest-index=$digest" >> "$GITHUB_OUTPUT"
+
+      # Signed SLSA build provenance for the image index and each platform image, pushed to ghcr.io next to the image
+      # and recorded on GitHub. Verify with: gh attestation verify oci://ghcr.io/allied-bits-ltd/keysgateway:<version>
+      # --repo Allied-Bits-Ltd/KeysGateway
+      - name: Attest the image index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest-index }}
+          push-to-registry: true
+
+      - name: Attest the amd64 image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest-amd64 }}
+          push-to-registry: true
+
+      - name: Attest the arm64 image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest-arm64 }}
+          push-to-registry: true
+
+      # Signed SLSA build provenance for the NuGet packages, as attached to the GitHub release and pushed to nuget.org.
+      # nuget.org adds its repository signature to the packages it serves, so their bytes differ: verify the files of
+      # the GitHub release with: gh attestation verify <file>.nupkg --repo Allied-Bits-Ltd/KeysGateway
+      - name: Attest the NuGet packages
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/nuget-packages/*.nupkg
+            artifacts/nuget-packages/*.snupkg
+
+      - name: Log out of ghcr.io
+        if: always()
+        run: docker logout ghcr.io || true
 
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST_INDEX: ${{ steps.image.outputs.digest-index }}
+          DIGEST_AMD64: ${{ steps.image.outputs.digest-amd64 }}
+          DIGEST_ARM64: ${{ steps.image.outputs.digest-arm64 }}
         run: |
           set -euo pipefail
           prerelease=()
           case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            cat artifacts/release-notes/release-notes.md
+            printf '\n### Server image\n\n'
+            printf 'Signed build provenance is attached to each digest (`gh attestation verify oci://%s@<digest> --repo %s`).\n\n' "$IMAGE" "$GITHUB_REPOSITORY"
+            printf -- '- `%s:%s` (index): `%s`\n' "$IMAGE" "$VERSION" "$DIGEST_INDEX"
+            printf -- '- linux/amd64: `%s`\n' "$DIGEST_AMD64"
+            printf -- '- linux/arm64: `%s`\n' "$DIGEST_ARM64"
+            printf '\n### NuGet packages\n\n'
+            printf 'The `.nupkg` files attached to this release carry signed build provenance (`gh attestation verify <file>.nupkg --repo %s`). The copies on nuget.org also carry its repository signature, so verify the files from this release.\n' "$GITHUB_REPOSITORY"
+          } > "$notes"
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "KeysGateway $VERSION" \
-            --notes-file artifacts/release-notes/release-notes.md "${prerelease[@]}" \
+            --notes-file "$notes" "${prerelease[@]}" \
             artifacts/nuget-packages/*.nupkg
