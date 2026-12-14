@@ -1,8 +1,9 @@
 # VaultSharp interoperability tool
 
 A console program that runs the KV v2 interop scenario, or with `--scenario transit` the Transit scenario (see
-`interop/vault-clients/README.md`), with VaultSharp 1.17.5.1. It is a test tool only: it is not part of the gateway solution, and its own `Directory.Build.props` and
-`Directory.Packages.props` keep it out of the repository's build settings and central package list.
+`interop/vault-clients/README.md`), with VaultSharp 1.17.5.1. It is a test tool only: it is not part of the gateway solution, and its own
+`Directory.Build.props` and `Directory.Packages.props` keep it out of the repository's build settings and central
+package list.
 
 With `--cacert`, the server certificate must chain to that CA (custom trust store, no system roots) and match the host
 name. Validation is not skipped.

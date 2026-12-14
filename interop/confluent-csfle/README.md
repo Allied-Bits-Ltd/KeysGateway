@@ -30,6 +30,11 @@ and the DEK; Kafka is real. The writer and the reader each get their own rule ex
 reader's registry receives only what a shared DEK registry holds (the KEK's KMS type and key ID, and the wrapped DEK),
 so the reader must unwrap the DEK through the gateway, as a consumer in another process would.
 
+What the `mock://` run does not prove: that a real Schema Registry stores the rule set and delivers it to the clients,
+and that a DEK registry shared across processes works (here the writer's and the reader's registry clients live in one
+process; the reader's copy only imitates what a shared registry would hold). Ceph was not run either, here or in
+[`interop/vault-clients`](../vault-clients/README.md).
+
 ## What the gateway needs
 
 A Transit mount `transit` with a key `csfle` (`POST transit/keys/csfle`; the client never creates keys), and a token

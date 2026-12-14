@@ -2,7 +2,8 @@
 //
 // The KV v2 scenario of interop/vault-clients/hvac_interop.py, or with --scenario transit the Transit scenario of
 // interop/vault-clients/transit_hvac_interop.py (TransitScenario.cs). Tokens come from KG_VAULT_TOKEN /
-// KG_VAULT_SCOPED_TOKEN (the Transit scenario needs only the first); nothing secret is printed. With --cacert, the server certificate must chain to that CA and match the host name.
+// KG_VAULT_SCOPED_TOKEN (the Transit scenario needs only the first); nothing secret is printed. With --cacert, the
+// server certificate must chain to that CA and match the host name.
 //
 // Output: one JSON object per line per step, then a summary line.
 

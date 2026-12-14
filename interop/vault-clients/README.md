@@ -123,3 +123,5 @@ Stop-Process -Id $env:KG_OPENBAO_PID
   lookup-self, `system` on `sys/mounts`, empty on the UI mounts endpoint. The gateway now matches all four.
 - **Not implemented (accepted in the diff):** Vault's actor attribution in metadata (`created_by`, `deleted_by`,
   `last_updated_by`). The gateway's log records the principal for KV reads, writes and metadata deletion, not in responses.
+- **Not run:** Ceph was not run against the gateway, here or in the
+  [Confluent CSFLE run](../confluent-csfle/README.md).

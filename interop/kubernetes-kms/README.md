@@ -47,7 +47,8 @@ docker image rm kg-vault-kubernetes-kms:v1.4.0
 
 Tokens come from the environment only. For the static pod, the plugin token goes into a manifest that `run.sh` writes
 at run time to a private temporary file, copies into the node and deletes; the plugin reads its token only from a flag
-or the environment, so the pod's environment carries it. With a snap-installed Docker, set `TMPDIR` to a directory
+or the environment, so the pod's environment carries it, in the static pod's manifest inside the node, for the life of
+the throwaway cluster (`run.sh down` removes it). A run that fails removes the cluster and containers it made. With a snap-installed Docker, set `TMPDIR` to a directory
 under your home (kind's `docker save` cannot write to the system `/tmp` there), and set `KUBECONFIG` to a scratch file
 if kind should not add a context to `~/.kube/config`.
 

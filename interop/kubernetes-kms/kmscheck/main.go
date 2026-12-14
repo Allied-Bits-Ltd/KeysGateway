@@ -37,6 +37,7 @@ func main() {
 		fmt.Printf("%-8s %-4s %s\n", name, status, detail)
 	}
 
+	// No transport security: the socket is a local unix socket, which is how kube-apiserver reaches a KMS plugin too.
 	conn, err := grpc.NewClient("unix:"+*socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		step("connect", false, err.Error())

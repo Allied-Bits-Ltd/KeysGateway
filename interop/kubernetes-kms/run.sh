@@ -52,6 +52,8 @@ plugin_args=(
 # --- Step 2: the plugin's gRPC socket, without Kubernetes -------------------------------------------------------
 run_grpc() {
   need_env
+  # After a failure remove the container and the volume this run made (they are left in place after a success).
+  trap 'rc=$?; if [ "$rc" != 0 ]; then docker rm -f -v kg-kms-plugin >/dev/null 2>&1 || true; docker volume rm kg-kms-sock >/dev/null 2>&1 || true; fi' EXIT
   docker volume create kg-kms-sock >/dev/null
   # The token is passed by name (-e VAULT_KMS_TOKEN), so its value is not on a command line.
   docker create --name kg-kms-plugin -e VAULT_KMS_TOKEN -v kg-kms-sock:/opt/kms "$image" \
@@ -83,7 +85,8 @@ etcd_get() {
 # Prints the storage header of a Secret in etcd and, for KMS v2 values, the key version of the encrypted DEK source.
 etcd_check() {
   local name=$1 want=$2 value header dekver
-  value=$(mktemp); etcd_get "/registry/secrets/default/$name" > "$value"
+  # The value holds a test Secret in clear (when encryption is off): keep the file in the run's private directory.
+  value=$(mktemp "$work/etcd.XXXXXX"); etcd_get "/registry/secrets/default/$name" > "$value"
   header=$(head -c 40 "$value" | tr -c '[:print:]' '.')
   dekver=$(grep -a -o 'vault:v[0-9]*:' "$value" | head -1 | sed 's/vault:v\([0-9]*\):/\1/' || true)
   local plain_found=0
@@ -114,7 +117,9 @@ kmscheck_node() { docker exec "$node" /usr/local/bin/kmscheck -expect-key-id "$1
 run_kind() {
   need_env
   : "${KG_ADMIN_TOKEN:?KG_ADMIN_TOKEN must be set}"
-  work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+  work=$(mktemp -d)
+  # Whatever the way out, remove the private directory; after a failure also the cluster and the container this run made.
+  trap 'rc=$?; rm -rf "$work"; if [ "$rc" != 0 ]; then docker rm -f -v kg-kms-extract >/dev/null 2>&1 || true; "$kind" delete cluster --name "$cluster" >/dev/null 2>&1 || true; fi' EXIT
   "$kind" create cluster --name "$cluster" --config "$here/kind-config.yaml" --wait 120s
   "$kind" load docker-image "$image" --name "$cluster"
 
@@ -133,6 +138,8 @@ run_kind() {
   k create secret generic kg-before -n default --from-literal=value="$before" >/dev/null
 
   # The plugin as a static pod. The manifest carries the token, so it is written to a private file and deleted.
+  # The token goes into a single-quoted YAML scalar, where only a single quote needs escaping (by doubling it).
+  local token_yaml=${VAULT_KMS_TOKEN//\'/\'\'}
   ( umask 077
     { cat <<EOF
 apiVersion: v1
@@ -153,7 +160,7 @@ EOF
       cat <<EOF
       env:
         - name: VAULT_KMS_TOKEN
-          value: "$VAULT_KMS_TOKEN"
+          value: '$token_yaml'
       volumeMounts:
         - { name: kms-config, mountPath: /etc/kubernetes/kms, readOnly: true }
         - { name: kms-socket, mountPath: /opt/kms }

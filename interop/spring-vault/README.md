@@ -33,7 +33,9 @@ a JSON string), `rewrap`, batch `encrypt`, `decrypt` and `rewrap`, a batch with 
 Warnings the libraries log are reported as `log: <logger>` lines. Each step prints its name, whether it passed and a
 short detail; the token, plaintexts and ciphertexts are never printed. The renew scenario records behaviour rather than
 asserting it: a step fails when the library call throws, for example `renewSelf()` with a token that is not renewable,
-also against Vault.
+also against Vault. So `run.sh renew` exits 1 when `renewSelf()` throws; that is expected, and the report says why.
+
+`dotnet test` never covers Spring Vault: it needs Docker and a JVM image, so it is run by hand with `run.sh`.
 
 ## Build and run
 
