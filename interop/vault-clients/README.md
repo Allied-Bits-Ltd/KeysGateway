@@ -11,6 +11,9 @@ real Vault behaviour, not the gateway's assumptions. These are test tools only; 
 | hvac (Python) | `hvac_interop.py` | hvac 2.4.0 |
 | VaultSharp (.NET) | `interop/vaultsharp` console tool | VaultSharp 1.17.5.1 |
 
+The Transit engine has its own reference comparison and known-answer vectors: see
+[transit-compare](transit-compare/README.md).
+
 ## The scenario (21 steps)
 
 | Steps | What they cover |

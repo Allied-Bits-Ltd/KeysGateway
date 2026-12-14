@@ -191,6 +191,18 @@ public sealed class VaultApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(new HttpMethod(method), "/v1/auth/token/renew-self", null, body)).Status);
     }
 
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("DELETE")]
+    public async Task RenewSelf_OtherMethods_Are405(string method)
+    {
+        // As Vault: renew-self is an update; other methods are not served (verified against Vault 2.2.2).
+        (HttpStatusCode status, JsonElement answer) = await SendAsync(new HttpMethod(method), "/v1/auth/token/renew-self", pgToken, null);
+
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, status);
+        Assert.Equal("unsupported operation", answer.GetProperty("errors")[0].GetString());
+    }
+
     [Fact]
     public async Task Unknown_mount_gives_400_on_sys_mounts()
     {

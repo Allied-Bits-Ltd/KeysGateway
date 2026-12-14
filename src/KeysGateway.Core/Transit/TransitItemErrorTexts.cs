@@ -23,11 +23,12 @@ public static class TransitItemErrorTexts
         TransitItemError.BadCiphertextVersion => Fixed("invalid ciphertext: version number could not be decoded"), // fixed text: Vault-compatible error that clients match on
         TransitItemError.BadCiphertextBase64 => Fixed("invalid ciphertext: could not decode base64"), // fixed text: Vault-compatible error that clients match on
 
-        // Payloads shorter than a nonce and a tag fail authentication, as in Vault.
-        TransitItemError.CiphertextTooShort or TransitItemError.DecryptionFailed => Fixed("cipher: message authentication failed"), // fixed text: Vault-compatible error that clients match on
+        // As Vault: a payload shorter than a nonce is a length error; a longer one without a whole tag fails authentication.
+        TransitItemError.CiphertextTooShort => Fixed("invalid ciphertext length"), // fixed text: Vault-compatible error that clients match on
+        TransitItemError.DecryptionFailed => Fixed("cipher: message authentication failed"), // fixed text: Vault-compatible error that clients match on
         TransitItemError.VersionTooOld when !encryptionSide => Fixed("ciphertext or signature version is disallowed by policy (too old)"), // fixed text: Vault-compatible error that clients match on
         TransitItemError.VersionTooOld => new LocalizedMessage(c => CoreMessages.TransitEncryptionVersionBelowMinDecryption.Filled(c, version)),
-        TransitItemError.VersionTooNew when !encryptionSide => Fixed("ciphertext version is disallowed by policy (too new)"), // fixed text: Vault-compatible error that clients match on
+        TransitItemError.VersionTooNew when !encryptionSide => Fixed("invalid ciphertext: version is too new"), // fixed text: Vault-compatible error that clients match on
         TransitItemError.VersionTooNew => Fixed("requested version for encryption is higher than the latest key version"), // fixed text: Vault-compatible error that clients match on
         TransitItemError.VersionBelowMinEncryption when version < 0 => Fixed("requested version for encryption is negative"), // fixed text: Vault-compatible error that clients match on
         TransitItemError.VersionBelowMinEncryption => Fixed("requested version for encryption is less than the minimum encryption key version"), // fixed text: Vault-compatible error that clients match on

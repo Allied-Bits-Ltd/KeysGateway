@@ -1,7 +1,8 @@
-using System.Buffers.Text;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+
+using KeysGateway.Core.Transit;
 
 namespace KeysGateway.Vault;
 
@@ -115,15 +116,18 @@ internal static class TransitJson
     }
 
     /// <summary>
-    /// Reads standard Base64 into key material that is zeroed when disposed. An empty string gives empty material.
+    /// Reads standard Base64 into key material that is zeroed when disposed, as Vault reads it (line breaks are skipped,
+    /// other white space is an error). An empty string gives empty material.
     /// </summary>
     /// <param name="o">The JSON object.</param>
     /// <param name="name">The field name.</param>
     /// <param name="value">The decoded bytes (the caller disposes them), or <see langword="null"/> when absent or <c>null</c>.</param>
+    /// <param name="errorOffset">The offset of the first bad character, as Vault reports it; -1 when there is none.</param>
     /// <returns><see langword="false"/> if the field is not a string of valid Base64.</returns>
-    public static bool TryGetBase64(JsonObject o, string name, out KeyMaterial? value)
+    public static bool TryGetBase64(JsonObject o, string name, out KeyMaterial? value, out int errorOffset)
     {
         value = null;
+        errorOffset = -1;
         if (!TryGetString(o, name, out string? text))
         {
             return false;
@@ -134,20 +138,13 @@ internal static class TransitJson
             return true;
         }
 
-        if (!Base64.IsValid(text.AsSpan(), out int length))
+        errorOffset = TransitBase64.FindError(text);
+        if (errorOffset >= 0)
         {
             return false;
         }
 
-        bool decoded = false;
-        KeyMaterial material = KeyMaterial.Create(length, destination => decoded = Convert.TryFromBase64String(text, destination, out int written) && written == length);
-        if (!decoded)
-        {
-            material.Dispose();
-            return false;
-        }
-
-        value = material;
+        value = KeyMaterial.Create(TransitBase64.GetDecodedLength(text), destination => TransitBase64.Decode(text, destination));
         return true;
     }
 }

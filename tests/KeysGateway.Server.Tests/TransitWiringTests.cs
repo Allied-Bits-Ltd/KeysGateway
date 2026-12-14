@@ -191,7 +191,7 @@ public sealed class TransitWiringTests : IDisposable
             using HttpClient http = new(handler) { BaseAddress = new Uri(address) };
             http.DefaultRequestHeaders.Add("X-Vault-Token", token);
 
-            Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsJsonAsync(new Uri("/v1/transit/keys/wired", UriKind.Relative), new { }, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await http.PostAsJsonAsync(new Uri("/v1/transit/keys/wired", UriKind.Relative), new { }, Ct)).StatusCode);
             string plaintext = Convert.ToBase64String("wired-transit-plaintext"u8);
             HttpResponseMessage encrypted = await http.PostAsJsonAsync(new Uri("/v1/transit/encrypt/wired", UriKind.Relative), new { plaintext }, Ct);
             Assert.Equal(HttpStatusCode.OK, encrypted.StatusCode);

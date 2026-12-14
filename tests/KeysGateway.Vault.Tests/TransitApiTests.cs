@@ -61,6 +61,7 @@ public sealed class TransitApiTests : IAsyncLifetime
         AddToken(options, ns, "read", GatewayPermissions.ReadMetadata);
         AddToken(options, ns, "database", GatewayPermissions.DatabaseClient);
         AddToken(options, ns, "kv-only", FullPermissions, "secret");
+        AddToken(options, ns, "create", GatewayPermissions.Create);
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -90,17 +91,47 @@ public sealed class TransitApiTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task CreateKey_PostAndPut_Answer204AndRepeatChangesNothing()
+    public async Task CreateKey_PostAndPut_AnswerKeyInfoAndRepeatChangesNothing()
     {
         Response post = await SendAsync(HttpMethod.Post, "/v1/transit/keys/a", Full, "{}");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/a/rotate", Full);
         Response put = await SendAsync(HttpMethod.Put, "/v1/transit/keys/b", Full, "{\"type\":\"aes256-gcm96\"}");
         Response again = await SendAsync(HttpMethod.Post, "/v1/transit/keys/a", Full, "{}");
 
-        Assert.Equal(HttpStatusCode.NoContent, post.Status);
-        Assert.Equal(string.Empty, post.Text);
-        Assert.Equal(HttpStatusCode.NoContent, put.Status);
-        Assert.Equal(HttpStatusCode.NoContent, again.Status);
-        Assert.Equal(1, (await ReadKeyAsync("a")).GetProperty("latest_version").GetInt32());
+        // As Vault: 200 with the key's information, also for a key that exists.
+        foreach (Response response in (Response[])[post, put, again])
+        {
+            Assert.Equal(HttpStatusCode.OK, response.Status);
+            Assert.Equal("transit", response.Json.GetProperty("mount_type").GetString());
+            Assert.Equal("aes256-gcm96", response.Json.GetProperty("data").GetProperty("type").GetString());
+        }
+
+        Assert.Equal(("a", 1), (post.Json.GetProperty("data").GetProperty("name").GetString(), post.Json.GetProperty("data").GetProperty("latest_version").GetInt32()));
+        Assert.Equal(("a", 2), (again.Json.GetProperty("data").GetProperty("name").GetString(), again.Json.GetProperty("data").GetProperty("latest_version").GetInt32()));
+        Assert.Equal(2, (await ReadKeyAsync("a")).GetProperty("latest_version").GetInt32());
+    }
+
+    [Fact]
+    public async Task CreateKey_NeedsOnlyCreate()
+    {
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/keys/c", tokens["create"], "{}");
+
+        Assert.Equal(HttpStatusCode.OK, response.Status);
+        Assert.Equal(1, response.Json.GetProperty("data").GetProperty("latest_version").GetInt32());
+    }
+
+    [Fact]
+    public async Task ReadKey_ListsVersionsFromTheMinimumDecryptionVersion()
+    {
+        await CreateAsync("trim");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/trim/rotate", Full);
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/trim/rotate", Full);
+
+        Response config = await SendAsync(HttpMethod.Post, "/v1/transit/keys/trim/config", Full, "{\"min_decryption_version\":2}");
+
+        // As Vault: versions below min_decryption_version are archived and not listed.
+        Assert.Equal(["2", "3"], config.Json.GetProperty("data").GetProperty("keys").EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["2", "3"], (await ReadKeyAsync("trim")).GetProperty("keys").EnumerateObject().Select(p => p.Name));
     }
 
     [Fact]
@@ -236,10 +267,14 @@ public sealed class TransitApiTests : IAsyncLifetime
     public async Task Encrypt_MissingKey_CreatedOnlyWithCreatePermission()
     {
         Response withoutCreate = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/auto", tokens["client"], $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        Response batchWithoutCreate = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/auto", tokens["client"], $"{{\"batch_input\":[{{\"plaintext\":\"{SecretBase64}\"}}]}}");
         Response withCreate = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/auto", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"type\":\"aes256-gcm96\"}}");
 
-        Assert.Equal(HttpStatusCode.BadRequest, withoutCreate.Status);
-        Assert.Equal("encryption key not found", Error(withoutCreate));
+        // As Vault: encrypting to a missing key is a create, which the token may not do.
+        Assert.Equal(HttpStatusCode.Forbidden, withoutCreate.Status);
+        Assert.Equal("permission denied", Error(withoutCreate));
+        Assert.Equal(HttpStatusCode.Forbidden, batchWithoutCreate.Status);
+        Assert.Equal("permission denied", Error(batchWithoutCreate));
         Assert.Equal(HttpStatusCode.OK, withCreate.Status);
         Assert.Equal(1, (await ReadKeyAsync("auto")).GetProperty("latest_version").GetInt32());
     }
@@ -342,6 +377,52 @@ public sealed class TransitApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Batch_FailedDecryptItem_HasEmptyPlaintext()
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"batch_input\":[{{\"ciphertext\":\"{good}\"}},{{\"ciphertext\":\"garbage\"}}]}}");
+
+        // As Vault: a failed decrypt item carries an empty plaintext beside its error.
+        JsonElement failed = response.Json.GetProperty("data").GetProperty("batch_results")[1];
+        Assert.Equal(["error", "plaintext", "reference"], failed.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(string.Empty, failed.GetProperty("plaintext").GetString());
+    }
+
+    [Fact]
+    public async Task Batch_Rewrap_Answers200WhateverItsItems()
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+
+        Response partial = await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"batch_input\":[{{\"ciphertext\":\"{good}\"}},{{\"ciphertext\":\"garbage\"}}],\"partial_failure_response_code\":207}}");
+        Response allFailed = await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, "{\"batch_input\":[{\"ciphertext\":\"garbage\"}]}");
+
+        // As Vault: a rewrap batch answers 200; each item carries its own error.
+        Assert.Equal(HttpStatusCode.OK, partial.Status);
+        Assert.Equal("invalid ciphertext: no prefix", partial.Json.GetProperty("data").GetProperty("batch_results")[1].GetProperty("error").GetString());
+        Assert.Equal(HttpStatusCode.OK, allFailed.Status);
+        Assert.Equal("invalid ciphertext: no prefix", allFailed.Json.GetProperty("data").GetProperty("batch_results")[0].GetProperty("error").GetString());
+    }
+
+    [Theory]
+    [InlineData("encrypt", "plaintext")]
+    [InlineData("decrypt", "ciphertext")]
+    [InlineData("rewrap", "ciphertext")]
+    public async Task Batch_ContextInSomeItemsOnly_Is400(string endpoint, string field)
+    {
+        await CreateAsync("k");
+        string value = field == "plaintext" ? SecretBase64 : await EncryptAsync("k", SecretBase64);
+
+        Response response = await SendAsync(
+            HttpMethod.Post, "/v1/transit/" + endpoint + "/k", Full, $"{{\"batch_input\":[{{\"{field}\":\"{value}\",\"context\":\"\"}},{{\"{field}\":\"{value}\",\"context\":\"Y3R4\"}}]}}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("context should be set either in all the request blocks or in none", Error(response));
+    }
+
+    [Fact]
     public async Task Batch_EmptyInput_Is400()
     {
         await CreateAsync("k");
@@ -355,7 +436,7 @@ public sealed class TransitApiTests : IAsyncLifetime
     [Fact]
     public async Task Leniency_PutOnEveryWriteEndpoint()
     {
-        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Put, "/v1/transit/keys/k", Full, "{}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Put, "/v1/transit/keys/k", Full, "{}")).Status);
         Response encrypted = await SendAsync(HttpMethod.Put, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\"}}");
         string ciphertext = encrypted.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
 
@@ -386,7 +467,7 @@ public sealed class TransitApiTests : IAsyncLifetime
         Response created = await SendAsync(HttpMethod.Post, "/v1/transit/keys/k", Full);
         Response rotated = await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
 
-        Assert.Equal(HttpStatusCode.NoContent, created.Status);
+        Assert.Equal(HttpStatusCode.OK, created.Status);
         Assert.Equal(HttpStatusCode.OK, rotated.Status);
     }
 
@@ -507,7 +588,7 @@ public sealed class TransitApiTests : IAsyncLifetime
             Full,
             "{\"type\":\"aes256-gcm96\",\"padding_scheme\":\"\",\"derived\":false,\"convergent_encryption\":false,\"exportable\":\"false\",\"allow_plaintext_backup\":false,\"auto_rotate_period\":\"0s\",\"key_size\":0}");
 
-        Assert.Equal(HttpStatusCode.NoContent, response.Status);
+        Assert.Equal(HttpStatusCode.OK, response.Status);
     }
 
     [Theory]
@@ -530,13 +611,15 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData("/v1/transit/decrypt/none", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
     [InlineData("/v1/transit/rewrap/none", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
     [InlineData("/v1/transit/datakey/plaintext/none", "{}")]
-    [InlineData("/v1/transit/keys/none/rotate", "{}")]
-    public async Task Errors_MissingKey_400(string path, string body)
+    [InlineData("/v1/transit/keys/none/rotate", "{}", "key not found")]
+    [InlineData("/v1/transit/keys/none/config", "{\"deletion_allowed\":true}", "no existing key named none could be found")]
+    [InlineData("/v1/transit/keys/none/config", "{\"exportable\":true}", "no existing key named none could be found")]
+    public async Task Errors_MissingKey_400(string path, string body, string text = "encryption key not found")
     {
         Response response = await SendAsync(HttpMethod.Post, path, Full, body);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.Status);
-        Assert.Equal("encryption key not found", Error(response));
+        Assert.Equal(text, Error(response));
     }
 
     [Fact]
@@ -551,9 +634,15 @@ public sealed class TransitApiTests : IAsyncLifetime
 
         Assert.Equal("invalid ciphertext: no prefix", await DecryptErrorAsync("k", "garbage"));
         Assert.Equal("invalid ciphertext: version number could not be decoded", await DecryptErrorAsync("k", "vault:vx:AAAA"));
-        Assert.Equal("ciphertext version is disallowed by policy (too new)", await DecryptErrorAsync("k", tooNew));
+        Assert.Equal("invalid ciphertext: version is too new", await DecryptErrorAsync("k", tooNew));
         Assert.Equal("cipher: message authentication failed", await DecryptErrorAsync("k", tampered));
         Assert.Equal("invalid ciphertext: could not decode base64", await DecryptErrorAsync("k", "vault:v1:@@@@"));
+        Assert.Equal("invalid ciphertext length", await DecryptErrorAsync("k", "vault:v1:AAAA"));
+        Assert.Equal("invalid ciphertext: could not decode base64", await DecryptErrorAsync("k", good[..16] + " " + good[16..]));
+
+        // Vault's decoder skips line breaks inside the Base64.
+        Response lineBreak = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{good[..16]}\\r\\n{good[16..]}\"}}");
+        Assert.Equal(SecretBase64, lineBreak.Json.GetProperty("data").GetProperty("plaintext").GetString());
         Assert.Equal("missing ciphertext to decrypt", Error(await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, "{}")));
     }
 
@@ -579,13 +668,57 @@ public sealed class TransitApiTests : IAsyncLifetime
         Response batch = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"batch_input\":[{{\"plaintext\":\"{SecretBase64}\"}},{{\"plaintext\":\"not base64!\"}}]}}");
         Response missing = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{}");
 
+        // Vault passes on its Base64 decoder's error, with the offset of the first bad character.
         Assert.Equal(HttpStatusCode.BadRequest, single.Status);
-        Assert.Equal("failed to base64-decode plaintext", Error(single));
+        Assert.Equal("illegal base64 data at input byte 3", Error(single));
         Assert.Equal(HttpStatusCode.BadRequest, batch.Status);
         JsonElement[] results = [.. batch.Json.GetProperty("data").GetProperty("batch_results").EnumerateArray()];
         Assert.StartsWith("vault:v1:", results[0].GetProperty("ciphertext").GetString(), StringComparison.Ordinal);
-        Assert.Equal("failed to base64-decode plaintext", results[1].GetProperty("error").GetString());
+        Assert.Equal("illegal base64 data at input byte 3", results[1].GetProperty("error").GetString());
         Assert.Equal("missing plaintext to encrypt", Error(missing));
+        Assert.Equal("illegal base64 data at input byte 4", Error(await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"aGVsbG8\"}")));
+        Assert.Equal("illegal base64 data at input byte 4", Error(await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"aGVs bG8=\"}")));
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"aGVs\\r\\nbG8=\"}")).Status);
+    }
+
+    [Fact]
+    public async Task Errors_ContextNotBase64()
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+
+        Response encrypt = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"plaintext\":\"{SecretBase64}\",\"context\":\"%%%\"}}");
+        Response decrypt = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{good}\",\"context\":\"ab%c\"}}");
+        Response rewrap = await SendAsync(HttpMethod.Post, "/v1/transit/rewrap/k", Full, $"{{\"ciphertext\":\"{good}\",\"context\":\"%%%\"}}");
+        Response dataKey = await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/k", Full, "{\"context\":\"%%%\"}");
+
+        Assert.Equal("illegal base64 data at input byte 0", Error(encrypt));
+        Assert.Equal("illegal base64 data at input byte 2", Error(decrypt));
+        Assert.Equal("illegal base64 data at input byte 0", Error(rewrap));
+        Assert.Equal("failed to base64-decode context", Error(dataKey));
+    }
+
+    [Fact]
+    public async Task Errors_KeySettingsAndConfig_VaultTexts()
+    {
+        await CreateAsync("k");
+        await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/rotate", Full);
+
+        Assert.Equal("unknown key type nosuch", Error(await SendAsync(HttpMethod.Post, "/v1/transit/keys/u", Full, "{\"type\":\"nosuch\"}")));
+        Assert.Equal("convergent encryption requires derivation to be enabled", Error(await SendAsync(HttpMethod.Post, "/v1/transit/keys/u", Full, "{\"convergent_encryption\":true}")));
+        Assert.Equal("key_size is not valid for algorithm aes256-gcm96", Error(await SendAsync(HttpMethod.Post, "/v1/transit/keys/u", Full, "{\"key_size\":32}")));
+        Assert.Equal("invalid bit length", Error(await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/k", Full, "{\"bits\":100}")));
+        Assert.Equal("invalid bit length", Error(await SendAsync(HttpMethod.Post, "/v1/transit/datakey/plaintext/k", Full, "{\"bits\":0}")));
+        Assert.Equal(
+            "cannot set min decryption version of 9, latest key version is 2",
+            Error(await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/config", Full, "{\"min_decryption_version\":9}")));
+        Assert.Equal(
+            "min encryption version cannot be negative",
+            Error(await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/config", Full, "{\"min_encryption_version\":-1}")));
+        Assert.Equal(
+            "cannot set min encryption/decryption values; min encryption version of 1 must be greater than or equal to min decryption version of 2",
+            Error(await SendAsync(HttpMethod.Post, "/v1/transit/keys/k/config", Full, "{\"min_decryption_version\":2,\"min_encryption_version\":1}")));
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/u", Full)).Status);
     }
 
     [Fact]
@@ -618,18 +751,21 @@ public sealed class TransitApiTests : IAsyncLifetime
         Response response = await SendAsync(HttpMethod.Delete, "/v1/transit/keys/k", Full);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.Status);
-        Assert.Equal("deletion is not allowed for this key", Error(response));
+        Assert.Equal("error deleting policy k: deletion is not allowed for this key", Error(response));
+        Assert.Equal("error deleting policy none: could not delete key; not found", Error(await SendAsync(HttpMethod.Delete, "/v1/transit/keys/none", Full)));
     }
 
     [Theory]
     [InlineData("GET", "/v1/transit/encrypt/k", 405, "unsupported operation")]
-    [InlineData("LIST", "/v1/transit/encrypt/k", 405, "unsupported operation")]
+    [InlineData("LIST", "/v1/transit/encrypt/k", 404, "unsupported path")]
+    [InlineData("LIST", "/v1/transit/keys/k", 404, "unsupported path")]
+    [InlineData("LIST", "/v1/transit/keys/k/rotate", 404, "unsupported path")]
     [InlineData("PATCH", "/v1/transit/keys/k", 405, "unsupported operation")]
     [InlineData("GET", "/v1/transit/keys", 405, "unsupported operation")]
     [InlineData("POST", "/v1/transit/keys/k/rotate/extra", 404, "unsupported path")]
     [InlineData("POST", "/v1/transit/keys/k/trim", 404, "unsupported path")]
     [InlineData("GET", "/v1/transit/export/encryption-key/k", 404, "unsupported path")]
-    [InlineData("POST", "/v1/transit/datakey/other/k", 404, "unsupported path")]
+    [InlineData("POST", "/v1/transit/datakey/other/k", 400, "Invalid path, must be 'plaintext' or 'wrapped'")]
     [InlineData("POST", "/v1/transit/hmac/k", 404, "unsupported path")]
     [InlineData("POST", "/v1/transit", 404, "unsupported path")]
     public async Task Errors_UnsupportedPathOrMethod(string method, string path, int status, string text)
@@ -809,7 +945,7 @@ public sealed class TransitApiTests : IAsyncLifetime
             ("vault:v01:" + payload, "invalid ciphertext: version number could not be decoded"),
             ("vault:v-1:" + payload, "invalid ciphertext: version number could not be decoded"),
             ("vault:v1:" + Convert.ToBase64String(new byte[27]), "cipher: message authentication failed"),
-            ("vault:v1:" + Convert.ToBase64String(new byte[5]), "cipher: message authentication failed"),
+            ("vault:v1:" + Convert.ToBase64String(new byte[5]), "invalid ciphertext length"),
             ("vault:v1:not*base64", "invalid ciphertext: could not decode base64"),
             ("vault:v1:" + Convert.ToBase64String(tag), "cipher: message authentication failed"),
         ];
@@ -852,7 +988,7 @@ public sealed class TransitApiTests : IAsyncLifetime
     }
 
     private async Task CreateAsync(string name)
-        => Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Post, "/v1/transit/keys/" + name, Full, "{}")).Status);
+        => Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/transit/keys/" + name, Full, "{}")).Status);
 
     private async Task<JsonElement> ReadKeyAsync(string name) => (await SendAsync(HttpMethod.Get, "/v1/transit/keys/" + name, Full)).Json.GetProperty("data");
 

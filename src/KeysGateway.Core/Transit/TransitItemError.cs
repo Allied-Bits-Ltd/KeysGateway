@@ -15,7 +15,7 @@ public enum TransitItemError
     /// <summary>The ciphertext's payload is not standard padded Base64.</summary>
     BadCiphertextBase64,
 
-    /// <summary>The ciphertext's payload is shorter than a nonce plus an authentication tag.</summary>
+    /// <summary>The ciphertext's payload is shorter than a nonce.</summary>
     CiphertextTooShort,
 
     /// <summary>The ciphertext's version is below the key's minimum decryption version.</summary>

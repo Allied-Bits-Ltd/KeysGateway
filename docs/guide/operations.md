@@ -461,7 +461,7 @@ file of each project.
 | 4200 | Trace | `Vault Transit request {Method} {Path} routed: operation ..., mount ... (namespace ...), endpoint ..., key ...` | the Transit route that matched |
 | 4201 | Trace | `Vault Transit {Operation} {Mount}/{Key} body: fields [...], batch_input {BatchItems} items with fields [...]; lengths ...` | Transit body shape; field names and lengths of plaintext, ciphertext and context, never values |
 | 4202 | Debug | `Vault Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed (batch: ...); answered {Status}` | outcome of an encrypt, decrypt or rewrap request |
-| 4203 | Debug | `Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}` | a request field refused: `bad-base64`, `invalid-value`, `unsupported-field`, `missing-batch-input` |
+| 4203 | Debug | `Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}` | a request field refused: `bad-base64`, `invalid-value`, `unsupported-field`, `missing-batch-input`, `context-in-some-items` (a batch with a context in some items only) |
 | 5010 | Debug | `Reconciliation cycle started: {Count} namespaces` | cycle start |
 | 5011 | Debug | `Reconciled namespace {Namespace} in {ElapsedMs} ms: ...` | per-namespace result |
 | 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |

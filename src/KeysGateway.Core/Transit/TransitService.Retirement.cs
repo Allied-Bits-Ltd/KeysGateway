@@ -47,13 +47,13 @@ public sealed partial class TransitService
             if (document is null)
             {
                 logger.LogTransitKeyNotFound(OpDelete, mount.Path, ctx.Name);
-                throw new GatewayException(GatewayError.InvalidRequest, "could not delete key; not found"); // fixed text: Vault-compatible error that clients match on
+                throw new GatewayException(GatewayError.InvalidRequest, "error deleting policy " + ctx.Name + ": could not delete key; not found"); // fixed text: Vault-compatible error that clients match on
             }
 
             if (!document.DeletionAllowed)
             {
                 logger.LogTransitDeleteRefused(mount.Path, ctx.Name, "deletion-not-allowed");
-                throw new GatewayException(GatewayError.InvalidRequest, "deletion is not allowed for this key"); // fixed text: Vault-compatible error that clients match on
+                throw new GatewayException(GatewayError.InvalidRequest, "error deleting policy " + ctx.Name + ": deletion is not allowed for this key"); // fixed text: Vault-compatible error that clients match on
             }
 
             DateTimeOffset now = time.GetUtcNow();

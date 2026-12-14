@@ -211,12 +211,23 @@ public sealed class TransitServiceCryptoTests
     [InlineData("vault:v01:AAAA", TransitItemError.BadCiphertextVersion)]
     [InlineData("vault:v-1:AAAA", TransitItemError.BadCiphertextVersion)]
     [InlineData("vault:v1:@@@", TransitItemError.BadCiphertextBase64)]
+    [InlineData("vault:v1:AAAA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", TransitItemError.BadCiphertextBase64)]
     [InlineData("short", TransitItemError.CiphertextTooShort)]
+    [InlineData("nonce-only", TransitItemError.DecryptionFailed)]
+    [InlineData("no-tag", TransitItemError.DecryptionFailed)]
     public async Task Decrypt_Malformed_ItemError(string? ciphertext, TransitItemError expected)
     {
         using Env env = new();
         await env.CreateAsync("orders");
-        string? text = ciphertext == "short" ? TransitCiphertext.Format(1, new byte[27]) : ciphertext;
+
+        // As Vault: shorter than a nonce is a length error; a nonce without a full tag fails authentication.
+        string? text = ciphertext switch
+        {
+            "short" => TransitCiphertext.Format(1, new byte[11]),
+            "nonce-only" => TransitCiphertext.Format(1, new byte[12]),
+            "no-tag" => TransitCiphertext.Format(1, new byte[27]),
+            _ => ciphertext,
+        };
 
         IReadOnlyList<TransitItemResult> results = await env.Transit.DecryptAsync(env.Client, env.Mount, "orders", [new TransitItem { Ciphertext = text }], Ct);
 
@@ -334,7 +345,7 @@ public sealed class TransitServiceCryptoTests
     [InlineData(128, 16)]
     [InlineData(256, 32)]
     [InlineData(512, 64)]
-    [InlineData(0, 32)]
+    [InlineData(0, -1)]
     [InlineData(100, -1)]
     [InlineData(-256, -1)]
     [InlineData(1024, -1)]
@@ -348,6 +359,7 @@ public sealed class TransitServiceCryptoTests
             GatewayException ex = await Assert.ThrowsAsync<GatewayException>(
                 () => env.Transit.GenerateDataKeyAsync(env.Client, env.Mount, "orders", bits, null, true, Ct));
             Assert.Equal(GatewayError.InvalidRequest, ex.Error);
+            Assert.Equal("invalid bit length", ex.Message);
             return;
         }
 
@@ -430,21 +442,21 @@ public sealed class TransitServiceCryptoTests
     }
 
     [Fact]
-    public async Task Encrypt_AutoCreate_WithoutCreate_KeyNotFound()
+    public async Task Encrypt_AutoCreate_WithoutCreate_PermissionDenied()
     {
         using Env env = new();
         GatewayPrincipal client = env.Client with { Permissions = GatewayPermissions.TransitClient };
 
+        // As Vault: an encrypt that would create the key is a create, which the principal may not do.
         GatewayException noCreate = await Assert.ThrowsAsync<GatewayException>(() => env.Transit.EncryptAsync(
             client, env.Mount, "fresh", [new TransitItem { Plaintext = KeyMaterial.CopyFrom(Secret) }], new TransitKeySettings(), Ct));
         GatewayException notRequested = await Assert.ThrowsAsync<GatewayException>(() => env.Transit.EncryptAsync(
             env.Client, env.Mount, "fresh", [new TransitItem { Plaintext = KeyMaterial.CopyFrom(Secret) }], null, Ct));
 
-        Assert.All([noCreate, notRequested], ex =>
-        {
-            Assert.Equal(GatewayError.InvalidRequest, ex.Error);
-            Assert.Equal("encryption key not found", ex.Message);
-        });
+        Assert.Equal(GatewayError.PermissionDenied, noCreate.Error);
+        Assert.Equal("permission denied", noCreate.Message);
+        Assert.Equal(GatewayError.InvalidRequest, notRequested.Error);
+        Assert.Equal("encryption key not found", notRequested.Message);
         Assert.Null(await env.Transit.ReadKeyAsync(env.Client, env.Mount, "fresh", Ct));
         Assert.Empty(await env.RecordsAsync());
     }

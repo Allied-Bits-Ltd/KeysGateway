@@ -79,6 +79,33 @@ public sealed class TransitServiceKeyTests
         Assert.Empty(await env.RecordsAsync());
     }
 
+    [Theory]
+    [InlineData("type-unknown", "unknown key type foo")]
+    [InlineData("convergent", "convergent encryption requires derivation to be enabled")]
+    public async Task Create_RejectsWithVaultsTexts(string setting, string text)
+    {
+        using Env env = new();
+        TransitKeySettings settings = setting == "convergent" ? new() { ConvergentEncryption = true } : new() { Type = "foo" };
+
+        GatewayException ex = await Assert.ThrowsAsync<GatewayException>(() => env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", settings, Ct));
+
+        Assert.Equal(text, ex.Message);
+    }
+
+    [Fact]
+    public async Task EnsureKey_CreatesOrReturnsTheExistingKey()
+    {
+        using Env env = new();
+
+        TransitKeyInfo created = await env.Transit.EnsureKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct);
+        await env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct);
+        TransitKeyInfo existing = await env.Transit.EnsureKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct);
+
+        Assert.Equal(("orders", 1), (created.Name, created.LatestVersion));
+        Assert.Equal(2, existing.LatestVersion);
+        Assert.Equal(2, (await env.RecordsAsync()).Count);
+    }
+
     [Fact]
     public async Task Create_ExplicitDefaultType_IsAccepted()
     {
@@ -278,17 +305,21 @@ public sealed class TransitServiceKeyTests
     }
 
     [Fact]
-    public async Task RotateAndConfig_MissingKey_AnswerEncryptionKeyNotFound()
+    public async Task RotateAndConfig_MissingKey_AnswerVaultsTexts()
     {
         using Env env = new();
         GatewayException rotate = await Assert.ThrowsAsync<GatewayException>(() => env.Transit.RotateKeyAsync(env.Client, env.Mount, "nope", Ct));
         GatewayException config = await Assert.ThrowsAsync<GatewayException>(
             () => env.Transit.ConfigureKeyAsync(env.Client, env.Mount, "nope", new TransitKeyConfigChange { DeletionAllowed = true }, Ct));
-        Assert.All([rotate, config], ex =>
-        {
-            Assert.Equal(GatewayError.InvalidRequest, ex.Error);
-            Assert.Equal("encryption key not found", ex.Message);
-        });
+
+        // As Vault, the key is looked up before the settings are checked.
+        GatewayException unsupported = await Assert.ThrowsAsync<GatewayException>(
+            () => env.Transit.ConfigureKeyAsync(env.Client, env.Mount, "nope", new TransitKeyConfigChange { Exportable = true }, Ct));
+
+        Assert.All([rotate, config, unsupported], ex => Assert.Equal(GatewayError.InvalidRequest, ex.Error));
+        Assert.Equal("key not found", rotate.Message);
+        Assert.Equal("no existing key named nope could be found", config.Message);
+        Assert.Equal("no existing key named nope could be found", unsupported.Message);
         Assert.Empty(await env.RecordsAsync());
     }
 
@@ -301,16 +332,22 @@ public sealed class TransitServiceKeyTests
         await env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct);
 
         Assert.Equal(1, (await ConfigAsync(new() { MinDecryptionVersion = 0 })).MinDecryptionVersion);
-        await RefusedAsync(new() { MinDecryptionVersion = 4 });
-        await RefusedAsync(new() { MinDecryptionVersion = -1 });
-        await RefusedAsync(new() { MinEncryptionVersion = 4 });
-        await RefusedAsync(new() { MinEncryptionVersion = -1 });
+        await RefusedAsync(new() { MinDecryptionVersion = 4 }, "cannot set min decryption version of 4, latest key version is 3");
+        await RefusedAsync(new() { MinDecryptionVersion = -1 }, "min decryption version cannot be negative");
+        await RefusedAsync(new() { MinEncryptionVersion = 4 }, "cannot set min encryption version of 4, latest key version is 3");
+        await RefusedAsync(new() { MinEncryptionVersion = -1 }, "min encryption version cannot be negative");
 
         Assert.Equal(2, (await ConfigAsync(new() { MinDecryptionVersion = 2 })).MinDecryptionVersion);
-        await RefusedAsync(new() { MinEncryptionVersion = 1 });
+        await RefusedAsync(
+            new() { MinEncryptionVersion = 1 },
+            "cannot set min encryption/decryption values; min encryption version of 1 must be greater than or equal to min decryption version of 2");
         Assert.Equal(3, (await ConfigAsync(new() { MinEncryptionVersion = 3 })).MinEncryptionVersion);
         Assert.Equal(2, (await ConfigAsync(new() { MinEncryptionVersion = 2 })).MinEncryptionVersion);
-        await RefusedAsync(new() { MinDecryptionVersion = 3 }); // would leave min_encryption_version below it
+
+        // Would leave min_encryption_version below it.
+        await RefusedAsync(
+            new() { MinDecryptionVersion = 3 },
+            "cannot set min encryption/decryption values; min encryption version of 2 must be greater than or equal to min decryption version of 3");
         TransitKeyInfo both = await ConfigAsync(new() { MinDecryptionVersion = 3, MinEncryptionVersion = 3 });
         Assert.Equal((3, 3), (both.MinDecryptionVersion, both.MinEncryptionVersion));
         Assert.Equal(0, (await ConfigAsync(new() { MinEncryptionVersion = 0 })).MinEncryptionVersion);
@@ -320,11 +357,12 @@ public sealed class TransitServiceKeyTests
 
         Task<TransitKeyInfo> ConfigAsync(TransitKeyConfigChange change) => env.Transit.ConfigureKeyAsync(env.Client, env.Mount, "orders", change, Ct);
 
-        async Task RefusedAsync(TransitKeyConfigChange change)
+        async Task RefusedAsync(TransitKeyConfigChange change, string text)
         {
             TransitKeyInfo before = (await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct))!;
             GatewayException ex = await Assert.ThrowsAsync<GatewayException>(() => ConfigAsync(change));
             Assert.Equal(GatewayError.InvalidRequest, ex.Error);
+            Assert.Equal(text, ex.Message);
             TransitKeyInfo after = (await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct))!;
             Assert.Equal((before.MinDecryptionVersion, before.MinEncryptionVersion), (after.MinDecryptionVersion, after.MinEncryptionVersion));
         }

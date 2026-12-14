@@ -12,9 +12,9 @@ public enum TransitCiphertextError
     /// <summary>The key version is missing, not a plain positive decimal number, or out of range.</summary>
     BadVersion,
 
-    /// <summary>The payload is not standard padded Base64.</summary>
+    /// <summary>The payload is not standard padded Base64 (line breaks inside it are skipped, as Vault does).</summary>
     BadBase64,
 
-    /// <summary>The payload is shorter than a nonce plus an authentication tag.</summary>
+    /// <summary>The payload is shorter than a nonce.</summary>
     TooShort,
 }

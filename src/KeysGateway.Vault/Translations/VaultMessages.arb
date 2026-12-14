@@ -242,7 +242,7 @@
   },
   "LogVaultTransitFieldRefused": "Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}",
   "@LogVaultTransitFieldRefused": {
-    "description": "Reason is a code: bad-base64, invalid-value, unsupported-field, missing-batch-input. Field is a JSON property name; its value is never logged.",
+    "description": "Reason is a code: bad-base64, invalid-value, unsupported-field, missing-batch-input, context-in-some-items. Field is a JSON property name; its value is never logged.",
     "x-log-level": "Debug",
     "x-log-event-id": 4203,
     "x-log-event-name": "LogTransitFieldRefused",

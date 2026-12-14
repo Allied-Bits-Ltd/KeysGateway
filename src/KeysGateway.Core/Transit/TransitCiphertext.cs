@@ -48,22 +48,22 @@ public static class TransitCiphertext
             return false;
         }
 
-        string encoded = text[(colon + 1)..];
-        byte[] buffer = new byte[(encoded.Length / 4 * 3) + 3];
-        if (!Convert.TryFromBase64String(encoded, buffer, out int written))
+        // Base64 as Vault reads it: line breaks are skipped, other white space is an error.
+        if (!TransitBase64.TryDecode(text.AsSpan(colon + 1), out byte[] decoded))
         {
             error = TransitCiphertextError.BadBase64;
             return false;
         }
 
-        if (written < TransitCipher.NonceSize + TransitCipher.TagSize)
+        // As Vault: shorter than a nonce is a length error; a nonce without a whole tag fails authentication later.
+        if (decoded.Length < TransitCipher.NonceSize)
         {
             error = TransitCiphertextError.TooShort;
             return false;
         }
 
         version = parsed;
-        payload = buffer.AsSpan(0, written).ToArray();
+        payload = decoded;
         error = TransitCiphertextError.None;
         return true;
     }

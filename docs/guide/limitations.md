@@ -112,14 +112,15 @@ Only the following is implemented. Everything else gets a Vault-style error.
 | KV v2 metadata | `GET metadata/<path>`, `LIST` (method or `?list=true`), `POST`/`PUT metadata/<path>`, `DELETE metadata/<path>` |
 | KV v2 versions | `POST delete/<path>`, `undelete/<path>`, `destroy/<path>` |
 | KV v2 config | `GET config` only |
-| System | `GET sys/mounts`, `GET sys/mounts/<path>`, `GET sys/internal/ui/mounts[/<path>]`, `GET auth/token/lookup-self` |
+| Transit | `keys/<name>` (create, read, delete), `LIST keys`, `keys/<name>/config`, `keys/<name>/rotate`, `encrypt`, `decrypt`, `rewrap`, `datakey/plaintext` and `datakey/wrapped` (single and batch), with `aes256-gcm96` keys |
+| System | `GET sys/mounts`, `GET sys/mounts/<path>`, `GET sys/internal/ui/mounts[/<path>]`, `GET auth/token/lookup-self`, `POST`/`PUT auth/token/renew-self` |
 | Unauthenticated | `sys/health`, `sys/seal-status`, `sys/leader` |
 
 Not implemented:
 
 - **Auth methods** other than the static gateway tokens: no AppRole, certificate, Kubernetes, userpass or other methods.
   Tokens cannot be created, renewed or revoked through the API; they live in the configuration.
-- **Policies, leases, response wrapping, transit, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
+- **Policies, leases, response wrapping, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
 - **Mount management:** mounts come from the configuration (`Vault:Mounts`); they cannot be enabled, tuned or disabled
   through the API.
 - **`delete_version_after`** is reported as `0s` and not applied.
@@ -132,6 +133,32 @@ Not implemented:
   Secrets Manager and 18 KiB on Key Vault, including envelope overhead).
 
 One known status difference from HashiCorp Vault: malformed JSON gets 400 (as OpenBao does), where Vault answers 500.
+
+### Transit: deliberate differences from Vault
+
+The Transit engine was compared request by request with HashiCorp Vault 2.2.2 and OpenBao 2.7.3
+(`interop/vault-clients/transit-compare`). Statuses, error texts and response fields match, except:
+
+- **Features not implemented** are refused with 400 and a short reason, where Vault accepts them: key types other than
+  `aes256-gcm96`, `derived`, `exportable`, `allow_plaintext_backup`, a non-zero `auto_rotate_period` (also in
+  `keys/<name>/config`), a `nonce`, a non-empty `associated_data`, and an encrypt that would auto-create a derived key
+  (a context in its first item). Endpoints outside the first version (`hmac`, `sign`, `export`, `backup` and the others)
+  answer 404 `unsupported path`.
+- **Ciphertext versions** must be written as Vault writes them: `vault:v0:` and versions with leading zeros
+  (`vault:v01:`) are refused, where Vault reads them as version 1.
+- **A batch item without its `plaintext` or `ciphertext`** fails on its own (400 with the item's error), where Vault and
+  OpenBao refuse the whole request with 500.
+- **Texts on which Vault and OpenBao disagree** keep the gateway's text: a ciphertext version that is negative
+  (`vault:v-1:`), not a number, or not followed by a colon (`invalid ciphertext: version number could not be decoded`),
+  and a `nonce` on a key that does not use one.
+- **Key information** has neither Vault's `key_usages` and `latest_version_type` nor OpenBao's `soft_deleted`.
+- **`config` with `min_decryption_version: 0`** sets 1 without the warning Vault adds.
+- **`renew-self`** answers like `lookup-self` (`data`, no `auth` block): tokens are configured, so there is nothing to
+  renew.
+- **Router errors** (`permission denied`, `unsupported path`, `unsupported operation`) are sent as the bare text, as on
+  KV mounts, without Vault's `1 error occurred:` wrapping.
+- **`sys/mounts`** entries have no plugin metadata (`plugin_version`, `running_plugin_version`, `running_sha256`,
+  `deprecation_status`) and no `uuid`, as for KV mounts.
 
 ## Destroy and deletion
 

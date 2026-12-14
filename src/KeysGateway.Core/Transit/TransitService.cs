@@ -75,9 +75,22 @@ public sealed partial class TransitService : IDisposable
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns><see langword="true"/> if the key was created; <see langword="false"/> if it existed and is unchanged.</returns>
     public Task<bool> CreateKeyAsync(GatewayPrincipal principal, TransitMount mount, string name, TransitKeySettings settings, CancellationToken cancellationToken)
-        => RunAsync(OpCreate, principal, mount, name, () => CreateCoreAsync(principal, mount, name, settings, "explicit", cancellationToken));
+        => RunAsync(OpCreate, principal, mount, name, async () => (await CreateCoreAsync(principal, mount, name, settings, "explicit", cancellationToken).ConfigureAwait(false)).Created);
 
-    private async Task<bool> CreateCoreAsync(
+    /// <summary>
+    /// Creates a key with its first version unless a key with the name exists in the mount, and returns the key's
+    /// information either way, as Vault answers a create. Needs only <see cref="GatewayPermissions.Create"/>.
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="name">The key name.</param>
+    /// <param name="settings">The key settings; values the gateway does not implement are refused.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The information of the new or existing key.</returns>
+    public Task<TransitKeyInfo> EnsureKeyAsync(GatewayPrincipal principal, TransitMount mount, string name, TransitKeySettings settings, CancellationToken cancellationToken)
+        => RunAsync(OpCreate, principal, mount, name, async () => Info((await CreateCoreAsync(principal, mount, name, settings, "explicit", cancellationToken).ConfigureAwait(false)).Document));
+
+    private async Task<(bool Created, TransitKeyDocument Document)> CreateCoreAsync(
         GatewayPrincipal principal, TransitMount mount, string name, TransitKeySettings settings, string origin, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(settings);
@@ -90,7 +103,7 @@ public sealed partial class TransitService : IDisposable
             if (existing is not null)
             {
                 logger.LogTransitKeyExists(mount.Path, ctx.Name, existing.LatestVersion);
-                return false;
+                return (false, existing);
             }
 
             DateTimeOffset now = time.GetUtcNow();
@@ -111,7 +124,7 @@ public sealed partial class TransitService : IDisposable
             if (await ctx.Ns.Metadata.TryInsertAsync(key, Document(ctx, key, document), cancellationToken).ConfigureAwait(false) is not null)
             {
                 logger.LogTransitKeyCreated(ctx.Name, mount.Path, typeName, 1, origin, principal.Id);
-                return true;
+                return (true, document);
             }
 
             // Another writer created the key (or a generation) first; discard our record and look again.
@@ -250,9 +263,6 @@ public sealed partial class TransitService : IDisposable
     {
         ArgumentNullException.ThrowIfNull(change);
         Context ctx = await OpenAsync(principal, mount, name, GatewayPermissions.Lifecycle, OpConfig, cancellationToken).ConfigureAwait(false);
-        RefuseIf(ctx, OpConfig, change.Exportable == true, "exportable");
-        RefuseIf(ctx, OpConfig, change.AllowPlaintextBackup == true, "allow_plaintext_backup");
-        RefuseIf(ctx, OpConfig, change.AutoRotatePeriodSeconds is not null and not 0, "auto_rotate_period");
         for (int attempt = 0; attempt < MaxCasAttempts; attempt++)
         {
             (TransitKeyDocument? document, ETag tag, _) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
@@ -260,6 +270,11 @@ public sealed partial class TransitService : IDisposable
             {
                 throw KeyNotFound(ctx, OpConfig);
             }
+
+            // As Vault, the key is looked up before the settings are checked.
+            RefuseIf(ctx, OpConfig, change.Exportable == true, "exportable");
+            RefuseIf(ctx, OpConfig, change.AllowPlaintextBackup == true, "allow_plaintext_backup");
+            RefuseIf(ctx, OpConfig, change.AutoRotatePeriodSeconds is not null and not 0, "auto_rotate_period");
 
             TransitKeyDocument updated = ApplyConfig(ctx, document, change);
             if (updated == document)
@@ -311,7 +326,11 @@ public sealed partial class TransitService : IDisposable
         if (minEncryption > 0 && minEncryption < minDecryption)
         {
             logger.LogTransitConfigRefused(ctx.Mount.Path, ctx.Name, "below-min-decryption", ParamMinEncryption, minEncryption, document.LatestVersion, minDecryption);
-            throw Invalid(new LocalizedMessage(c => CoreMessages.TransitMinEncryptionBelowMinDecryption.Filled(c, ParamMinEncryption, minEncryption, ParamMinDecryption, minDecryption)));
+            throw new GatewayException(
+                GatewayError.InvalidRequest,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"cannot set min encryption/decryption values; min encryption version of {minEncryption} must be greater than or equal to min decryption version of {minDecryption}")); // fixed text: Vault-compatible error that clients match on
         }
 
         return document with
@@ -327,17 +346,21 @@ public sealed partial class TransitService : IDisposable
         if (value < 0)
         {
             logger.LogTransitConfigRefused(ctx.Mount.Path, ctx.Name, "negative", parameter, value, document.LatestVersion, document.MinDecryptionVersion);
-            throw Invalid(new LocalizedMessage(c => CoreMessages.TransitParameterNegative.Filled(c, parameter)));
+            throw new GatewayException(GatewayError.InvalidRequest, $"min {VersionKind(parameter)} version cannot be negative"); // fixed text: Vault-compatible error that clients match on
         }
 
         int current = string.Equals(parameter, ParamMinDecryption, StringComparison.Ordinal) ? document.MinDecryptionVersion : document.MinEncryptionVersion;
         if (value != current && value > document.LatestVersion)
         {
             logger.LogTransitConfigRefused(ctx.Mount.Path, ctx.Name, "above-latest", parameter, value, document.LatestVersion, document.MinDecryptionVersion);
-            int latest = document.LatestVersion;
-            throw Invalid(new LocalizedMessage(c => CoreMessages.TransitMinVersionAboveLatest.Filled(c, parameter, value, latest)));
+            throw new GatewayException(
+                GatewayError.InvalidRequest,
+                string.Create(CultureInfo.InvariantCulture, $"cannot set min {VersionKind(parameter)} version of {value}, latest key version is {document.LatestVersion}")); // fixed text: Vault-compatible error that clients match on
         }
     }
+
+    // "decryption" or "encryption", as Vault's config errors name the setting.
+    private static string VersionKind(string parameter) => string.Equals(parameter, ParamMinDecryption, StringComparison.Ordinal) ? "decryption" : "encryption";
 
     // Describes the changed settings for the config-changed event: "name old -> new", separated by "; ".
     private static string Changes(TransitKeyDocument before, TransitKeyDocument after)
@@ -367,6 +390,14 @@ public sealed partial class TransitService : IDisposable
     private TransitKeyType CheckSettings(Context ctx, TransitKeySettings settings)
     {
         string? typeName = settings.Type;
+
+        // Vault checks this combination before the type.
+        if (settings.ConvergentEncryption && !settings.Derived)
+        {
+            logger.LogTransitUnsupportedSetting(OpCreate, ctx.Mount.Path, ctx.Name, "convergent_encryption");
+            throw new GatewayException(GatewayError.InvalidRequest, "convergent encryption requires derivation to be enabled"); // fixed text: Vault-compatible error that clients match on
+        }
+
         switch (TransitKeyTypes.Lookup(typeName, out TransitKeyType type))
         {
             case TransitKeyTypeLookup.KnownUnsupported:
@@ -374,7 +405,7 @@ public sealed partial class TransitService : IDisposable
                 throw Invalid(new LocalizedMessage(c => CoreMessages.TransitKeyTypeNotSupported.Filled(c, typeName!)));
             case TransitKeyTypeLookup.Unknown:
                 logger.LogTransitUnsupportedSetting(OpCreate, ctx.Mount.Path, ctx.Name, "type");
-                throw Invalid(new LocalizedMessage(c => CoreMessages.TransitKeyTypeUnknown.Filled(c, typeName!)));
+                throw new GatewayException(GatewayError.InvalidRequest, "unknown key type " + typeName); // fixed text: Vault-compatible error that clients match on
         }
 
         RefuseIf(ctx, OpCreate, settings.Derived, "derived");
@@ -443,7 +474,12 @@ public sealed partial class TransitService : IDisposable
     private GatewayException KeyNotFound(Context ctx, string operation)
     {
         logger.LogTransitKeyNotFound(operation, ctx.Mount.Path, ctx.Name);
-        return new GatewayException(GatewayError.InvalidRequest, "encryption key not found"); // fixed text: Vault-compatible error that clients match on
+        return new GatewayException(GatewayError.InvalidRequest, operation switch
+        {
+            OpRotate => "key not found", // fixed text: Vault-compatible error that clients match on
+            OpConfig => "no existing key named " + ctx.Name + " could be found", // fixed text: Vault-compatible error that clients match on
+            _ => "encryption key not found", // fixed text: Vault-compatible error that clients match on
+        });
     }
 
     private static TransitKeyInfo Info(TransitKeyDocument d) => new(

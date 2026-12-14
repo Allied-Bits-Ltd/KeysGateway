@@ -74,7 +74,7 @@ public sealed partial class TransitService
     /// <param name="principal">The principal; needs <see cref="GatewayPermissions.Encrypt"/>.</param>
     /// <param name="mount">The mount.</param>
     /// <param name="name">The key name.</param>
-    /// <param name="bits">The data key length in bits: 128, 256 or 512 (0 means 256).</param>
+    /// <param name="bits">The data key length in bits: 128, 256 or 512.</param>
     /// <param name="keyVersion">The key version to encrypt with, or <see langword="null"/> or 0 for the latest.</param>
     /// <param name="includePlaintext">Whether to return the data key itself (<c>datakey/plaintext</c>).</param>
     /// <param name="cancellationToken">A cancellation token.</param>
@@ -114,7 +114,7 @@ public sealed partial class TransitService
         Context ctx = await OpenAsync(principal, mount, name, GatewayPermissions.Encrypt, OpDataKey, ct).ConfigureAwait(false);
         int length = bits switch
         {
-            0 or 256 => 32,
+            256 => 32,
             128 => 16,
             512 => 64,
             _ => 0,
@@ -122,7 +122,7 @@ public sealed partial class TransitService
         if (length == 0)
         {
             logger.LogTransitDataKeyBitsRefused(mount.Path, ctx.Name, bits);
-            throw Invalid(new LocalizedMessage(c => CoreMessages.TransitDataKeyBitsInvalid.Filled(c, bits)));
+            throw new GatewayException(GatewayError.InvalidRequest, "invalid bit length"); // fixed text: Vault-compatible error that clients match on
         }
 
         (TransitKeyDocument? document, _, _) = await LoadLiveAsync(ctx, ct).ConfigureAwait(false);
@@ -198,14 +198,13 @@ public sealed partial class TransitService
 
         if ((principal.Permissions & GatewayPermissions.Create) != GatewayPermissions.Create)
         {
+            // As Vault: an encrypt that would create the key is a create, which the principal may not do.
             logger.LogTransitAutoCreateRefused(ctx.Mount.Path, ctx.Name, principal.Id, "permission-missing-create");
-            throw KeyNotFound(ctx, OpEncrypt);
+            throw new GatewayException(GatewayError.PermissionDenied, "permission denied"); // fixed text: Vault-compatible error that clients match on
         }
 
         logger.LogTransitAutoCreate(ctx.Mount.Path, ctx.Name, principal.Id);
-        await CreateCoreAsync(principal, ctx.Mount, ctx.Name, autoCreate, "auto-created", ct).ConfigureAwait(false);
-        (document, _, _) = await LoadLiveAsync(ctx, ct).ConfigureAwait(false);
-        return document ?? throw KeyNotFound(ctx, OpEncrypt);
+        return (await CreateCoreAsync(principal, ctx.Mount, ctx.Name, autoCreate, "auto-created", ct).ConfigureAwait(false)).Document;
     }
 
     // Runs every item against one key document. On an exception, plaintext already decrypted is zeroed.

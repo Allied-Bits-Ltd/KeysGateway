@@ -46,12 +46,44 @@ public sealed class TransitCipherTests
     }
 
     [Fact]
-    public void TryParse_RejectsPayloadOf27Bytes()
+    public void TryParse_RejectsPayloadShorterThanANonce()
     {
-        string text = TransitCiphertext.Format(1, new byte[27]);
+        string text = TransitCiphertext.Format(1, new byte[11]);
 
         Assert.False(TransitCiphertext.TryParse(text, out _, out _, out TransitCiphertextError error));
         Assert.Equal(TransitCiphertextError.TooShort, error);
+    }
+
+    [Theory]
+    [InlineData(12)]
+    [InlineData(27)]
+    public void TryParse_PayloadOfANonceOrMore_IsLeftToAuthentication(int length)
+    {
+        Assert.True(TransitCiphertext.TryParse(TransitCiphertext.Format(1, new byte[length]), out _, out byte[] payload, out _));
+        Assert.Equal(length, payload.Length);
+    }
+
+    [Theory]
+    [InlineData(" ", false)]
+    [InlineData("\t", false)]
+    [InlineData("\r\n", true)]
+    [InlineData("\n", true)]
+    public void TryParse_ReadsBase64AsVaultDoes(string separator, bool accepted)
+    {
+        // Vault's Base64 decoder skips line breaks but no other white space.
+        byte[] p = RandomNumberGenerator.GetBytes(40);
+        string encoded = Convert.ToBase64String(p);
+        string text = "vault:v1:" + encoded[..8] + separator + encoded[8..];
+
+        Assert.Equal(accepted, TransitCiphertext.TryParse(text, out _, out byte[] payload, out TransitCiphertextError error));
+        if (accepted)
+        {
+            Assert.Equal(p, payload);
+        }
+        else
+        {
+            Assert.Equal(TransitCiphertextError.BadBase64, error);
+        }
     }
 
     [Fact]

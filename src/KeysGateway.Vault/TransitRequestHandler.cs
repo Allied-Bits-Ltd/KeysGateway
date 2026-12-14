@@ -38,6 +38,7 @@ namespace KeysGateway.Vault;
 public sealed class TransitRequestHandler
 {
     private const string MountType = "transit";
+    private const string DefaultKeyType = "aes256-gcm96";
     private const char PathSeparator = '/';
     private const string FieldPlaintext = "plaintext";
     private const string FieldCiphertext = "ciphertext";
@@ -78,6 +79,7 @@ public sealed class TransitRequestHandler
         Rewrap,
         DataKeyPlaintext,
         DataKeyWrapped,
+        DataKeyOther,
     }
 
     /// <summary>Returns the operation class of a request to a Transit mount, for metrics and the audit trail.</summary>
@@ -120,14 +122,22 @@ public sealed class TransitRequestHandler
         string operation = Classify(pathInMount, method, list);
         string path = mount.Path + PathSeparator + pathInMount;
         logger.LogVaultTransitRouted(method, path, operation, mount.Path, mount.Namespace.Value, area, key);
-        if (endpoint == Endpoint.None)
+        if (endpoint == Endpoint.None || (list && endpoint != Endpoint.KeyList))
         {
+            // As Vault: LIST on a path that does not list is an unknown path.
             logger.LogVaultUnsupportedPath(method, path, mount.Path, 404, area);
-            await ErrorAsync(context, 404, list ? string.Empty : "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
+            await ErrorAsync(context, 404, list && endpoint == Endpoint.None ? string.Empty : "unsupported path").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
             return;
         }
 
         bool write = !list && method is "POST" or "PUT";
+        if (endpoint == Endpoint.DataKeyOther && write)
+        {
+            logger.LogVaultUnsupportedPath(method, path, mount.Path, 400, area);
+            await ErrorAsync(context, 400, "Invalid path, must be 'plaintext' or 'wrapped'").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
+            return;
+        }
+
         bool allowed = endpoint switch
         {
             Endpoint.KeyList => list,
@@ -157,8 +167,8 @@ public sealed class TransitRequestHandler
                 context.Response.StatusCode = 204;
                 return;
             case Endpoint.Key:
-                await transit.CreateKeyAsync(principal, mount, key, ReadKeySettings(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false);
-                context.Response.StatusCode = 204;
+                // As Vault: 200 with the key's information, also when the key exists.
+                await WriteKeyInfoAsync(context, await transit.EnsureKeyAsync(principal, mount, key, ReadKeySettings(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false)).ConfigureAwait(false);
                 return;
             case Endpoint.Config:
                 await WriteKeyInfoAsync(context, await transit.ConfigureKeyAsync(principal, mount, key, ReadConfigChange(request, await ReadObjectAsync(request).ConfigureAwait(false)), ct).ConfigureAwait(false)).ConfigureAwait(false);
@@ -192,6 +202,7 @@ public sealed class TransitRequestHandler
             ["rewrap", { Length: > 0 } n] => (Endpoint.Rewrap, n),
             ["datakey", "plaintext", { Length: > 0 } n] => (Endpoint.DataKeyPlaintext, n),
             ["datakey", "wrapped", { Length: > 0 } n] => (Endpoint.DataKeyWrapped, n),
+            ["datakey", { Length: > 0 }, { Length: > 0 } n] => (Endpoint.DataKeyOther, n),
             _ => (Endpoint.None, string.Empty),
         };
         return (endpoint, area, key);
@@ -238,7 +249,8 @@ public sealed class TransitRequestHandler
         await WriteKeyInfoAsync(r.Context, info).ConfigureAwait(false);
     }
 
-    // Every standard field of Vault's key read, in Vault's (alphabetical) order; strict clients need all of them.
+    // Every standard field of Vault's key read, in Vault's (alphabetical) order; strict clients need all of them. As in
+    // Vault, the versions below min_decryption_version are archived and not listed.
     private static Task WriteKeyInfoAsync(HttpContext context, TransitKeyInfo info)
         => EnvelopeAsync(
             context,
@@ -267,7 +279,9 @@ public sealed class TransitRequestHandler
                 }
 
                 w.WriteStartObject("keys");
-                foreach ((int version, DateTimeOffset created) in info.Versions.OrderBy(v => v.Version.ToString(CultureInfo.InvariantCulture), StringComparer.Ordinal))
+                foreach ((int version, DateTimeOffset created) in info.Versions
+                    .Where(v => v.Version >= info.MinDecryptionVersion)
+                    .OrderBy(v => v.Version.ToString(CultureInfo.InvariantCulture), StringComparer.Ordinal))
                 {
                     w.WriteNumber(version.ToString(CultureInfo.InvariantCulture), created.ToUnixTimeSeconds());
                 }
@@ -292,7 +306,9 @@ public sealed class TransitRequestHandler
     {
         if (Int(r, body, "key_size") is not null and not 0)
         {
-            throw Unsupported(r, "key_size");
+            // Vault's answer for every key type the gateway has (key_size applies to HMAC keys only).
+            logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, "key_size", ReasonUnsupported);
+            throw new GatewayException(GatewayError.InvalidRequest, "key_size is not valid for algorithm " + (Str(r, body, "type") ?? DefaultKeyType)); // fixed text: Vault-compatible error that clients match on
         }
 
         foreach (string managed in (string[])["managed_key_name", "managed_key_id"])
@@ -359,12 +375,12 @@ public sealed class TransitRequestHandler
         }
 
         // A context is ignored for keys without derivation, as Vault does; it must still be Base64.
-        if (ContextLength(r, body) < 0)
+        if (ContextLength(r, body, out _) < 0)
         {
             throw BadBase64(r, FieldContext);
         }
 
-        int bits = Int(r, body, "bits") ?? 0;
+        int bits = Int(r, body, "bits") ?? 256;
         TransitDataKey dataKey = await transit.GenerateDataKeyAsync(r.Principal, r.Mount, r.Key, bits, Int(r, body, FieldKeyVersion), includePlaintext, r.Ct).ConfigureAwait(false);
         using (dataKey.Plaintext)
         {
@@ -404,6 +420,12 @@ public sealed class TransitRequestHandler
             foreach (JsonObject node in nodes)
             {
                 RefusePaddingScheme(r, node);
+            }
+
+            if (nodes.Select(n => string.IsNullOrEmpty(Str(r, n, FieldContext))).Distinct().Count() > 1)
+            {
+                logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldContext, "context-in-some-items");
+                throw new GatewayException(GatewayError.InvalidRequest, "context should be set either in all the request blocks or in none"); // fixed text: Vault-compatible error that clients match on
             }
         }
 
@@ -477,9 +499,10 @@ public sealed class TransitRequestHandler
             return;
         }
 
-        // As Vault: 400 when an item failed, unless some succeeded and the request names a valid status for that.
-        int status = failed == 0 ? 200 : 400;
-        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 1 and <= 599)
+        // As Vault: 400 when an item failed, unless some succeeded and the request names a valid status for that. A rewrap
+        // batch answers 200 whatever its items.
+        int status = failed == 0 || endpoint == Endpoint.Rewrap ? 200 : 400;
+        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 1 and <= 599 && endpoint != Endpoint.Rewrap)
         {
             status = partialFailureCode.Value;
         }
@@ -523,6 +546,10 @@ public sealed class TransitRequestHandler
         if (error is not null)
         {
             w.WriteString("error", error);
+            if (endpoint == Endpoint.Decrypt)
+            {
+                w.WriteString(FieldPlaintext, string.Empty);
+            }
         }
 
         if (item)
@@ -574,11 +601,10 @@ public sealed class TransitRequestHandler
         int? keyVersion = endpoint == Endpoint.Decrypt ? null : Int(r, node, FieldKeyVersion);
         string? ciphertext = endpoint == Endpoint.Encrypt ? null : Str(r, node, FieldCiphertext);
         bool hasNonce = !string.IsNullOrEmpty(Str(r, node, FieldNonce));
-        int contextLength = ContextLength(r, node);
+        int contextLength = ContextLength(r, node, out int contextError);
         if (contextLength < 0)
         {
-            logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldContext, ReasonBadBase64);
-            return (null, "failed to base64-decode context"); // fixed text: Vault-compatible error that clients match on
+            return (null, BadBase64Item(r, FieldContext, contextError));
         }
 
         TransitItem item = new()
@@ -599,32 +625,33 @@ public sealed class TransitRequestHandler
             throw FieldInvalid(r, FieldPlaintext);
         }
 
-        if (!TransitJson.TryGetBase64(node, FieldPlaintext, out KeyMaterial? plaintext))
+        if (!TransitJson.TryGetBase64(node, FieldPlaintext, out KeyMaterial? plaintext, out int plaintextError))
         {
             plaintext?.Dispose();
-            return (null, BadPlaintext(r));
+            return (null, BadBase64Item(r, FieldPlaintext, plaintextError));
         }
 
         // The caller owns the plaintext from here and disposes it with the item.
         return (item with { Plaintext = plaintext }, null);
     }
 
-    private string BadPlaintext(Request r)
+    // Vault passes on its Base64 decoder's error, which names the offset of the first bad character.
+    private string BadBase64Item(Request r, string field, int offset)
     {
-        logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, FieldPlaintext, ReasonBadBase64);
-        return "failed to base64-decode plaintext"; // fixed text: Vault-compatible error that clients match on
+        logger.LogVaultTransitFieldRefused(r.Operation, r.Mount.Path, r.Key, field, ReasonBadBase64);
+        return string.Create(CultureInfo.InvariantCulture, $"illegal base64 data at input byte {offset}"); // fixed text: Vault-compatible error that clients match on
     }
 
-    // The decoded length of an item's context (0 when absent or empty), or -1 when it is not Base64. The decoded bytes
-    // are zeroed at once: keys without derivation ignore the context.
-    private int ContextLength(Request r, JsonObject node)
+    // The decoded length of an item's context (0 when absent or empty), or -1 when it is not Base64 (with the offset of the
+    // error). The decoded bytes are zeroed at once: keys without derivation ignore the context.
+    private int ContextLength(Request r, JsonObject node, out int errorOffset)
     {
         if (node[FieldContext] is { } value && value.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Null))
         {
             throw FieldInvalid(r, FieldContext);
         }
 
-        bool valid = TransitJson.TryGetBase64(node, FieldContext, out KeyMaterial? context);
+        bool valid = TransitJson.TryGetBase64(node, FieldContext, out KeyMaterial? context, out errorOffset);
         using (context)
         {
             return valid ? context?.Length ?? 0 : -1;

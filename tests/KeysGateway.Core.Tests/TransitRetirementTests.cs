@@ -36,13 +36,13 @@ public sealed class TransitRetirementTests
         // Without deletion_allowed on the key.
         ex = await Assert.ThrowsAsync<GatewayException>(() => env.Transit.DeleteKeyAsync(env.Client, env.Mount, "orders", Ct));
         Assert.Equal(GatewayError.InvalidRequest, ex.Error);
-        Assert.Equal("deletion is not allowed for this key", ex.Message);
+        Assert.Equal("error deleting policy orders: deletion is not allowed for this key", ex.Message);
         AssertRefusal(logs, "deletion-not-allowed");
 
         // A missing key.
         ex = await Assert.ThrowsAsync<GatewayException>(() => env.Transit.DeleteKeyAsync(env.Client, env.Mount, "missing", Ct));
         Assert.Equal(GatewayError.InvalidRequest, ex.Error);
-        Assert.Equal("could not delete key; not found", ex.Message);
+        Assert.Equal("error deleting policy missing: could not delete key; not found", ex.Message);
 
         Assert.NotNull(await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct));
         Assert.All(await env.RecordsAsync(), r => Assert.False(r.IsDestroyed || r.IsPendingDeletion));
