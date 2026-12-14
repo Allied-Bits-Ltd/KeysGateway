@@ -316,6 +316,28 @@ if (-not $SkipRun) {
             $out = Invoke-Server $dir @('config', 'validate', '--contentRoot', $configDir)
             Check 'config validate' ($script:LastExit -eq 0) ($out -join ' | ')
 
+            # Certificates for a trial: cert create, then a configuration that uses them passes the start-up checks, which
+            # load the server certificate with its key and the client CA.
+            $generated = Join-Path $work 'generated'
+            $generatedCerts = Join-Path $generated 'certs'
+            New-Item -ItemType Directory -Path (Join-Path $generated 'data') -Force | Out-Null
+            $out = Invoke-Server $dir @('cert', 'create', '--out-dir', $generatedCerts, '--host', 'gateway.test')
+            Check 'cert create' ($script:LastExit -eq 0 -and @('ca.pem', 'server.pem', 'server.key', 'client.pem', 'client.key' |
+                    Where-Object { Test-Path -LiteralPath (Join-Path $generatedCerts $_) }).Count -eq 5) ($out -join ' | ')
+            Check 'cert create keeps no authority key' (-not (Test-Path -LiteralPath (Join-Path $generatedCerts 'ca.key')))
+            Check 'cert create prints no private key' (@($out | Where-Object { $_ -cmatch 'PRIVATE KEY' }).Count -eq 0)
+            $null = Invoke-Server $dir @('cert', 'create', '--out-dir', $generatedCerts)
+            Check 'cert create does not overwrite' ($script:LastExit -eq 2)
+            $generatedPepper = Join-Path $generated 'token-pepper'
+            $null = Invoke-Server $dir @('pepper', 'create', '--out', $generatedPepper)
+            $out = Invoke-Server $dir @('config', 'init', '--out', (Join-Path $generated 'appsettings.json'), '--backend', 'development',
+                '--data-dir', (Join-Path $generated 'data'), '--acknowledge-single-copy',
+                '--server-cert', (Join-Path $generatedCerts 'server.pem'), '--server-key', (Join-Path $generatedCerts 'server.key'),
+                '--client-ca', (Join-Path $generatedCerts 'ca.pem'), '--pepper-file', $generatedPepper,
+                '--kmip-port', "$($ports.kmip)", '--vault-port', "$($ports.vault)", '--health-port', "$($ports.health)")
+            Check 'config init with the generated certificates' ($script:LastExit -eq 0) ($out -join ' | ')
+            $out = Invoke-Server $dir @('config', 'validate', '--contentRoot', $generated)
+            Check 'config validate accepts the generated certificates' ($script:LastExit -eq 0) ($out -join ' | ')
             $out = Invoke-Server $dir @('token', 'create', '--pepper-file', $pepper, '--contentRoot', $configDir)
             $tokenLine = $out | Where-Object { $_ -match '^Token\b' } | Select-Object -First 1
             $token = if ($tokenLine) { ($tokenLine -split '\s+')[-1] } else { '' }

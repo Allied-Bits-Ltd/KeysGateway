@@ -275,6 +275,8 @@ The KMIP and Vault endpoints can share one certificate.
 without a restart. New connections use the new files. See
 [Reload without restart](configuration.md#reload-without-restart).
 
+For a trial, `KeysGateway.Server cert create --out-dir <dir> --host <gateway-host>` makes an authority, a server
+certificate and a client certificate (see [Command-line reference](cli.md#cert-create)); the installers offer it too.
 A test PKI with OpenSSL (EC P-256, as used by the container smoke test). For production, use your own CA:
 
 ```sh

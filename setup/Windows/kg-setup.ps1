@@ -41,6 +41,10 @@ param(
     [string] $InitArgsFile,
     # Copy the certificate files named in the init arguments into <ConfigDir>\certs.
     [switch] $CopyCertificates,
+    # Make certificates for a trial first (keysgateway cert create into <ConfigDir>\certs) and use them in the configuration:
+    # a certificate authority, a server certificate for -CertificateHosts (comma separated) and a client certificate.
+    [switch] $GenerateCertificates,
+    [string] $CertificateHosts,
     # A fresh installation (no earlier installation registered): Prepare checks for planted folders.
     [switch] $Fresh,
     [string] $MessageFile
@@ -832,6 +836,20 @@ function Set-KgConfiguration {
     }
     if ($InitArgsFile) {
         $choices = @(Get-Content -LiteralPath $InitArgsFile -Encoding UTF8)
+        if ($GenerateCertificates) {
+            $certsDir = Join-Path $ConfigDir 'certs'
+            $hostArguments = New-Object System.Collections.Generic.List[string]
+            foreach ($name in @($CertificateHosts -split '[,;\s]+' | Where-Object { $_ })) {
+                if ($name -notmatch '^[A-Za-z0-9._:-]{1,253}$') { Add-KgMessage 'CertificateHostInvalid' @($name); return $false }
+                $hostArguments.Add('--host'); $hostArguments.Add($name)
+            }
+            $r = Invoke-KgProcess -File (Join-Path $InstallDir $script:ServerExe) -Arguments (@('cert', 'create', '--out-dir', $certsDir) + $hostArguments.ToArray())
+            if ($r.ExitCode -ne 0) { Add-KgMessage 'CertificatesFailed' @($script:LogFile); return $false }
+            Add-KgMessage 'CertificatesGenerated' @($certsDir)
+            $choices += @('--server-cert', (Join-Path $certsDir 'server.pem'), '--server-key', (Join-Path $certsDir 'server.key'))
+            # The authority is the CA of the client certificates, which only KMIP uses.
+            if ($choices -notcontains '--no-kmip') { $choices += @('--client-ca', (Join-Path $certsDir 'ca.pem')) }
+        }
         $plan = Get-KgInitArguments -Choices $choices -ConfigDir $ConfigDir -DataDir $DataDir -LogDir $LogDir -CopyCertificates:$CopyCertificates
         foreach ($copy in $plan.Copies) {
             if (-not (Test-Path -LiteralPath $copy.Source -PathType Leaf)) { Add-KgMessage 'FileNotFound' @($copy.Source); return $false }

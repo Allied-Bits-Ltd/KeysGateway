@@ -55,6 +55,9 @@ The first release.
   installation names it with `/LICENSE=<type>` or `--license <type>`, which counts as accepting it, and refuses to run
   without it. Every package contains the texts of the two commercial licenses (`LICENSE-Commercial-Internal-Server.md`
   and `LICENSE-Commercial-Public-Server.md`) next to `LICENSE.md`.
+- `KeysGateway.Server cert create` makes a certificate authority, a server certificate and a client certificate
+  (ECDSA P-256, PEM files) for trials. The Windows installer and `install.sh` offer it where they ask for certificates, and
+  use the files in the configuration.
 - Every package contains the user guide (`docs/` in the XCOPY package and the Windows program folder,
   `/usr/share/doc/keysgateway/guide` on Linux) and links to the guide of its version online: in `README.txt`, on the
   last page of the Windows installer and in its uninstall entry, in the package descriptions and in `install.sh`.

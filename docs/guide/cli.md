@@ -7,6 +7,7 @@ entry point is `dotnet /app/KeysGateway.Server.dll`, so the same arguments follo
 |---|---|
 | `KeysGateway.Server` | run the gateway |
 | `KeysGateway.Server pepper create [--out <file>]` | create a random token pepper, printed or written to a new file (owner-only on Linux and Unix; on Windows it inherits the ACL of its folder) |
+| `KeysGateway.Server cert create --out-dir <dir> ...` | make a certificate authority, a server certificate and a client certificate for a trial installation |
 | `KeysGateway.Server token create` | create a Vault token and its hash |
 | `KeysGateway.Server kmip-credential create <username>` | create a password and hash for a KMIP header credential |
 | `KeysGateway.Server config init --out <file> ...` | write a starter configuration from non-secret inputs |
@@ -96,6 +97,40 @@ credential hash depends on it: a new pepper means new hashes for every token and
 
 `pepper`, `token` and `kmip-credential` without `create` (or `kmip-credential create` without a username) print the
 usage of the command and exit with 2; they never start the gateway.
+
+## cert create
+
+```text
+KeysGateway.Server cert create --out-dir <dir> [--host <name-or-ip>]... [--client <name>] [--days <n>] [--ca-key <file>]
+```
+
+Makes certificates for a trial installation, as PEM files in `<dir>` (created if missing): `ca.pem`, `server.pem` and
+`server.key`, and `client.pem` and `client.key`. The keys are ECDSA P-256 in PKCS#8 form, the certificates use SHA-256.
+The server certificate and the client certificate are signed by a new certificate authority; `ca.pem` is that authority.
+The command needs no configuration and makes no network call.
+
+| Option | Meaning |
+|---|---|
+| `--out-dir <dir>` | where the files go (required) |
+| `--host <name-or-ip>` | a host name or IP address that clients use to reach the gateway; repeat it for more. The first one is the subject of the server certificate. `localhost`, `127.0.0.1` and `::1` are always added |
+| `--client <name>` | the common name of the client certificate (default `kmip-client`): up to 64 letters, digits, dots, dashes, underscores and spaces |
+| `--days <n>` | how long the server and client certificates are valid, 1 to 3650 (default 365). The authority is valid for at least five years and always longer than they are |
+| `--ca-key <file>` | keep the private key of the authority in this new file. Without it the key is discarded after the certificates are signed, so no more certificates can be made with this authority |
+
+Use them like this: give `server.pem` and `server.key` to the gateway (`Kmip:CertificatePath`, `Kmip:CertificateKeyPath`,
+and the same for the Vault API), put `ca.pem` in `Kmip:TrustedClientCaPaths` so that the gateway trusts the client
+certificate, copy `client.pem` and `client.key` to the KMIP client, and make the client trust `ca.pem`. The command
+prints the SHA-256 thumbprint and the common name of the client certificate, for a client rule (`CertificateSha256` or
+`SubjectCommonName`). Every file is created exclusively (mode 0600 on Linux and macOS; on Windows it inherits the ACL of
+its directory); an existing file is never overwritten, and then nothing is written. Private keys are never printed.
+
+These certificates are for trials. Whoever has `--ca-key`'s file can make client certificates that the gateway trusts, so
+keep it away from the gateway. For production, use certificates from your own certificate authority.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the files were written |
+| 2 | a usage error (a missing or invalid option or name), or a file that is to be written already exists; nothing is written |
 
 ## token create
 
