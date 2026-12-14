@@ -160,6 +160,7 @@
   "RebuildKvVersionConflict": "Several records claim this KV version with different values; the earliest was kept. Verify it.",
   "RebuildTransitDescriptorIncomplete": "A Transit key version record without mount, key name, version or a supported key type in its descriptor.",
   "RebuildTransitVersionConflict": "Several records claim this Transit key version with different material; the earliest was kept. Verify it.",
+  "RebuildTransitOlderGeneration": "Records of an earlier generation of this Transit key (deleted, then created again) were not restored; the newest generation was.",
   "LogObjectRegistered": "Registered object {ObjectId} ({Kind}) in namespace {Namespace} for {Principal}",
   "@LogObjectRegistered": {"x-log-level": "Information", "x-log-event-id": 1001, "x-log-event-name": "LogRegistered", "placeholders": {"ObjectId": {"type": "String"}, "Kind": {}, "Namespace": {"type": "String"}, "Principal": {"type": "String"}}},
   "LogObjectMaterialRead": "Material of object {ObjectId} in namespace {Namespace} read by {Principal}",
@@ -530,6 +531,8 @@
   "@LogRebuildTransitRecovered": {"x-log-level": "Information", "x-log-event-id": 1598, "x-log-event-name": "LogRebuildTransitRecovered", "placeholders": {"Namespace": {"type": "String"}, "Key": {"type": "String"}, "Mount": {"type": "String"}, "Versions": {"type": "int"}}},
   "LogRebuildTransitVersionChosen": "Rebuild of {Namespace}: Transit {Mount}/{Key} version {Version} has {Records} records holding {Materials} different materials; using record {RecordId}",
   "@LogRebuildTransitVersionChosen": {"x-log-level": "Debug", "x-log-event-id": 1599, "x-log-event-name": "LogRebuildTransitVersionChosen", "placeholders": {"Namespace": {"type": "String"}, "Mount": {"type": "String"}, "Key": {"type": "String"}, "Version": {"type": "int"}, "Records": {"type": "int"}, "Materials": {"type": "int"}, "RecordId": {"type": "String"}}},
+  "LogRebuildTransitGenerationChosen": "Rebuild of {Namespace}: Transit {Mount}/{Key} restored from generation {Generation}; {Records, plural, one{# record} other{# records}} of earlier generations left out",
+  "@LogRebuildTransitGenerationChosen": {"x-log-level": "Debug", "x-log-event-id": 1589, "x-log-event-name": "LogRebuildTransitGenerationChosen", "placeholders": {"Namespace": {"type": "String"}, "Mount": {"type": "String"}, "Key": {"type": "String"}, "Generation": {"type": "int"}, "Records": {"type": "int"}}},
   "LogRequestAudit": "audit protocol={Protocol} principal={Principal} remote={Remote} namespace={Namespace} operation={Operation} target={Target} outcome={Outcome} detail={Detail}",
   "@LogRequestAudit": {"description": "A machine-readable key=value audit line: keep it unchanged in translations.", "x-log-level": "Information", "x-log-event-id": 9001, "x-log-event-name": "LogRequest", "placeholders": {"Protocol": {"type": "String"}, "Principal": {"type": "String"}, "Remote": {"type": "String"}, "Namespace": {"type": "String"}, "Operation": {"type": "String"}, "Target": {"type": "String"}, "Outcome": {"type": "String"}, "Detail": {"type": "String"}}}
 }

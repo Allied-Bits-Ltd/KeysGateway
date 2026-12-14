@@ -34,7 +34,9 @@ namespace KeysGateway.Core.Admin;
 /// <c>max_versions</c> and <c>cas_required</c> are not recoverable, and destroyed versions are absent.</item>
 /// <item>Transit keys are re-created from their version records with their versions and key type and default settings
 /// (<c>min_decryption_version</c>, <c>min_encryption_version</c> and <c>deletion_allowed</c> are not recoverable). A
-/// deleted key's records carry the destroyed tag, so the key stays deleted.</item>
+/// deleted key's records carry the destroyed tag, so the key stays deleted. Of a name that was deleted and created again,
+/// only the newest generation's records are restored (records without a generation count as the first); the records of
+/// earlier generations are reported, and the key keeps its generation number.</item>
 /// </list>
 /// <para>Every step is logged without material.</para>
 /// </remarks>
@@ -396,8 +398,22 @@ public sealed class MetadataRebuilder
         GatewayNamespace ns, NamespaceKeys keys, Dictionary<(string Mount, string Name), List<Candidate>> transitKeys, List<RebuildIssue> conflicts, CancellationToken ct)
     {
         List<RecoveredTransitKey> recovered = [];
-        foreach (((string mount, string name), List<Candidate> group) in transitKeys.OrderBy(p => p.Key.Mount, StringComparer.Ordinal).ThenBy(p => p.Key.Name, StringComparer.Ordinal))
+        foreach (((string mount, string name), List<Candidate> all) in transitKeys.OrderBy(p => p.Key.Mount, StringComparer.Ordinal).ThenBy(p => p.Key.Name, StringComparer.Ordinal))
         {
+            // A name deleted and created again: records of an earlier generation whose retirement never completed are
+            // not part of the live key.
+            int generation = all.Max(Generation);
+            List<Candidate> group = [.. all.Where(c => Generation(c) == generation)];
+            if (group.Count < all.Count)
+            {
+                foreach (int earlier in all.Select(Generation).Where(g => g != generation).Distinct().Order())
+                {
+                    conflicts.Add(new RebuildIssue($"{mount}/{name}@g{earlier}", CoreMessages.RebuildTransitOlderGeneration.CurrentValue));
+                }
+
+                logger.LogRebuildTransitGenerationChosen(ns.Id.Value, mount, name, generation, all.Count - group.Count);
+            }
+
             List<TransitStoredVersion> versions = [];
             foreach (IGrouping<int, Candidate> byVersion in group.GroupBy(c => c.Descriptor.TransitVersion!.Value).OrderBy(g => g.Key))
             {
@@ -430,7 +446,7 @@ public sealed class MetadataRebuilder
                 Revision = 1,
                 Mount = mount,
                 Name = name,
-                Generation = 1,
+                Generation = generation,
                 Type = TransitKeyTypes.Name(type),
                 LatestVersion = versions[^1].Version,
                 Created = versions.Min(v => v.Created),
@@ -438,10 +454,18 @@ public sealed class MetadataRebuilder
                 Versions = versions,
             };
 
-            MetaKey key = MetadataLayout.TransitKeyKey(ns.Id, MetadataLayout.TransitNameHash(keys, mount, name), 1);
-            if (await ns.Metadata.TryInsertAsync(key, MetadataLayout.TransitDocument(keys, key, document), ct).ConfigureAwait(false) is null)
+            // The key keeps its generation, so that the versions added after the rebuild carry the same generation as the
+            // restored ones. The generations before it are written as ended, without versions, as a key lookup expects.
+            for (int g = 1; g <= generation; g++)
             {
-                throw new InvalidOperationException(CoreMessages.RebuildTargetChanged.CurrentValue);
+                TransitKeyDocument written = g == generation
+                    ? document
+                    : document with { Generation = g, Deleted = true, LatestVersion = 0, Versions = [] };
+                MetaKey key = MetadataLayout.TransitKeyKey(ns.Id, MetadataLayout.TransitNameHash(keys, mount, name), g);
+                if (await ns.Metadata.TryInsertAsync(key, MetadataLayout.TransitDocument(keys, key, written), ct).ConfigureAwait(false) is null)
+                {
+                    throw new InvalidOperationException(CoreMessages.RebuildTargetChanged.CurrentValue);
+                }
             }
 
             logger.LogRebuildTransitRecovered(ns.Id.Value, name, mount, versions.Count);
@@ -450,6 +474,8 @@ public sealed class MetadataRebuilder
 
         return recovered;
     }
+
+    private static int Generation(Candidate candidate) => candidate.Descriptor.TransitGeneration ?? 1;
 
     private sealed record Candidate(string RecordId, EnvelopeHeader Header, SealedDescriptor Descriptor, string MaterialMac);
 }

@@ -53,6 +53,12 @@ public sealed record SealedDescriptor
     /// <summary>Gets the Transit key version number for Transit key versions.</summary>
     public int? TransitVersion { get; init; }
 
+    /// <summary>
+    /// Gets the generation of the Transit key for Transit key versions: deleting a key and creating the name again starts
+    /// the next generation. A rebuild restores the highest generation of each name.
+    /// </summary>
+    public int? TransitGeneration { get; init; }
+
     /// <summary>Gets the Transit key type name for Transit key versions; it fixes the split of the material.</summary>
     public string? TransitKeyType { get; init; }
 }

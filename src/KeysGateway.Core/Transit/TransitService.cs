@@ -107,7 +107,7 @@ public sealed partial class TransitService : IDisposable
             }
 
             DateTimeOffset now = time.GetUtcNow();
-            TransitStoredVersion stored = await StoreVersionAsync(ctx, OpCreate, 1, typeName, now, cancellationToken).ConfigureAwait(false);
+            TransitStoredVersion stored = await StoreVersionAsync(ctx, OpCreate, nextGeneration, 1, typeName, now, cancellationToken).ConfigureAwait(false);
             TransitKeyDocument document = new()
             {
                 Revision = 1,
@@ -225,7 +225,7 @@ public sealed partial class TransitService : IDisposable
 
             DateTimeOffset now = time.GetUtcNow();
             int version = document.LatestVersion + 1;
-            TransitStoredVersion stored = await StoreVersionAsync(ctx, OpRotate, version, document.Type, now, cancellationToken).ConfigureAwait(false);
+            TransitStoredVersion stored = await StoreVersionAsync(ctx, OpRotate, document.Generation, version, document.Type, now, cancellationToken).ConfigureAwait(false);
             TransitKeyDocument updated = document with
             {
                 Revision = document.Revision + 1,
@@ -577,7 +577,7 @@ public sealed partial class TransitService : IDisposable
     }
 
     // Generates a version's material (encryption key followed by HMAC key) and stores it as a new material record.
-    private async Task<TransitStoredVersion> StoreVersionAsync(Context ctx, string operation, int version, string typeName, DateTimeOffset now, CancellationToken ct)
+    private async Task<TransitStoredVersion> StoreVersionAsync(Context ctx, string operation, int generation, int version, string typeName, DateTimeOffset now, CancellationToken ct)
     {
         using KeyMaterial material = KeyMaterial.Generate(EncryptionKeyLength + HmacKeyLength);
         ObjectId uid = ObjectId.New();
@@ -590,6 +590,7 @@ public sealed partial class TransitService : IDisposable
             TransitMount = ctx.Mount.Path,
             TransitKey = ctx.Name,
             TransitVersion = version,
+            TransitGeneration = generation,
             TransitKeyType = typeName,
         };
         ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, material.Memory, ctx.Ns.Protector, logger, ct).ConfigureAwait(false);

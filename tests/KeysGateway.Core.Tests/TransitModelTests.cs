@@ -156,6 +156,7 @@ public sealed class TransitModelTests
             TransitMount = "transit",
             TransitKey = "orders",
             TransitVersion = 3,
+            TransitGeneration = 2,
             TransitKeyType = TransitKeyTypes.Aes256Gcm96,
         };
         ProtectedRecord record = await EnvelopeRecord.ProtectAsync(header, descriptor, new byte[64], protector, Ct);
@@ -169,6 +170,7 @@ public sealed class TransitModelTests
         Assert.Equal("transit", read.TransitMount);
         Assert.Equal("orders", read.TransitKey);
         Assert.Equal(3, read.TransitVersion);
+        Assert.Equal(2, read.TransitGeneration);
         Assert.Equal("aes256-gcm96", read.TransitKeyType);
         Assert.Null(read.KvMount);
     }
@@ -178,6 +180,15 @@ public sealed class TransitModelTests
     {
         string json = System.Text.Json.JsonSerializer.Serialize(new SealedDescriptor(), CoreJson.Options);
         Assert.DoesNotContain("transit", json, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SealedDescriptor_WithoutTransitGeneration_StillParses()
+    {
+        const string json = "{\"format\":1,\"transitMount\":\"transit\",\"transitKey\":\"orders\",\"transitVersion\":3,\"transitKeyType\":\"aes256-gcm96\"}";
+        SealedDescriptor read = System.Text.Json.JsonSerializer.Deserialize<SealedDescriptor>(json, CoreJson.Options)!;
+        Assert.Equal(("transit", "orders", 3), (read.TransitMount, read.TransitKey, read.TransitVersion));
+        Assert.Null(read.TransitGeneration);
     }
 
     [Fact]

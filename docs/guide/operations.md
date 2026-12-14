@@ -380,6 +380,7 @@ file of each project.
 | 1561 | Debug | Transit datakey {Mount}/{Key} refused: invalid-bits {Bits} | Transit datakey refused: invalid-bits |
 | 1562 | Debug | Transit datakey {Mount}/{Key}: {Length}-byte data key encrypted un... | Transit data key generated (length, version, plaintext returned) |
 | 1563 | Trace | Transit {Operation} {Mount}/{Key}: {Items} items; {PlaintextBytes}... | Transit request shape: item count, lengths of plaintext, ciphertext and context |
+| 1589 | Debug | Rebuild of {Namespace}: Transit {Mount}/{Key} restored from gener... | Rebuild: a Transit key restored from its newest generation, and how many records of earlier generations were left out |
 | 1591 | Debug | Transit delete {Mount}/{Key} refused: {Reason} | Transit delete refused: deletion-not-allowed, destruction-disabled |
 | 1593 | Debug | Transit {Mount}/{Key} version {Version}: material record {RecordI... | Transit retirement: record tagged destroyed |
 | 1594 | Debug | Transit {Mount}/{Key} version {Version}: deletion of material rec... | Transit retirement: backend deletion requested |

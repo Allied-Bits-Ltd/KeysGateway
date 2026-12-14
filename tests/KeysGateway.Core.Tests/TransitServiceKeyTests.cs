@@ -449,6 +449,7 @@ public sealed class TransitServiceKeyTests
         Assert.Equal("transit", descriptor.TransitMount);
         Assert.Equal("orders", descriptor.TransitKey);
         Assert.Equal(1, descriptor.TransitVersion);
+        Assert.Equal(1, descriptor.TransitGeneration);
         Assert.Equal("aes256-gcm96", descriptor.TransitKeyType);
     }
 
