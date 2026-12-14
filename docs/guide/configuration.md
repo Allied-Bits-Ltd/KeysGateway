@@ -472,13 +472,16 @@ CredentialUsername and CredentialPasswordHash, or neither.", "The password hash 
 | Name | Grants |
 |---|---|
 | `Read` | read key material (KMIP Get, Vault read) |
-| `ReadMetadata` | read metadata and attributes (KMIP Get Attributes, Vault metadata) |
-| `Locate` | find objects (KMIP Locate, Vault list) |
-| `Create` | create or register objects (KMIP Register and Create, Vault write) |
+| `ReadMetadata` | read metadata and attributes (KMIP Get Attributes, Vault metadata, Transit key information) |
+| `Locate` | find objects (KMIP Locate, Vault and Transit list) |
+| `Create` | create or register objects (KMIP Register and Create, Vault write, Transit key create; with Transit `encrypt` it also lets a missing key be created) |
 | `ModifyAttributes` | modify attributes |
-| `Lifecycle` | lifecycle changes other than Destroy (Activate, Revoke; Vault soft delete and undelete) |
-| `Destroy` | destroy objects; also needs `AllowDestroy` on the namespace |
+| `Lifecycle` | lifecycle changes other than Destroy (Activate, Revoke; Vault soft delete and undelete; Transit key rotate and config) |
+| `Destroy` | destroy objects (also Vault destroy and Transit key delete); also needs `AllowDestroy` on the namespace |
 | `Admin` | administrative operations |
+| `Encrypt` | Transit `encrypt`, `datakey` and (with `Decrypt`) `rewrap` |
+| `Decrypt` | Transit `decrypt` and (with `Encrypt`) `rewrap` |
+| `TransitClient` | shorthand for `Encrypt`, `Decrypt` and `ReadMetadata`, the permissions of an application that encrypts and decrypts with Transit keys |
 | `DatabaseClient` | shorthand for `Read`, `ReadMetadata`, `Locate` and `Create`, the permissions of a database client such as pg_tde |
 
 ### `Vault`
@@ -539,7 +542,7 @@ Reload: no.
 | `TokenHash` | string | empty | The keyed hash of the token: 64 hexadecimal characters from `token create`. |
 | `Namespace` | string | empty | A configured namespace. Required. |
 | `Permissions` | list of strings | `DatabaseClient` | Permission names (see the [permissions table](#kmipclientrules)). An empty list means `DatabaseClient`. |
-| `Mounts` | list of strings | empty | Mount paths the token may use. Empty means every mount of its namespace. |
+| `Mounts` | list of strings | empty | Mount paths the token may use. Empty means every mount of its namespace, KV and Transit mounts alike: name the mounts in each token. |
 
 Clients send the token as `X-Vault-Token` or `Authorization: Bearer`. The token itself never appears in the
 configuration or the logs.
@@ -604,11 +607,12 @@ Reload: no.
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `PlaintextTtl` | time span | `00:00:00` | How long decrypted material stays in memory: 0 (off) to 5 minutes. It absorbs bursts and short KEK outages, at the cost of plaintext keys held in process memory for that long. |
-| `TransitKeyTtl` | time span | `00:15:00` | How long an unwrapped Transit key version stays in memory: 0 (off) to 24 hours. The key document is still read fresh for every request, so a rotation or a raised `min_decryption_version` applies at once, also with a warm cache. |
-| `TransitKeyCapacity` | integer | `10000` | The most Transit key versions held in memory: 0 (off) to 1,000,000. When the cache is full, expired entries go first, then the oldest. |
+| `TransitKeyTtl` | time span | `00:15:00` | How long an unwrapped Transit key version stays in memory: 0 (off) to 24 hours. The cache holds unwrapped key material in process memory. The key document is still read fresh for every request, so a rotation or a raised `min_decryption_version` applies at once, also with a warm cache. |
+| `TransitKeyCapacity` | integer | `10000` | The most unwrapped Transit key versions held in memory: 0 (off) to 1,000,000. When the cache is full, expired entries go first, then the oldest. |
 
-When the cache is on, the server logs a warning at start-up. Metadata is still read fresh for every request, and
-Destroy evicts the object at once on the instance that destroyed it. Validation: "Cache: PlaintextTtl must be from 0
+When the plaintext cache is on, the server logs a warning at start-up; the Transit key cache logs no such warning, although it also
+holds key material in memory. Metadata is still read fresh for every request, and Destroy evicts the object at once on
+the instance that destroyed it (for Transit, the destroyed key version). Validation: "Cache: PlaintextTtl must be from 0
 (off) to 5 minutes." The Transit settings are validated the same way: "Cache: TransitKeyTtl must be from 0 (off) to 24
 hours." and "Cache: TransitKeyCapacity must be from 0 (off) to 1,000,000."
 

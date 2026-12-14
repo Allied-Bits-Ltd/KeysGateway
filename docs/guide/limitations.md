@@ -120,6 +120,9 @@ Not implemented:
 
 - **Auth methods** other than the static gateway tokens: no AppRole, certificate, Kubernetes, userpass or other methods.
   Tokens cannot be created, renewed or revoked through the API; they live in the configuration.
+- **Transit beyond encryption with `aes256-gcm96` keys:** no other key types (RSA, ECDSA, Ed25519, ChaCha20, HMAC keys),
+  no derived or convergent keys, no automatic rotation, and none of the endpoints `hmac`, `sign`, `verify`, `hash`,
+  `random`, `export`, `backup`, `restore`, `trim`, `cache-config` and `keys/<name>/import`.
 - **Policies, leases, response wrapping, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
 - **Mount management:** mounts come from the configuration (`Vault:Mounts`); they cannot be enabled, tuned or disabled
   through the API.
@@ -151,6 +154,8 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 - **Texts on which Vault and OpenBao disagree** keep the gateway's text: a ciphertext version that is negative
   (`vault:v-1:`), not a number, or not followed by a colon (`invalid ciphertext: version number could not be decoded`),
   and a `nonce` on a key that does not use one.
+- **A request with both `type` and `key_size`** is checked for `key_size` first, so the error text can differ from
+  Vault's.
 - **Key information** has neither Vault's `key_usages` and `latest_version_type` nor OpenBao's `soft_deleted`.
 - **`config` with `min_decryption_version: 0`** sets 1 without the warning Vault adds.
 - **`renew-self`** answers like `lookup-self` (`data`, no `auth` block): tokens are configured, so there is nothing to
@@ -186,8 +191,12 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
   SQLite to a future PostgreSQL store.
 - **No KEK re-wrap job.** Records keep the KEK version they were wrapped with. AWS automatic rotation and Azure key
   versions keep old records readable; there is no tool to re-wrap them under a new key.
-- **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names and KV versions as they were created.
-  Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata, `max_versions`) are lost.
+- **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names, KV versions and Transit key versions
+  as they were created. Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata,
+  `max_versions`, the Transit settings `min_decryption_version`, `min_encryption_version` and `deletion_allowed`) are lost.
+- **Rebuild and deleted Transit keys.** A rebuild cannot tell generations apart when old records were never retired (the
+  same as for KV): the version records of a deleted key and of a later key with the same name are merged, and for a
+  version number that both have, the earliest record is kept and a conflict is reported.
 
 ## Security residuals
 
@@ -196,6 +205,8 @@ These are summarized here; details are in [security.md](security.md#accepted-ris
 - Rollback of non-destroy changes in the metadata store is not detected.
 - Caches are per instance: another instance can serve a copy cached before a Destroy until restart or eviction
   (ciphertext cache) or for at most 5 minutes (plaintext cache).
+- Transit keys are held unwrapped in process memory while they are cached (15 minutes by default). The key document is
+  read fresh for every request, so a rotation, a deletion or a raised `min_decryption_version` still applies at once.
 - Without `RootKeyCheck`, an Azure RSA KEK allows root-key substitution by someone with store-write access and the public
   key.
 - The KMIP client of pg_tde 2.3.0 does not verify the server certificate.

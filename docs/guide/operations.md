@@ -367,8 +367,8 @@ file of each project.
 | 1541 | Trace | Transit {Mount}/{Key}: no live key ({Generations} earlier generati... | Transit key document absent |
 | 1542 | Trace | Transit {Operation} {Mount}/{Key}: lost a compare-and-swap to a co... | Transit compare-and-swap retry |
 | 1550 | Debug | Transit {Operation} {Mount}/{Key}: version {Version} used (request... | Transit key version chosen (requested, latest, min decrypt/encrypt); once per version and request |
-| 1551 | Debug | Transit {Operation} {Mount}/{Key} refused: {Reason} (version {Vers... | Transit item refused, with its reason code |
-| 1552 | Trace | Transit {Operation} {Mount}/{Key}: batch item {Index}: {Outcome} (... | Transit batch item outcome (ok or reason code) |
+| 1551 | Debug | Transit {Operation} {Mount}/{Key} refused: {Reason} (version {Vers... | Transit item refused, with its reason code; logged for single-item requests only (a batch logs its refused items at Trace as 1552 and the counts at Debug as 1553) |
+| 1552 | Trace | Transit {Operation} {Mount}/{Key}: batch item {Index}: {Outcome} (... | Transit batch item outcome (ok or reason code); batches only |
 | 1553 | Debug | Transit {Operation} {Mount}/{Key}: {Items} items, {Failed} failed ... | Transit request outcome: items, failed items by reason, duration |
 | 1554 | Debug | Transit {Mount}/{Key}: version {Version} taken from the key cache | Transit key version taken from the key cache |
 | 1555 | Debug | Transit {Mount}/{Key}: version {Version} not in the key cache; rea... | Transit key version not in the key cache |
@@ -467,7 +467,7 @@ file of each project.
 | 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |
 | 5013 | Debug | `Namespace {Namespace} skipped by the reconciler ...` | skipped namespace |
 | 5014 | Debug | `Reconciliation cycle completed in {ElapsedMs} ms ...` | cycle end |
-| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration |
+| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration; the steps are `lookup`, `abandon-registrations`, `retire-objects`, `retire-kv` and `retire-transit` |
 | 5110 | Debug | `Material store backup of backend {Backend} scheduled ...` | backup schedule |
 | 5111 | Debug | `Material store backup of backend {Backend} written to {File} in {ElapsedMs} ms` | backup succeeded |
 | 5112 | Debug | `Material store backup of backend {Backend} failed at step {Step} ...` | which step failed |
@@ -640,7 +640,9 @@ they match.
   deletion;
 - with `--deep`, that every live material record decrypts and matches its MAC. This costs one KEK call per record.
 
-Findings never contain key material, secret values or names. The check only reads.
+Findings never contain key material, secret values or names. The check only reads. Its report counts the Transit key
+documents (one per key generation, deleted ones included) and the Transit key versions next to the objects and KV
+secrets; the summary line that `admin check` prints does not show these two counts yet.
 
 | Code | Severity | Meaning |
 |---|---|---|
@@ -691,6 +693,7 @@ Recovered; each KV secret with its versions; each Transit key with its versions 
 later change (activation, revocation, attribute and name changes), soft deletions, KV settings (`max_versions`,
 `cas_required` and custom metadata return to defaults) and Transit key settings (`min_decryption_version`,
 `min_encryption_version` and `deletion_allowed` return to defaults).
+The rebuild report lists the recovered Transit keys; the summary line that `admin rebuild-metadata` prints does not count them yet.
 Destroyed and pending-deletion records are skipped and never come back. If two objects claim one name, the newest gets
 it. The rebuild creates a new root key.
 
@@ -759,7 +762,8 @@ For a KMIP object:
 The reconciler runs in every instance every `ReconcileInterval` (default 5 minutes). In each namespace it abandons
 interrupted registrations and removes their orphaned material, and it advances the material retirement of destroyed
 objects, destroyed KV versions and the versions of deleted Transit keys; if the backend was unavailable at destroy time,
-it retries. The work is idempotent. Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
+it retries. The work is idempotent. The step `retire-transit` advances the retirement of the material records of deleted Transit
+keys, as `retire-kv` does for KV (events 1593-1597 at Debug show each record). Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
 the material retirement ...` of objects, of KV versions and of Transit key versions), 5002 (`Reconciler failed in
 namespace ...`).
 

@@ -12,6 +12,15 @@ has no matching heading and uses that section as the release notes.
 
 ### Added
 
+- Vault-compatible API: a Transit secrets engine. A `Vault:Mounts` entry with `Type: Transit` serves `aes256-gcm96` keys
+  with versions: `encrypt`, `decrypt`, `rewrap` and `datakey` (single and batch), and key create, read, list, rotate,
+  config and delete. Requests and answers follow Vault's, and the differences are listed in the limitations guide. Tested
+  with the `vault` and `bao` CLIs, hvac, VaultSharp, Spring Vault, the vault-kubernetes-kms plugin with Kubernetes KMS v2,
+  and Confluent client-side field encryption.
+- New permissions `Encrypt` and `Decrypt` (`rewrap` needs both), and `TransitClient`, a preset of `Encrypt`, `Decrypt` and
+  `ReadMetadata`.
+- Operations: Transit events 1500-1599 (core) and 4200-4299 (Vault API), the Transit operation classes in metrics and
+  audit events, the `retire-transit` reconciler step, and Transit keys in `admin check` and `admin rebuild-metadata`.
 - Vault-compatible API: `Vault:Mounts` entries take a `Type` (`Kv`, the default, or `Transit`) and a `Description`;
   `sys/mounts` lists Transit mounts with the type `transit`.
 - Vault-compatible API: `Cache:TransitKeyTtl` (default 15 minutes, 0 to 24 hours) and `Cache:TransitKeyCapacity`
@@ -19,6 +28,13 @@ has no matching heading and uses that section as the release notes.
   not share a path, whatever their types.
 - Vault-compatible API: `auth/token/renew-self` answers like `lookup-self` (the tokens are configured, so there is
   nothing to renew).
+
+### Changed
+
+- Vault-compatible API: two mounts of one namespace can no longer have the same path. A configuration that has them is
+  refused at start-up.
+- For hosts that use the libraries: the constructor of `VaultRequestHandler` now requires a `TransitRequestHandler`. A
+  host that builds the handler itself must also register `TransitService` and `TransitRequestHandler`.
 
 ## [1.0.0] - 2026-12-13
 

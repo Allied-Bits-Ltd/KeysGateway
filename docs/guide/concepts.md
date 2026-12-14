@@ -10,7 +10,7 @@ KeysGateway is a key server for database encryption clients. Its main client is 
 protocols and keeps the keys in a cloud key service, a cloud secret store or a local database:
 
 - a **KMIP server** (TTLV over mutual TLS, KMIP 1.0 to 1.4 and 2.0);
-- a **HashiCorp-Vault-compatible API** (KV version 2 secrets engine, static tokens, over HTTPS).
+- a **HashiCorp-Vault-compatible API** (KV version 2 secrets engine and Transit engine, static tokens, over HTTPS).
 
 Clients get their raw key bytes back. pg_tde, for example, uses the key it fetches as its own wrapping key. The gateway
 never stores those bytes in clear: each key is encrypted with a fresh data key, and that data key is wrapped by a
@@ -25,7 +25,7 @@ flowchart LR
   subgraph Gateway[KeysGateway process]
     K[KMIP listener<br/>mTLS, port 5696]
     V[Vault API<br/>HTTPS, port 8200]
-    C[Core services<br/>objects, KV, envelope, MACs]
+    C[Core services<br/>objects, KV, Transit, envelope, MACs]
     R[Reconciler]
     H[Health / readiness]
   end
@@ -48,12 +48,12 @@ flowchart LR
 | Transport | TTLV over TLS 1.2 or 1.3 with a mandatory client certificate | HTTP/1.1 or HTTP/2 over TLS 1.2 or 1.3 |
 | Default port | 5696 (`Kmip:Port`) | 8200 (`Vault:Url`) |
 | Who the client is | the first client rule that matches its certificate | the static token it presents |
-| What it stores | managed objects: symmetric keys, Secret Data, Opaque Objects | KV v2 secrets with versions |
-| Versions | KMIP 1.0, 1.1, 1.2, 1.3, 1.4 and 2.0 | KV v2 plus a small set of `sys/` endpoints |
+| What it stores | managed objects: symmetric keys, Secret Data, Opaque Objects | KV v2 secrets with versions; Transit keys with versions |
+| Versions | KMIP 1.0, 1.1, 1.2, 1.3, 1.4 and 2.0 | KV v2 and Transit plus a small set of `sys/` endpoints |
 | pg_tde provider | `pg_tde_add_*_key_provider_kmip` | `pg_tde_add_*_key_provider_vault_v2` |
 
 Both run in one process. You can turn either off (`Kmip:Enabled`, `Vault:Enabled`). The two protocols do not share
-objects: a key registered over KMIP is not visible as a KV secret, and the reverse.
+objects: a key registered over KMIP is not visible as a KV secret or a Transit key, and the reverse.
 
 Client set-up for each protocol is in [clients.md](clients.md).
 
@@ -92,21 +92,25 @@ response, and then the connection is closed.
 **Vault principals.** A client sends a token in `X-Vault-Token` or `Authorization: Bearer`. Tokens are created with
 `KeysGateway.Server token create`. The configuration holds only a keyed hash of each token (`Vault:Tokens:<n>:TokenHash`).
 Each token names a namespace, its permissions, and the mounts it may use (empty means every mount of its namespace).
-A missing or unknown token gets 403 `permission denied`.
+A missing or unknown token gets 403 `permission denied`. A mount is either a KV mount or a Transit mount; the mount
+list of a token may name both kinds, and an empty list covers both.
 
 **Permissions.** Rules and tokens list permissions by name. The default for both is `DatabaseClient`.
 
-| Permission | KMIP operations | Vault operations |
-|---|---|---|
-| `Read` | Get | read `data/` |
-| `ReadMetadata` | Get Attributes, Get Attribute List | read `metadata/<path>` |
-| `Locate` | Locate | LIST `metadata/` |
-| `Create` | Register, Create | write `data/` (POST, PUT; PATCH also needs `Read`) |
-| `ModifyAttributes` | Add, Modify, Delete and Set Attribute | write `metadata/<path>` |
-| `Lifecycle` | Activate, Revoke; changing Activation or Deactivation Date (with `ModifyAttributes`) | soft delete, undelete |
-| `Destroy` | Destroy (also needs `AllowDestroy` on the namespace) | `destroy/`, delete `metadata/` (also needs `AllowDestroy`) |
-| `Admin` | defined, not used by any operation today | defined, not used by any operation today |
-| `DatabaseClient` | shorthand for `Read`, `ReadMetadata`, `Locate`, `Create` | same |
+| Permission | KMIP operations | Vault KV operations | Vault Transit operations |
+|---|---|---|---|
+| `Read` | Get | read `data/` | none |
+| `ReadMetadata` | Get Attributes, Get Attribute List | read `metadata/<path>` | read `keys/<name>` |
+| `Locate` | Locate | LIST `metadata/` | LIST `keys` |
+| `Create` | Register, Create | write `data/` (POST, PUT; PATCH also needs `Read`) | create `keys/<name>`; also lets `encrypt` create a missing key |
+| `ModifyAttributes` | Add, Modify, Delete and Set Attribute | write `metadata/<path>` | none |
+| `Lifecycle` | Activate, Revoke; changing Activation or Deactivation Date (with `ModifyAttributes`) | soft delete, undelete | `keys/<name>/rotate`, `keys/<name>/config` |
+| `Destroy` | Destroy (also needs `AllowDestroy` on the namespace) | `destroy/`, delete `metadata/` (also needs `AllowDestroy`) | delete `keys/<name>` (also needs `AllowDestroy` and the key's `deletion_allowed`) |
+| `Encrypt` | none | none | `encrypt/`, `datakey/`, and `rewrap/` (which also needs `Decrypt`) |
+| `Decrypt` | none | none | `decrypt/`, and `rewrap/` (which also needs `Encrypt`) |
+| `Admin` | defined, not used by any operation today | defined, not used by any operation today | defined, not used by any operation today |
+| `DatabaseClient` | shorthand for `Read`, `ReadMetadata`, `Locate`, `Create` | same | create, read and list keys |
+| `TransitClient` | none | none | shorthand for `Encrypt`, `Decrypt`, `ReadMetadata`: what an application that only encrypts and decrypts needs |
 
 KMIP Query and Discover Versions need no permission, but they still need a certificate that matches a rule.
 
@@ -180,6 +184,40 @@ Each mount has a write policy (`Vault:Mounts:<n>:WritePolicy`):
 | `Versioned` | Standard Vault semantics. Every write creates a version. |
 
 The supported endpoints are listed in [limitations.md](limitations.md#vault-api-coverage).
+
+## Transit keys (Vault)
+
+A Vault mount whose `Type` is `Transit` (`Vault:Mounts:<n>:Type`) serves Vault's Transit engine: encryption as a
+service. The client never sees the key. It sends data to `encrypt` and keeps the ciphertext it gets back, and later
+sends that ciphertext to `decrypt`. Applications use it to wrap their own data keys, and some products use it as their
+key service.
+
+- **A key** has a name inside its mount, a type (`aes256-gcm96`: AES-256-GCM with a random 12-byte nonce and no
+  additional data) and settings. It is created with `keys/<name>`, or by the first `encrypt` to a name that does not
+  exist yet, when the token also has `Create`. Keys of different mounts are independent, also when they have the same
+  name, and a Transit key never collides with a KV path.
+- **The key document** holds the settings (`min_decryption_version`, `min_encryption_version`, `deletion_allowed`) and
+  the list of versions. It lives in the metadata store and is signed with a MAC like every other metadata document, so a
+  document that was changed or replaced is detected. It is read fresh for every request.
+- **Versions.** `rotate` adds a version (at most 1,000 per key). `encrypt` uses the latest version, or the version the
+  request names (not below `min_encryption_version`). Raising `min_decryption_version` makes the gateway refuse older
+  versions at once, on every instance. Each version has its own material record in the material store, enveloped like
+  every other record: encrypted under its own data key, which the KEK wraps.
+- **The ciphertext** is `vault:v<N>:` followed by the standard base64 of the 12-byte nonce, the encrypted data and the
+  16-byte tag. `<N>` is the version of the key that made it, so `decrypt` and `rewrap` pick the right version themselves.
+  `rewrap` decrypts and encrypts again under the latest version without the plaintext leaving the gateway.
+- **Batches and data keys.** Every encrypt, decrypt and rewrap request can carry up to 1,000 items (`batch_input`).
+  `datakey/plaintext/<name>` and `datakey/wrapped/<name>` generate a random data key of 128, 256 (the default) or 512
+  bits and return it encrypted, and for `plaintext` also in clear.
+- **The key cache.** The gateway does the encryption itself. To avoid a KMS call per request it keeps unwrapped key
+  versions in process memory (`Cache:TransitKeyTtl`, `Cache:TransitKeyCapacity`; see [Caching](#caching)). A cached
+  version is used only while the freshly read key document still lists it with the same material MAC.
+- **Deleting a key** needs `Destroy`, `AllowDestroy` on the namespace and `deletion_allowed` on the key. All its versions
+  are then destroyed under the namespace's destroy policy. Creating the name again starts a new, unrelated key:
+  ciphertext made by the old key can no longer be decrypted.
+
+The supported endpoints are listed in [limitations.md](limitations.md#vault-api-coverage), and how Transit differs from
+Vault in [Transit: deliberate differences from Vault](limitations.md#transit-deliberate-differences-from-vault).
 
 ## Metadata and material
 
@@ -305,6 +343,7 @@ identifiers, so a backend name reservation during a recovery window never blocks
 |---|---|---|---|
 | Ciphertext cache | encrypted material records, LRU by count | on, 10,000 records per backend | `Backends:<n>:Store:CacheCapacity` (0 turns it off) |
 | Plaintext cache | decrypted material in pinned memory, zeroed on eviction | off | `Cache:PlaintextTtl`, 0 to 5 minutes |
+| Transit key cache | unwrapped Transit key versions in pinned memory, zeroed on eviction | on, 15 minutes, 10,000 versions | `Cache:TransitKeyTtl`, 0 to 24 hours; `Cache:TransitKeyCapacity`, 0 to 1,000,000 (0 turns either off) |
 | Namespace keys | the unwrapped root key and derived keys | always, per process | none |
 
 Metadata is always read fresh. State, permissions and Destroy are checked on every request, before any cached material
@@ -312,7 +351,10 @@ is used. Cached plaintext is checked against the material MAC before it is retur
 cached copies at once.
 
 The plaintext cache absorbs bursts and short KEK outages. The price is plaintext in process memory for up to the TTL.
-The gateway logs a warning at start-up when it is on.
+The gateway logs a warning at start-up when the plaintext cache is on. The Transit key cache holds unwrapped key
+material in process memory in the same way, but it is on by default and logs no such warning. It is not the plaintext
+cache and is set separately. When a Transit key version is destroyed, the instance that did it removes its cached copy at
+once.
 
 Caches are per process. Another instance can keep serving a copy it cached before a Destroy: until it restarts or evicts
 the entry (ciphertext cache), or until the TTL ends (plaintext cache). See [security.md](security.md#accepted-risks).
@@ -392,3 +434,22 @@ pg_tde reads a key with `GET /v1/<mount>/data/<name>` and takes `data.data.key` 
    against the material MAC, exactly as for KMIP.
 6. **Response.** The Vault JSON envelope with `data` and `metadata`, `Cache-Control: no-store`. The response buffer is
    zeroed after use. One audit event is written.
+
+## Request walk-through: a Transit encrypt
+
+An application encrypts a data key with `POST /v1/<mount>/encrypt/<key>` and a body such as
+`{"plaintext": "<base64>"}`, on a Transit mount.
+
+1. **HTTPS, path, token and mount** are handled as for a KV read. The mount is resolved by longest prefix among the
+   token's own mounts, and a mount of type `Transit` hands the request to the Transit engine.
+2. **Permission.** The gateway checks `Encrypt`, reads the key document of the key in that namespace and mount, and
+   verifies its MAC. A key that does not exist is created at this point only if the token also has `Create`; otherwise the
+   request fails.
+3. **Version.** It picks the latest version, or the one the request names if it is allowed by `min_encryption_version`.
+4. **Key.** If the key cache holds that version, and the key document still lists it with the same material MAC, the
+   cached key is used. Otherwise the gateway reads the material record, unwraps its data key with the KEK (one KMS
+   `Decrypt` or Key Vault `UnwrapKey` call), decrypts the key and caches it.
+5. **Encryption.** AES-256-GCM in the gateway process, with a fresh random nonce.
+6. **Response.** `{"data": {"ciphertext": "vault:v<N>:...", "key_version": <N>}}`, `Cache-Control: no-store`. The plaintext
+   and the key copies made for the request are zeroed. One audit event is written; it names the mount, the endpoint and
+   the key, never the data.
