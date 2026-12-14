@@ -145,7 +145,7 @@
   "RebuildTargetChanged": "Der Ziel-Metadatenspeicher hat sich während des Neuaufbaus geändert; verwendet ihn ein Gateway?",
   "RebuildKvVersionConflict": "Mehrere Datensätze beanspruchen diese KV-Version mit unterschiedlichen Werten; der früheste wurde behalten. Überprüfen Sie ihn.",
   "RebuildTransitDescriptorIncomplete": "Ein Datensatz einer Transit-Schlüsselversion ohne Mount, Schlüsselnamen, Version oder unterstützten Schlüsseltyp in seinem Deskriptor.",
-  "RebuildTransitOlderGeneration": "Datens�tze einer fr�heren Generation dieses Transit-Schl�ssels (gel�scht und neu erstellt) wurden nicht wiederhergestellt; die neueste Generation wurde es.",
+  "RebuildTransitOlderGeneration": "Datensätze einer früheren Generation dieses Transit-Schlüssels (gelöscht und neu erstellt) wurden nicht wiederhergestellt; die neueste Generation wurde es.",
   "RebuildTransitVersionConflict": "Mehrere Datensätze beanspruchen diese Transit-Schlüsselversion mit unterschiedlichem Material; der früheste wurde behalten. Überprüfen Sie ihn.",
   "LogObjectRegistered": "Objekt {ObjectId} ({Kind}) in Namespace {Namespace} für {Principal} registriert",
   "LogObjectMaterialRead": "Material von Objekt {ObjectId} in Namespace {Namespace} durch {Principal} gelesen",
@@ -331,7 +331,7 @@
   "LogTransitMaterialAlreadyGone": "Transit {Mount}/{Key} Version {Version}: Materialdatensatz {RecordId} ist bereits nicht mehr vorhanden",
   "LogTransitRetirementPass": "Transit-Stilllegung in Namespace {Namespace}: {Keys} Schlüssel ausstehend, {Advanced} Versionen weitergeführt, {LostRaces} Speicherungen an eine gleichzeitige Änderung verloren",
   "LogRebuildTransitRecovered": "Neuaufbau von {Namespace}: Transit-Schlüssel {Key} in Mount {Mount} mit {Versions, plural, one{# Version} other{# Versionen}} wiederhergestellt",
-  "LogRebuildTransitGenerationChosen": "Neuaufbau von {Namespace}: Transit {Mount}/{Key} aus Generation {Generation} wiederhergestellt; {Records, plural, one{# Datensatz} other{# Datens�tze}} fr�herer Generationen ausgelassen",
+  "LogRebuildTransitGenerationChosen": "Neuaufbau von {Namespace}: Transit {Mount}/{Key} aus Generation {Generation} wiederhergestellt; {Records, plural, one{# Datensatz} other{# Datensätze}} früherer Generationen ausgelassen",
   "LogRebuildTransitVersionChosen": "Neuaufbau von {Namespace}: Transit {Mount}/{Key} Version {Version} hat {Records} Datensätze mit {Materials} unterschiedlichen Materialien; Datensatz {RecordId} wird verwendet",
   "LogRequestAudit": "audit protocol={Protocol} principal={Principal} remote={Remote} namespace={Namespace} operation={Operation} target={Target} outcome={Outcome} detail={Detail}"
 }
