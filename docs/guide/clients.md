@@ -32,8 +32,8 @@ its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.
 | vault-kubernetes-kms plugin (tag `v1.4.0`, commit `a4ce7ca04aa211fefa6610dd2d695b89f9c65a32`) with Kubernetes KMS v2, in kind 0.33.0 (Kubernetes 1.37.0) | v1.4.0 | Vault Transit | every step passed: Secrets encrypted in etcd, key rotation, rewrite of all Secrets (`interop/kubernetes-kms`) |
 | Confluent client-side field encryption (Python client `confluent-kafka` with the `ENCRYPT` rule and the Vault KMS driver) | 2.16.2 | Vault Transit | every step passed, with a real Kafka 4.4.0; its Schema Registry was the client's in-memory one (`mock://`), not a Schema Registry server (`interop/confluent-csfle`) |
 
-All of these runs used the SQLite stores and the development key protector, except that the Transit runs used local test
-stores. Every Transit client except the last two also passes the same scenario against HashiCorp Vault 2.2.2 and OpenBao
+All of these runs used the SQLite stores and the development key protector, except that the Kubernetes KMS and Confluent runs
+used in-memory stores. Every Transit client except the last two also passes the same scenario against HashiCorp Vault 2.2.2 and OpenBao
 2.7.3 dev servers, and the Transit engine was compared with both request by request (see
 [Transit: deliberate differences from Vault](limitations.md#transit-deliberate-differences-from-vault)). In addition, pg_tde 2.2.2 has been run end
 to end against gateways that use the live cloud services: with the AWS backend (KMS and Secrets Manager) and with the

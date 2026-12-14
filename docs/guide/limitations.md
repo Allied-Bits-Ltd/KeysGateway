@@ -119,7 +119,8 @@ Only the following is implemented. Everything else gets a Vault-style error.
 Not implemented:
 
 - **Auth methods** other than the static gateway tokens: no AppRole, certificate, Kubernetes, userpass or other methods.
-  Tokens cannot be created, renewed or revoked through the API; they live in the configuration.
+  Tokens cannot be created or revoked through the API; `renew-self` is answered but renews nothing. Tokens live in the
+  configuration.
 - **Transit beyond encryption with `aes256-gcm96` keys:** no other key types (RSA, ECDSA, Ed25519, ChaCha20, HMAC keys),
   no derived or convergent keys, no automatic rotation, and none of the endpoints `hmac`, `sign`, `verify`, `hash`,
   `random`, `export`, `backup`, `restore`, `trim`, `cache-config` and `keys/<name>/import`.

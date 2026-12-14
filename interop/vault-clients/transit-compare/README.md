@@ -49,6 +49,9 @@ dotnet test --project tests\KeysGateway.Core.Tests -- --filter-class "*TransitVe
 & $py -I interop\vault-clients\transit-compare\transit_compare.py reverse --addr http://127.0.0.1:8260 --cli $env:LOCALAPPDATA\Programs\openbao\bao.exe --gateway-ciphertexts gateway-ciphertexts.json
 ```
 
+The gateway's ciphertext file names each key only by its `source`; `reverse` reads the key itself from the fixture
+(`--fixture` points it at another file).
+
 The fixture combines the `vectors` output of both servers. Its keys are throw-away test keys, marked as such; never use
 them for anything else.
 

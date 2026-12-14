@@ -14,6 +14,29 @@ public sealed class TransitModelTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
+    public void Records_ToString_ShowsLengthsAndNeverSecrets()
+    {
+        const string Ciphertext = "vault:v1:c2VjcmV0LWNpcGhlcnRleHQ=";
+        using KeyMaterial plaintext = KeyMaterial.CopyFrom("top-secret-plaintext"u8);
+
+        string item = new TransitItem { Plaintext = plaintext, Ciphertext = Ciphertext, ContextLength = 3, Reference = "ref-1" }.ToString();
+        string result = new TransitItemResult(Ciphertext, plaintext, 2, "ref-1", TransitItemError.None).ToString();
+        string dataKey = new TransitDataKey(Ciphertext, plaintext, 2).ToString();
+
+        foreach (string text in new[] { item, result, dataKey })
+        {
+            Assert.DoesNotContain("c2VjcmV0", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("vault:v1:", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("top-secret", text, StringComparison.Ordinal);
+            Assert.Contains($"CiphertextLength = {Ciphertext.Length}", text, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("PlaintextLength = 20", item, StringComparison.Ordinal);
+        Assert.Contains("Reference = ref-1", result, StringComparison.Ordinal);
+        Assert.Contains("KeyVersion = 2", dataKey, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Permissions_ParseNewNames()
     {
         Assert.True(Enum.TryParse("Encrypt", out GatewayPermissions encrypt));

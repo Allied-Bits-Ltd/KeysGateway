@@ -120,7 +120,15 @@ public sealed class VaultClientInteropTests
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The vault CLI can take a minute per call on a slow machine; the Transit scenario makes about 30 calls.
         timeout.CancelAfter(TimeSpan.FromMinutes(transit ? 10 : 3));
-        await process.WaitForExitAsync(timeout.Token);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        finally
+        {
+            KillProcessTree(process);
+        }
+
         string output = await stdout;
         TestContext.Current.SendDiagnosticMessage(output);
         if (Environment.GetEnvironmentVariable("KEYSGATEWAY_INTEROP_REPORT_DIR") is { Length: > 0 } reportDir)
@@ -132,6 +140,24 @@ public sealed class VaultClientInteropTests
         Assert.DoesNotContain(host.AdminToken, output, StringComparison.Ordinal);
         Assert.True(process.ExitCode == 0, output + Environment.NewLine + await stderr);
         return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>Stops a client that is still running (it timed out or the test was cancelled), with its child processes.</summary>
+    /// <param name="process">The client process.</param>
+    private static void KillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // It exited in the meantime.
+        }
     }
 
     [Theory]
@@ -163,7 +189,15 @@ public sealed class VaultClientInteropTests
         Task<string> stderr = process.StandardError.ReadToEndAsync(ct);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(2));
-        await process.WaitForExitAsync(timeout.Token);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        finally
+        {
+            KillProcessTree(process);
+        }
+
         string output = await stdout;
         TestContext.Current.SendDiagnosticMessage(output);
         if (Environment.GetEnvironmentVariable("KEYSGATEWAY_INTEROP_REPORT_DIR") is { Length: > 0 } reportDir)

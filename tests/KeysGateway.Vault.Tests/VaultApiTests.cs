@@ -9,6 +9,7 @@ using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
 using KeysGateway.Core.Transit;
+using KeysGateway.TestUtilities;
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -27,6 +28,7 @@ namespace KeysGateway.Vault.Tests;
 public sealed class VaultApiTests : IAsyncLifetime
 {
     private static readonly byte[] Pepper = [.. Enumerable.Range(0, 32).Select(i => (byte)i)];
+    private readonly CollectingLoggerFactory logs = new();
     private readonly string pgToken = VaultTokens.Create();
     private readonly string adminToken = VaultTokens.Create();
     private readonly string scopedToken = VaultTokens.Create();
@@ -69,6 +71,7 @@ public sealed class VaultApiTests : IAsyncLifetime
         builder.Services.AddSingleton(_ => new TransitService(registry, TimeProvider.System, NullLogger<TransitService>.Instance));
         builder.Services.AddSingleton(sp => new TransitRequestHandler(sp.GetRequiredService<TransitService>(), options, NullLogger<TransitRequestHandler>.Instance));
         builder.Services.AddSingleton(new VaultTokenAuthenticator(options));
+        builder.Services.AddSingleton(logs.CreateLogger<VaultRequestHandler>());
         builder.Services.AddSingleton<VaultRequestHandler>();
         app = builder.Build();
         app.MapVaultApi();
@@ -83,6 +86,7 @@ public sealed class VaultApiTests : IAsyncLifetime
         await app.StopAsync(CancellationToken.None);
         await app.DisposeAsync();
         protector.Dispose();
+        logs.Dispose();
     }
 
     [Fact]
@@ -201,6 +205,12 @@ public sealed class VaultApiTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.MethodNotAllowed, status);
         Assert.Equal("unsupported operation", answer.GetProperty("errors")[0].GetString());
+
+        // Logged as an unsupported method, not as a served system endpoint.
+        Assert.Contains(logs.Entries, e => e.EventId == 4108 && e.Level == LogLevel.Debug
+            && e.Message.Contains(method + " auth/token/renew-self", StringComparison.Ordinal) && e.Message.Contains("answered 405", StringComparison.Ordinal)
+            && e.Message.Contains("token-renew-self", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Entries, e => e.Message.Contains(method + " auth/token/renew-self", StringComparison.Ordinal) && e.Message.Contains("system endpoint", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

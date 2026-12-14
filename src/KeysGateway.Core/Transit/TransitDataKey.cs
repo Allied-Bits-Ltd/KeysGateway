@@ -4,4 +4,14 @@ namespace KeysGateway.Core.Transit;
 /// <param name="Ciphertext">The data key encrypted under the Transit key.</param>
 /// <param name="Plaintext">The data key itself (<c>datakey/plaintext</c>), or <see langword="null"/> (<c>datakey/wrapped</c>); the caller disposes it.</param>
 /// <param name="KeyVersion">The key version that encrypted the data key.</param>
-public sealed record TransitDataKey(string Ciphertext, KeyMaterial? Plaintext, int KeyVersion);
+public sealed record TransitDataKey(string Ciphertext, KeyMaterial? Plaintext, int KeyVersion)
+{
+    /// <summary>Prints the key version and the ciphertext length, never the ciphertext.</summary>
+    /// <param name="builder">The builder to append to.</param>
+    /// <returns><see langword="true"/> when members were printed.</returns>
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append(System.Globalization.CultureInfo.InvariantCulture, $"CiphertextLength = {Ciphertext.Length}, HasPlaintext = {Plaintext is not null}, KeyVersion = {KeyVersion}");
+        return true;
+    }
+}

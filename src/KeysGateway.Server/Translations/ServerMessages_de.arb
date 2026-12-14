@@ -39,7 +39,7 @@
   "ConfigInvalidPlaintextTtl": "{Setting}: {Option} muss zwischen 0 (aus) und 5 Minuten liegen.",
   "ConfigInvalidTransitKeyTtl": "{Setting}: {Option} muss zwischen 0 (aus) und 24 Stunden liegen.",
   "ConfigInvalidTransitKeyCapacity": "{Setting}: {Option} muss zwischen 0 (aus) und 1.000.000 liegen.",
-  "ConfigInvalidReconcileInterval":"{Setting} muss zwischen 10 Sekunden und 1 Tag liegen.",
+  "ConfigInvalidReconcileInterval": "{Setting} muss zwischen 10 Sekunden und 1 Tag liegen.",
   "ConfigInvalidHealthInterval": "{Setting}: {Option} muss zwischen 5 Sekunden und 1 Stunde liegen.",
   "ConfigInvalidHealthUrl": "{Setting}: {Option} muss eine http://-URL mit einer IP-Adresse, localhost, 0.0.0.0 oder [::] sein (der Prüfendpunkt überträgt keine Geheimnisse).",
   "ConfigHealthPortConflict": "{Setting}: {Option} muss einen anderen Port als die Vault-API verwenden.",

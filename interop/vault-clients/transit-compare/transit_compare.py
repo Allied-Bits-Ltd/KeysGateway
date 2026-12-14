@@ -7,7 +7,8 @@ Commands:
   vectors  Creates an exportable test-only key on a reference server, encrypts fixed plaintexts with it and exports the
            key: one entry of tests/KeysGateway.Core.Tests/Fixtures/transit-vectors.json.
   reverse  Imports the key of each fixture entry into a reference server (the CLI's `transit import`) and decrypts the
-           gateway ciphertexts made with it (written by TransitVectorTests when KEYSGATEWAY_TRANSIT_VECTOR_OUT is set).
+           gateway ciphertexts made with it (written by TransitVectorTests when KEYSGATEWAY_TRANSIT_VECTOR_OUT is set;
+           that file names each key by its `source` only: the key itself is read from the fixture).
 
 Tokens come from the environment, never the command line: KG_TRANSIT_TOKEN (may create, configure, rotate and delete
 keys on the mount `transit`) and KG_TRANSIT_NOCREATE_TOKEN (may encrypt and decrypt but not create keys).
@@ -26,6 +27,7 @@ import uuid
 import requests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURE = os.path.join(HERE, "..", "..", "..", "tests", "KeysGateway.Core.Tests", "Fixtures", "transit-vectors.json")
 PLACEHOLDER = re.compile(r"\{\$([a-z0-9_]+)(?:\|([a-z]+)(?:=([^}]*))?)?\}")
 
 
@@ -50,6 +52,7 @@ def main():
     rev.add_argument("--addr", required=True)
     rev.add_argument("--cli", required=True, help="vault.exe or bao.exe, for `transit import`")
     rev.add_argument("--gateway-ciphertexts", required=True)
+    rev.add_argument("--fixture", default=FIXTURE, help="the vectors file the keys are read from (default: the repository's fixture)")
     args = parser.parse_args()
     return {"run": cmd_run, "diff": cmd_diff, "vectors": cmd_vectors, "reverse": cmd_reverse}[args.command](args)
 
@@ -70,10 +73,16 @@ def cmd_run(args):
         if case.get("token", "full") != "none":
             headers["X-Vault-Token"] = tokens[case.get("token", "full")]
         data = None
-        if "raw_body" in case:
-            data = case["raw_body"]
-        elif "body" in case:
-            data = json.dumps(substitute(case["body"], saved))
+        try:
+            if "raw_body" in case:
+                data = case["raw_body"]
+            elif "body" in case:
+                data = json.dumps(substitute(case["body"], saved))
+        except ValueError as e:
+            # A saved value this case needs is missing or unusable (an earlier case failed): record it, go on.
+            print(f"{case['name']}: {e}", file=sys.stderr)
+            results.append({"case": case["name"], "status": "SubstitutionError", "errors": [str(e)]})
+            continue
         if data is not None and case.get("content_type", "application/json"):
             headers["Content-Type"] = case.get("content_type", "application/json")
         try:
@@ -125,11 +134,15 @@ def transform(ct, name, arg):
     """Ciphertext manipulations for the error cases."""
     if name is None:
         return ct
+    if not ct:
+        raise ValueError(f"no saved ciphertext for the '{name}' transform")
     head, _, payload = ct.rpartition(":")
     if name == "version":   # vault:v<arg>:<payload>
         return f"vault:v{arg}:{payload}"
     if name == "tamper":    # flip the last byte (the end of the tag)
         raw = bytearray(base64.b64decode(payload))
+        if not raw:
+            raise ValueError("the saved ciphertext has no payload to tamper with")
         raw[-1] ^= 1
         return f"{head}:{base64.b64encode(bytes(raw)).decode()}"
     if name == "space":     # a space in the middle of the Base64
@@ -295,6 +308,8 @@ def cmd_reverse(args):
     """Imports each fixture key into the reference server and decrypts the gateway's ciphertexts made with it."""
     with open(args.gateway_ciphertexts, encoding="utf-8") as f:
         sets = json.load(f)["sets"]
+    with open(args.fixture, encoding="utf-8") as f:
+        keys = {e["source"]: e["key"] for e in json.load(f)["sets"]}
     s = session()
     base = args.addr.rstrip("/") + "/v1/transit/"
     env = dict(os.environ, VAULT_ADDR=args.addr, BAO_ADDR=args.addr, VAULT_TOKEN=os.environ["KG_TRANSIT_TOKEN"],
@@ -302,10 +317,14 @@ def cmd_reverse(args):
     failures = 0
     for entry in sets:
         key = "test-only-import-" + uuid.uuid4().hex[:6]
+        if entry["source"] not in keys:
+            print(f"{entry['source']}: no key of this source in the fixture")
+            failures += 1
+            continue
         with tempfile.TemporaryDirectory() as tmp:
             key_file = os.path.join(tmp, "key")
             with open(key_file, "w", encoding="ascii") as f:
-                f.write(entry["key"])
+                f.write(keys[entry["source"]])
             p = subprocess.run([args.cli, "transit", "import", "transit/keys/" + key, "@" + key_file, "type=aes256-gcm96"],
                                env=env, capture_output=True, text=True, timeout=600)
         if p.returncode != 0:

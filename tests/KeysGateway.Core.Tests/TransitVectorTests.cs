@@ -98,7 +98,8 @@ public sealed class TransitVectorTests
                 vectors.Add(new JsonObject { ["plaintext"] = plaintext, ["ciphertext"] = ciphertext });
             }
 
-            sets.Add(new JsonObject { ["source"] = set["source"]!.GetValue<string>(), ["key"] = set["key"]!.GetValue<string>(), ["vectors"] = vectors });
+            // Only the source names the key: the output carries no key material; the comparison script reads the key from the fixture.
+            sets.Add(new JsonObject { ["source"] = set["source"]!.GetValue<string>(), ["vectors"] = vectors });
         }
 
         File.WriteAllText(path, new JsonObject { ["sets"] = sets }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));

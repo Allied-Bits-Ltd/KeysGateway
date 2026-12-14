@@ -29,4 +29,13 @@ public sealed record TransitItem
 
     /// <summary>Gets the client's reference for the item, echoed in the result.</summary>
     public string? Reference { get; init; }
+
+    /// <summary>Prints the lengths, the version, the flags and the reference, never the plaintext or the ciphertext.</summary>
+    /// <param name="builder">The builder to append to.</param>
+    /// <returns><see langword="true"/> when members were printed.</returns>
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append(System.Globalization.CultureInfo.InvariantCulture, $"PlaintextLength = {Plaintext?.Length ?? 0}, CiphertextLength = {Ciphertext?.Length ?? 0}, ContextLength = {ContextLength}, HasNonce = {HasNonce}, KeyVersion = {KeyVersion}, Reference = {Reference}");
+        return true;
+    }
 }

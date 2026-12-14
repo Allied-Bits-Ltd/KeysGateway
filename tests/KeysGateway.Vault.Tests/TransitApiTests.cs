@@ -420,6 +420,8 @@ public sealed class TransitApiTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.BadRequest, response.Status);
         Assert.Equal("context should be set either in all the request blocks or in none", Error(response));
+        Assert.Contains(logs.Entries, e => e.EventId == 4203 && e.Level == LogLevel.Debug
+            && e.Message.Contains("reason context-in-some-items", StringComparison.Ordinal));
     }
 
     [Fact]

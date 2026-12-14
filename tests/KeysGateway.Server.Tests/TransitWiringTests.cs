@@ -53,6 +53,26 @@ public sealed class TransitWiringTests : IDisposable
         Assert.Contains(ex.Errors, e => e.StartsWith("Cache: " + option + " must be from 0", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("1.00:00:00", 10_000)]
+    [InlineData("00:15:00", 1_000_000)]
+    public async Task Transit_key_cache_settings_at_the_upper_bounds_are_accepted(string ttl, int capacity)
+    {
+        GatewayConfiguration config = Config();
+        config.Cache.TransitKeyTtl = TimeSpan.Parse(ttl, System.Globalization.CultureInfo.InvariantCulture);
+        config.Cache.TransitKeyCapacity = capacity;
+
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
+        try
+        {
+            Assert.NotNull(runtime.TransitKeyCache);
+        }
+        finally
+        {
+            Dispose(runtime);
+        }
+    }
+
     [Fact]
     public async Task Transit_key_cache_defaults_to_fifteen_minutes_and_ten_thousand_entries()
     {

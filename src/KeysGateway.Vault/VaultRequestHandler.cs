@@ -231,7 +231,7 @@ public sealed class VaultRequestHandler
             else if (path == "auth/token/renew-self")
             {
                 // As Vault: renew-self is an update; no other method is served.
-                logger.LogVaultSystemEndpoint(method, path, info.Operation, principal.Id);
+                logger.LogVaultUnsupportedPath(method, path, "(none)", 405, info.Operation);
                 await ErrorAsync(context, 405, "unsupported operation").ConfigureAwait(false); // fixed text: Vault-compatible error that clients match on
             }
             else if (path is "sys/mounts" or "sys/internal/ui/mounts" && method == "GET")

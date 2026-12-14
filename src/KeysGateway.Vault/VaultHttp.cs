@@ -135,10 +135,20 @@ internal static class VaultHttp
         {
             // Field names only; of data (the secret), only the number of fields.
             JsonObject? fields = body as JsonObject;
+            int dataFields = -1;
+            try
+            {
+                dataFields = fields?["data"] is JsonObject data ? data.Count : -1;
+            }
+            catch (ArgumentException)
+            {
+                // A duplicated key in data: counting must not change the answer (it is accepted, with the last value).
+            }
+
             logger.LogVaultBody(
                 buffer.WrittenCount,
                 fields is null ? string.Empty : string.Join(", ", fields.Select(p => p.Key)),
-                fields?["data"] is JsonObject data ? data.Count : -1);
+                dataFields);
         }
 
         return body;
