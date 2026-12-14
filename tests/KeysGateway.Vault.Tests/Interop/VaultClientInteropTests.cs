@@ -7,6 +7,7 @@ using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Core.Transit;
 using KeysGateway.TestUtilities;
 
 using Microsoft.AspNetCore.Builder;
@@ -23,7 +24,9 @@ namespace KeysGateway.Vault.Tests.Interop;
 /// Drives the Vault-compatible API over HTTPS with real Vault clients (test tools, never dependencies): the HashiCorp
 /// <c>vault</c> CLI, the OpenBao <c>bao</c> CLI, hvac and VaultSharp. Each client runs the same 21-step KV v2 scenario
 /// that also passes against reference HashiCorp Vault and OpenBao dev servers (interop/vault-clients/README.md); here it
-/// also checks the gateway's write-once mount. The response diff compares raw responses with both reference servers.
+/// also checks the gateway's write-once mount. Each client also runs a Transit scenario on the mount <c>transit</c>,
+/// which passes unchanged against both reference servers too. The response diff compares raw responses with both
+/// reference servers.
 /// </summary>
 /// <remarks>
 /// Opt-in. Without the environment variables below, each case is reported as skipped (not executed), never as passed:
@@ -38,6 +41,14 @@ public sealed class VaultClientInteropTests
 {
     private const int Steps = 21;
 
+    private static readonly Dictionary<string, int> TransitSteps = new(StringComparer.Ordinal)
+    {
+        ["hvac"] = 24,
+        ["bao"] = 19,
+        ["vault-cli"] = 19,
+        ["vaultsharp"] = 19,
+    };
+
     private static string Interop(params string[] parts)
         => Path.GetFullPath(Path.Combine([AppContext.BaseDirectory, "..", "..", "..", "..", "..", "interop", .. parts]));
 
@@ -48,16 +59,38 @@ public sealed class VaultClientInteropTests
     [InlineData("vaultsharp")]
     public async Task Vault_client_runs_the_kv_v2_scenario_over_https(string client)
     {
+        string[] lines = await RunClientAsync(client, "kv", $"vault-{client}.json");
+        Assert.Equal(Steps, lines.Count(l => l.Contains("\"passed\": true", StringComparison.Ordinal) || l.Contains("\"passed\":true", StringComparison.Ordinal)) - 1);
+        Assert.DoesNotContain(lines, l => l.Contains("\"skipped\"", StringComparison.Ordinal) && !l.Contains("\"summary\"", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("hvac")]
+    [InlineData("bao")]
+    [InlineData("vault-cli")]
+    [InlineData("vaultsharp")]
+    public async Task Vault_client_runs_the_transit_scenario_over_https(string client)
+    {
+        string[] lines = await RunClientAsync(client, "transit", $"vault-transit-{client}.json");
+        Assert.DoesNotContain(lines, l => l.Contains("\"passed\": false", StringComparison.Ordinal) || l.Contains("\"passed\":false", StringComparison.Ordinal));
+        Assert.Equal(TransitSteps[client], lines.Count(l => l.Contains("\"passed\": true", StringComparison.Ordinal) || l.Contains("\"passed\":true", StringComparison.Ordinal)) - 1);
+    }
+
+    /// <summary>Runs one client's scenario against a fresh gateway and returns its output lines (exit code 0 asserted).</summary>
+    private static async Task<string[]> RunClientAsync(string client, string scenario, string reportName)
+    {
         string? python = Environment.GetEnvironmentVariable("KEYSGATEWAY_VAULT_PYTHON");
         string? bao = Environment.GetEnvironmentVariable("KEYSGATEWAY_BAO");
         string? vault = Environment.GetEnvironmentVariable("KEYSGATEWAY_VAULT");
         string? vaultSharp = Environment.GetEnvironmentVariable("KEYSGATEWAY_VAULTSHARP_CLIENT");
+        bool transit = scenario == "transit";
+        string cliScript = transit ? "transit_cli_interop.py" : "bao_cli_interop.py";
         (string? exe, string[] prefixArgs, string missing) = client switch
         {
-            "hvac" => (python, [Interop("vault-clients", "hvac_interop.py")], "KEYSGATEWAY_VAULT_PYTHON"),
-            "bao" => (bao is null ? null : python, [Interop("vault-clients", "bao_cli_interop.py"), "--bao", bao ?? string.Empty], "KEYSGATEWAY_VAULT_PYTHON / KEYSGATEWAY_BAO"),
-            "vault-cli" => (vault is null ? null : python, [Interop("vault-clients", "bao_cli_interop.py"), "--bao", vault ?? string.Empty, "--prefix", "vcli"], "KEYSGATEWAY_VAULT_PYTHON / KEYSGATEWAY_VAULT"),
-            _ => (vaultSharp, Array.Empty<string>(), "KEYSGATEWAY_VAULTSHARP_CLIENT"),
+            "hvac" => (python, [Interop("vault-clients", transit ? "transit_hvac_interop.py" : "hvac_interop.py")], "KEYSGATEWAY_VAULT_PYTHON"),
+            "bao" => (bao is null ? null : python, [Interop("vault-clients", cliScript), "--bao", bao ?? string.Empty], "KEYSGATEWAY_VAULT_PYTHON / KEYSGATEWAY_BAO"),
+            "vault-cli" => (vault is null ? null : python, [Interop("vault-clients", cliScript), "--bao", vault ?? string.Empty, "--prefix", "vcli"], "KEYSGATEWAY_VAULT_PYTHON / KEYSGATEWAY_VAULT"),
+            _ => (vaultSharp, transit ? ["--scenario", "transit"] : Array.Empty<string>(), "KEYSGATEWAY_VAULTSHARP_CLIENT"),
         };
         if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
         {
@@ -85,21 +118,51 @@ public sealed class VaultClientInteropTests
         Task<string> stdout = process.StandardOutput.ReadToEndAsync(ct);
         Task<string> stderr = process.StandardError.ReadToEndAsync(ct);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMinutes(3));
-        await process.WaitForExitAsync(timeout.Token);
+        // The vault CLI can take a minute per call on a slow machine; the Transit scenario makes about 30 calls.
+        timeout.CancelAfter(TimeSpan.FromMinutes(transit ? 10 : 3));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        finally
+        {
+            KillProcessTree(process);
+        }
+
         string output = await stdout;
         TestContext.Current.SendDiagnosticMessage(output);
         if (Environment.GetEnvironmentVariable("KEYSGATEWAY_INTEROP_REPORT_DIR") is { Length: > 0 } reportDir)
         {
             Directory.CreateDirectory(reportDir);
-            await File.WriteAllTextAsync(Path.Combine(reportDir, $"vault-{client}.json"), output, ct);
+            await File.WriteAllTextAsync(Path.Combine(reportDir, reportName), output, ct);
         }
 
         Assert.DoesNotContain(host.AdminToken, output, StringComparison.Ordinal);
         Assert.True(process.ExitCode == 0, output + Environment.NewLine + await stderr);
-        string[] lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        Assert.Equal(Steps, lines.Count(l => l.Contains("\"passed\": true", StringComparison.Ordinal) || l.Contains("\"passed\":true", StringComparison.Ordinal)) - 1);
-        Assert.DoesNotContain(lines, l => l.Contains("\"skipped\"", StringComparison.Ordinal) && !l.Contains("\"summary\"", StringComparison.Ordinal));
+        return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>Stops a client that is still running (it timed out or the test was cancelled), with its child processes.</summary>
+    /// <param name="process">The client process.</param>
+    private static void KillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // It exited in the meantime.
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            // It cannot be stopped (access denied, or it is exiting); the caller's failure, such as the timeout, is
+            // what the test reports.
+        }
     }
 
     [Theory]
@@ -131,7 +194,15 @@ public sealed class VaultClientInteropTests
         Task<string> stderr = process.StandardError.ReadToEndAsync(ct);
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(2));
-        await process.WaitForExitAsync(timeout.Token);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        finally
+        {
+            KillProcessTree(process);
+        }
+
         string output = await stdout;
         TestContext.Current.SendDiagnosticMessage(output);
         if (Environment.GetEnvironmentVariable("KEYSGATEWAY_INTEROP_REPORT_DIR") is { Length: > 0 } reportDir)
@@ -300,12 +371,13 @@ public sealed class VaultClientInteropTests
             VaultApiOptions options = new() { TokenPepper = Pepper };
             options.Mounts.Add(new KvMount("secret", ns, KvWritePolicy.Versioned));
             options.Mounts.Add(new KvMount("tde", ns, KvWritePolicy.WriteOnce));
+            options.TransitMounts.Add(new TransitMount("transit", ns));
             options.Tokens.Add(new VaultTokenEntry
             {
                 Name = "interop-admin",
                 TokenHash = VaultTokens.Hash(Pepper, AdminToken),
                 Namespace = ns,
-                Permissions = GatewayPermissions.DatabaseClient | GatewayPermissions.Lifecycle | GatewayPermissions.ModifyAttributes | GatewayPermissions.Destroy,
+                Permissions = GatewayPermissions.DatabaseClient | GatewayPermissions.TransitClient | GatewayPermissions.Lifecycle | GatewayPermissions.ModifyAttributes | GatewayPermissions.Destroy,
             });
             VaultTokenEntry scoped = new() { Name = "interop-scoped", TokenHash = VaultTokens.Hash(Pepper, ScopedToken), Namespace = ns };
             scoped.Mounts.Add("tde");
@@ -316,6 +388,8 @@ public sealed class VaultClientInteropTests
             builder.Logging.ClearProviders();
             builder.Services.AddSingleton(options);
             builder.Services.AddSingleton(_ => new KvService(registry, TimeProvider.System, NullLogger<KvService>.Instance));
+            builder.Services.AddSingleton(_ => new TransitService(registry, TimeProvider.System, NullLogger<TransitService>.Instance));
+            builder.Services.AddSingleton(sp => new TransitRequestHandler(sp.GetRequiredService<TransitService>(), options, NullLogger<TransitRequestHandler>.Instance));
             builder.Services.AddSingleton(new VaultTokenAuthenticator(options));
             builder.Services.AddSingleton<VaultRequestHandler>();
             app = builder.Build();

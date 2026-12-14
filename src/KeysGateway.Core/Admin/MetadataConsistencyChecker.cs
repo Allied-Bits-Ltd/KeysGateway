@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Transit;
 using KeysGateway.Core.Translations;
 using KeysGateway.Localization;
 using KeysGateway.Storage;
@@ -20,8 +21,8 @@ namespace KeysGateway.Core.Admin;
 /// <remarks>
 /// <para>Checked: the namespace root key unwraps; every document's MAC; that each document sits under the key its
 /// content implies; the index fields; name index entries of committed objects; that no name is held by two live
-/// objects; that every live object and KV version has its material record (and that it is not being deleted); and
-/// unreferenced material records. With <c>deep</c>, every live material record is also decrypted and its MAC compared,
+/// objects; that every live object, KV version and Transit key version has its material record (and that it is not
+/// being deleted); and unreferenced material records. With <c>deep</c>, every live material record is also decrypted and its MAC compared,
 /// which needs KEK unwrap rights and costs one unwrap per record.</para>
 /// <para>Material stores with eventually consistent listings (AWS Secrets Manager) can report a just-created record as
 /// missing for a few minutes; re-run the check before acting on such a finding.</para>
@@ -119,6 +120,7 @@ public static class MetadataConsistencyChecker
         Dictionary<string, ManagedObject> objects = new(StringComparer.Ordinal);
         Dictionary<string, NameIndexEntry> names = new(StringComparer.Ordinal);
         List<KvContainer> containers = [];
+        List<TransitKeyDocument> transitKeys = [];
 
         foreach (MetaEntry entry in entries)
         {
@@ -154,6 +156,14 @@ public static class MetadataConsistencyChecker
                 {
                     CheckKvDocument(keys, ns, entry, container, findings);
                     containers.Add(container);
+                }
+            }
+            else if (key.StartsWith(MetadataLayout.TransitPrefix, StringComparison.Ordinal))
+            {
+                if (TryVerify(keys, entry, findings, out TransitKeyDocument? document))
+                {
+                    CheckTransitDocument(keys, ns, entry, document, findings);
+                    transitKeys.Add(document);
                 }
             }
             else
@@ -263,6 +273,30 @@ public static class MetadataConsistencyChecker
             }
         }
 
+        int transitVersions = 0;
+        foreach (TransitKeyDocument document in transitKeys)
+        {
+            transitVersions += document.Versions.Count;
+            foreach (TransitStoredVersion v in document.Versions)
+            {
+                referenced.Add(v.RecordId);
+                if (document.Deleted || v.Destroyed)
+                {
+                    continue;
+                }
+
+                string subject = MetadataLayout.TransitKeyKey(ns.Id, MetadataLayout.TransitNameHash(keys, document.Mount, document.Name), document.Generation).Key
+                    + string.Create(CultureInfo.InvariantCulture, $"#v{v.Version}");
+                if (!MaterialRecordId.TryParse(v.RecordId, out MaterialRecordId recordId))
+                {
+                    findings.Add(Error("MATERIAL_POINTER", subject, CoreMessages.FindingTransitMaterialPointer.CurrentValue));
+                    continue;
+                }
+
+                live.Add((subject, recordId.Value, () => VerifyTransitMaterialAsync(ns, keys, document, v, recordId, logger, ct)));
+            }
+        }
+
         logger.LogCheckMaterialListed(ns.Id.Value, listed.Count, live.Count);
         int verified = 0;
         foreach ((string subject, string recordId, Func<Task> verify) in live)
@@ -313,6 +347,8 @@ public static class MetadataConsistencyChecker
             NameEntries = names.Count,
             KvContainers = containers.Count,
             KvVersions = versions,
+            TransitKeys = transitKeys.Count,
+            TransitVersions = transitVersions,
             MaterialRecords = listed.Count,
             MaterialVerified = verified,
             Findings = [.. findings.OrderByDescending(f => f.Severity).ThenBy(f => f.Code, StringComparer.Ordinal).ThenBy(f => f.Subject, StringComparer.Ordinal)],
@@ -389,6 +425,25 @@ public static class MetadataConsistencyChecker
         }
     }
 
+    private static void CheckTransitDocument(NamespaceKeys keys, GatewayNamespace ns, MetaEntry entry, TransitKeyDocument document, List<ConsistencyFinding> findings)
+    {
+        MetaKey expected = MetadataLayout.TransitKeyKey(ns.Id, MetadataLayout.TransitNameHash(keys, document.Mount, document.Name), document.Generation);
+        if (entry.Key != expected)
+        {
+            findings.Add(Error("KEY_MISMATCH", entry.Key.Key, CoreMessages.FindingTransitKeyMismatch.CurrentValue));
+        }
+
+        if (!SameIndex(MetadataLayout.TransitIndex(keys, document), entry.Document.Index))
+        {
+            findings.Add(Error("INDEX_MISMATCH", entry.Key.Key, CoreMessages.FindingTransitIndexMismatch.CurrentValue));
+        }
+
+        if (document.Versions.Select(v => v.Version).Distinct().Count() != document.Versions.Count || document.Versions.Any(v => v.Version > document.LatestVersion))
+        {
+            findings.Add(Error("TRANSIT_VERSIONS", entry.Key.Key, CoreMessages.FindingTransitVersions.CurrentValue));
+        }
+    }
+
     private static bool SameIndex(Dictionary<string, string> expected, IReadOnlyDictionary<string, string> actual)
         => expected.Count == actual.Count && expected.All(p => actual.TryGetValue(p.Key, out string? v) && string.Equals(v, p.Value, StringComparison.Ordinal));
 
@@ -421,6 +476,24 @@ public static class MetadataConsistencyChecker
                 || !string.Equals(descriptor.KvMount, container.Mount, StringComparison.Ordinal))
             {
                 throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMaterialMismatch.GetValue(c)));
+            }
+        }
+    }
+
+    private static async Task VerifyTransitMaterialAsync(
+        GatewayNamespace ns, NamespaceKeys keys, TransitKeyDocument document, TransitStoredVersion v, MaterialRecordId recordId, ILogger logger, CancellationToken ct)
+    {
+        ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, ct).ConfigureAwait(false)
+            ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.MaterialRecordUnreadable.GetValue(c)));
+        EnvelopeHeader expected = new(ns.Id.Value, v.Uid, recordId.Value, ManagedObjectKind.TransitKeyVersion, string.Empty, v.Length);
+        (SealedDescriptor descriptor, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, expected, ns.Protector, logger, ct).ConfigureAwait(false);
+        using (material)
+        {
+            if (!CryptographicOperations.FixedTimeEquals(MetadataLayout.MaterialMac(keys, v.Uid, material.Span), Convert.FromBase64String(v.MaterialMac))
+                || descriptor.TransitVersion != v.Version || !string.Equals(descriptor.TransitKey, document.Name, StringComparison.Ordinal)
+                || !string.Equals(descriptor.TransitMount, document.Mount, StringComparison.Ordinal))
+            {
+                throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.TransitVersionIntegrityFailed.GetValue(c)));
             }
         }
     }

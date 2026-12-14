@@ -4,6 +4,7 @@ using System.Text;
 
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Protection;
+using KeysGateway.Core.Transit;
 using KeysGateway.Storage;
 
 namespace KeysGateway.Core.Objects;
@@ -26,6 +27,9 @@ internal static class MetadataLayout
     /// <summary>The key prefix of KV containers.</summary>
     public const string KvPrefix = "kv:";
 
+    /// <summary>The key prefix of Transit key documents.</summary>
+    public const string TransitPrefix = "tk:";
+
     public static MetaKey ObjectKey(NamespaceId ns, string uid) => new(new MetaPartition(ns), ObjectPrefix + uid);
 
     public static MetaKey NameKey(NamespaceId ns, string hash, int generation)
@@ -34,6 +38,9 @@ internal static class MetadataLayout
     public static MetaKey KvContainerKey(NamespaceId ns, string pathHash, int generation)
         => new(new MetaPartition(ns), string.Create(CultureInfo.InvariantCulture, $"{KvPrefix}{pathHash}:g{generation}"));
 
+    public static MetaKey TransitKeyKey(NamespaceId ns, string nameHash, int generation)
+        => new(new MetaPartition(ns), string.Create(CultureInfo.InvariantCulture, $"{TransitPrefix}{nameHash}:g{generation}"));
+
     public static string NameHash(NamespaceKeys keys, string name) => keys.NameHash("name", name);
 
     public static string GroupHash(NamespaceKeys keys, string group) => keys.NameHash("group", group);
@@ -41,6 +48,10 @@ internal static class MetadataLayout
     public static string KvPathHash(NamespaceKeys keys, string mountPath, string path) => keys.NameHash("kvpath", mountPath + "\n" + path);
 
     public static string KvFolderHash(NamespaceKeys keys, string mountPath, string folder) => keys.NameHash("kvdir", mountPath + "\n" + folder);
+
+    public static string TransitNameHash(NamespaceKeys keys, string mount, string name) => keys.NameHash("tkname", mount + "\n" + name);
+
+    public static string TransitMountHash(NamespaceKeys keys, string mount) => keys.NameHash("tkmount", mount);
 
     // The index fields of a managed-object document.
     public static Dictionary<string, string> ObjectIndex(NamespaceKeys keys, ManagedObject obj)
@@ -88,6 +99,25 @@ internal static class MetadataLayout
 
     public static MetaDocument KvDocument(NamespaceKeys keys, MetaKey key, KvContainer container)
         => new(SignedDocuments.Sign(keys, key, container), KvIndex(keys, container));
+
+    // The index fields of a Transit key document: whether a destroyed version still awaits material retirement (for
+    // the reconciler), and the mount hash of a live key (for LIST).
+    public static Dictionary<string, string> TransitIndex(NamespaceKeys keys, TransitKeyDocument document)
+    {
+        Dictionary<string, string> index = new(StringComparer.Ordinal)
+        {
+            ["tkretire"] = document.Versions.Any(v => v.RetirementPending) ? "1" : "0",
+        };
+        if (!document.Deleted)
+        {
+            index["tkmount." + TransitMountHash(keys, document.Mount)] = "1";
+        }
+
+        return index;
+    }
+
+    public static MetaDocument TransitDocument(NamespaceKeys keys, MetaKey key, TransitKeyDocument document)
+        => new(SignedDocuments.Sign(keys, key, document), TransitIndex(keys, document));
 
     // The MAC binding plaintext material to its object (or KV version) identifier.
     public static byte[] MaterialMac(NamespaceKeys keys, string uid, ReadOnlySpan<byte> material)

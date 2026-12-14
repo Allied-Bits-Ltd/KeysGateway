@@ -2,6 +2,7 @@ using System.Diagnostics;
 
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
+using KeysGateway.Core.Transit;
 using KeysGateway.Server.Configuration;
 using KeysGateway.Server.Translations;
 
@@ -9,20 +10,24 @@ namespace KeysGateway.Server;
 
 /// <summary>
 /// Periodically abandons interrupted registrations and purges their orphaned material, and retires the material of
-/// destroyed objects and destroyed KV versions according to the destroy policy, in every namespace. Safe to run on several instances; the work is idempotent.
+/// destroyed objects, destroyed KV versions and destroyed Transit key versions according to the destroy policy, in every
+/// namespace. Safe to run on several instances; the work is idempotent.
 /// </summary>
 internal sealed class ReconcilerService : BackgroundService
 {
     private readonly ManagedObjectService service;
     private readonly KvService kv;
+    private readonly TransitService transit;
     private readonly NamespaceRegistry registry;
     private readonly GatewayConfiguration config;
     private readonly ILogger<ReconcilerService> logger;
 
-    public ReconcilerService(ManagedObjectService service, KvService kv, NamespaceRegistry registry, GatewayConfiguration config, ILogger<ReconcilerService> logger)
+    public ReconcilerService(
+        ManagedObjectService service, KvService kv, TransitService transit, NamespaceRegistry registry, GatewayConfiguration config, ILogger<ReconcilerService> logger)
     {
         this.service = service;
         this.kv = kv;
+        this.transit = transit;
         this.registry = registry;
         this.config = config;
         this.logger = logger;
@@ -59,7 +64,7 @@ internal sealed class ReconcilerService : BackgroundService
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
     }
 
-    // One namespace: abandon interrupted registrations, then retire destroyed objects and KV versions.
+    // One namespace: abandon interrupted registrations, then retire destroyed objects, KV versions and Transit key versions.
     private async Task<bool> ReconcileNamespaceAsync(string id, NamespaceId ns, CancellationToken stoppingToken)
     {
         long started = Stopwatch.GetTimestamp();
@@ -94,7 +99,16 @@ internal sealed class ReconcilerService : BackgroundService
                 logger.LogReconcilerRetiredKv(Namespace: id, Count: retiredKv);
             }
 
-            logger.LogReconcileNamespaceDone(id, Stopwatch.GetElapsedTime(started).TotalMilliseconds, abandoned, retired, retiredKv);
+            step = "retire-transit";
+            stepStarted = Stopwatch.GetTimestamp();
+            int retiredTransit = await transit.RetireDestroyedMaterialAsync(ns, stoppingToken).ConfigureAwait(false);
+            logger.LogReconcileStep(step, id, retiredTransit, Stopwatch.GetElapsedTime(stepStarted).TotalMilliseconds);
+            if (retiredTransit > 0)
+            {
+                logger.LogReconcilerRetiredTransit(Namespace: id, Count: retiredTransit);
+            }
+
+            logger.LogReconcileNamespaceDone(id, Stopwatch.GetElapsedTime(started).TotalMilliseconds, abandoned, retired, retiredKv, retiredTransit);
             return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

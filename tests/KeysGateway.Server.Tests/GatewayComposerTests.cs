@@ -100,6 +100,77 @@ public sealed class GatewayComposerTests : IDisposable
     }
 
     [Fact]
+    public async Task A_transit_mount_is_built_and_a_token_may_name_it()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.Mounts.Add(new MountConfiguration { Path = "/transit/", Namespace = "pg-a", Type = "Transit", Description = "database keys" });
+        config.Vault.Tokens[0].Mounts.Add("transit");
+        using CollectingLoggerFactory logs = new();
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, loggers: logs);
+
+        KeysGateway.Core.Transit.TransitMount mount = Assert.Single(runtime.Vault!.TransitMounts);
+        Assert.Equal("transit", mount.Path);
+        Assert.Equal(KeysGateway.NamespaceId.Parse("pg-a"), mount.Namespace);
+        Assert.Equal("database keys", mount.Description);
+        KeysGateway.Core.Kv.KvMount kv = Assert.Single(runtime.Vault.Mounts);
+        Assert.Equal(("tde", KeysGateway.Core.Kv.KvWritePolicy.WriteOnce), (kv.Path, kv.WritePolicy)); // a KV mount without WritePolicy is WriteOnce
+        Assert.Contains(logs.Entries, e => e.EventId == 5319 && e.Message.Contains("Vault mount tde: namespace pg-a, write policy WriteOnce", StringComparison.Ordinal));
+        Assert.Equal(["transit"], runtime.Vault.Tokens[0].Mounts);
+        Assert.Contains(logs.Entries, e => e.EventId == 5332 && e.Message.Contains("Vault Transit mount /transit/: namespace pg-a", StringComparison.Ordinal));
+        Dispose(runtime);
+    }
+
+    [Theory]
+    [InlineData("WritePolicy", "Versioned")]
+    [InlineData("WritePolicy", "WriteOnce")]
+    [InlineData("MaxVersions", "5")]
+    [InlineData("CasRequired", "true")]
+    public async Task A_transit_mount_refuses_the_settings_of_a_kv_mount(string option, string value)
+    {
+        MountConfiguration mount = new() { Path = "transit", Namespace = "pg-a", Type = "Transit" };
+        switch (option)
+        {
+            case "WritePolicy":
+                mount.WritePolicy = value;
+                break;
+            case "MaxVersions":
+                mount.MaxVersions = int.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            default:
+                mount.CasRequired = bool.Parse(value);
+                break;
+        }
+
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.Mounts.Add(mount);
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.StartsWith("Vault:Mounts:transit:" + option + ":", StringComparison.Ordinal) && e.Contains("Transit mount", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_unknown_mount_type_is_refused()
+    {
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.Mounts.Add(new MountConfiguration { Path = "pki", Namespace = "pg-a", Type = "Pki" });
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.StartsWith("Vault:Mounts:pki:Type:", StringComparison.Ordinal) && e.Contains("unknown mount type 'Pki'", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("Transit")]
+    [InlineData("Kv")]
+    public async Task A_kv_and_a_transit_mount_may_not_share_a_path(string type)
+    {
+        // The default configuration has the KV mount "tde"; the second mount takes the other type.
+        GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
+        config.Vault.Mounts.Clear();
+        config.Vault.Mounts.Add(new MountConfiguration { Path = "shared", Namespace = "pg-a", Type = type == "Transit" ? "Kv" : "Transit" });
+        config.Vault.Mounts.Add(new MountConfiguration { Path = "shared/", Namespace = "pg-a", Type = type });
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+        Assert.Contains(ex.Errors, e => e.Contains("cannot share a path", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Destroy_policy_is_parsed_and_validated()
     {
         GatewayConfiguration good = Config("Development", "http://127.0.0.1:0");

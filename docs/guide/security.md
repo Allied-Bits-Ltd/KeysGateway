@@ -84,6 +84,15 @@ protected by the KEK. Mitigations:
 - on Azure, use A256KW, which needs the key's wrap right in the vault;
 - on AWS, a substituted root key must be wrapped by the pinned key, which needs `kms:Encrypt` on it.
 
+**Unwrapped Transit keys in memory.** The Transit engine encrypts in the gateway process, so it keeps unwrapped key
+versions in a cache (`Cache:TransitKeyTtl`, 15 minutes by default, up to 24 hours; `Cache:TransitKeyCapacity`). Like the
+plaintext cache, it holds key material in process memory, in pinned arrays that are zeroed on eviction and at shutdown.
+Unlike the plaintext cache it is on by default and logs no start-up warning. A cached version is used only while the key
+document, which is read fresh for every request, still lists it with the same material MAC, so a rotation, a raised
+`min_decryption_version`, a deleted key or a destroyed version takes effect at once on every instance. What the cache
+widens is the time during which a memory dump of the process, or of the host, can expose a key version. Set
+`Cache:TransitKeyTtl` to `00:00:00` to turn it off; every request then unwraps the version with a KEK call.
+
 **Other accepted behaviour (low impact):**
 
 - Get on a Compromised key succeeds by default, so pg_tde can still decrypt existing data. Revocation stops new use.
@@ -202,7 +211,8 @@ secrets.
 
 Plaintext key material and envelope plaintext are held in pinned arrays and zeroed after use. KMIP request and response
 buffers and Vault request and response bodies are zeroed too. Copies made by the cloud SDKs, by `SslStream` and by
-string conversions (base64 in Vault JSON) cannot be fully controlled in managed code.
+string conversions (base64 in Vault JSON) cannot be fully controlled in managed code. The Transit key cache keeps unwrapped
+key versions in pinned memory for up to `Cache:TransitKeyTtl`, as the plaintext cache does for its material.
 
 ## File permissions
 
@@ -341,16 +351,16 @@ Each item names the setting or behaviour it relies on.
 | 7 | In the KMS key policy, deny `ScheduleKeyDeletion` and `DisableKey` to the gateway's roles. A disabled KEK fails the start-up and readiness checks. | KMS key policy; readiness check |
 | 8 | Keep `AllowedKeyArns` empty except during a KEK migration. | `Backends:<n>:Protector:AllowedKeyArns` |
 | 9 | Enable purge protection on the Azure KEK vault (required in Production). Use a production credential kind. | `Backends:<n>:AzureCredential:Kind` (`ManagedIdentity`, `WorkloadIdentity` or `ClientCertificate`) |
-| 10 | Grant clients only what they need. pg_tde needs `DatabaseClient`. Do not grant `Destroy` to database clients. | `Kmip:ClientRules:<n>:Permissions`, `Vault:Tokens:<n>:Permissions` |
+| 10 | Grant clients only what they need. pg_tde needs `DatabaseClient`. Do not grant `Destroy` to database clients. An application that encrypts and decrypts with Transit keys needs `TransitClient`, a preset of `Encrypt`, `Decrypt` and `ReadMetadata`. `Encrypt` and `Decrypt` are separate permissions: a producer can get `Encrypt` only. Give `Create` (which also lets `encrypt` create a missing key), `Lifecycle` (rotate, config) and `Destroy` to administrators only. | `Kmip:ClientRules:<n>:Permissions`, `Vault:Tokens:<n>:Permissions` |
 | 11 | Leave destruction off unless a client needs it; if on, choose the destroy policy on purpose. | `Namespaces:<id>:AllowDestroy`, `Namespaces:<id>:DestroyPolicy` |
 | 12 | Use `WriteOnce` for pg_tde mounts. | `Vault:Mounts:<n>:WritePolicy` |
-| 13 | Scope each Vault token to its own mounts, one token per client host. | `Vault:Tokens:<n>:Mounts` |
+| 13 | Scope each Vault token to its own mounts, one token per client host. Name the mounts in every token: an empty mount list covers all KV and Transit mounts of the namespace alike. | `Vault:Tokens:<n>:Mounts` |
 | 14 | Use a dedicated CA for gateway clients, or pin rules to key fingerprints. Turn on revocation checking if the CA publishes CRLs or OCSP. | `Kmip:TrustedClientCaPaths`, `SpkiSha256` / `CertificateSha256`, `Kmip:RevocationMode` |
 | 15 | Give each client host its own certificate and rule (pg_tde standbys included). | `Kmip:ClientRules` |
 | 16 | Use server certificates whose names match the address clients use. | `Kmip:CertificatePath`, `Vault:CertificatePath` |
 | 17 | Keep the pepper in your secret store and give it to the service as a file only it can read (or as an environment variable). | `Vault:TokenPepperFile` (or `KEYSGATEWAY_TOKEN_PEPPER`, or the variable named in `Vault:TokenPepperEnvironmentVariable`) |
 | 18 | Keep the rate limit on. | `RateLimit:PermitsPerSecond`, `RateLimit:Burst` |
-| 19 | Keep the plaintext cache off unless KEK latency or availability needs it. | `Cache:PlaintextTtl: 00:00:00` |
+| 19 | Keep the plaintext cache off unless KEK latency or availability needs it. Shorten or turn off the Transit key cache if holding unwrapped Transit keys in memory for 15 minutes is too long for you. | `Cache:PlaintextTtl: 00:00:00`; `Cache:TransitKeyTtl`, `Cache:TransitKeyCapacity` |
 | 20 | Keep the audit category at Information or lower, and ship it to a log store that the gateway's host cannot alter. | `Logging:LogLevel:KeysGateway.Audit` |
 | 21 | In a container, run with a read-only root file system and all capabilities dropped; mount the configuration read-only at `/etc/keysgateway` and data at `/var/lib/keysgateway`. The image runs as the non-root user `app` (UID 1654). This set-up passed the container smoke test; `no-new-privileges` has not been tested. | `docker run --read-only --cap-drop ALL`; see [deployment.md](deployment.md) |
 | 22 | Put SQLite databases on a local disk, in a directory only the service account can read (on Windows, set the directory ACL). | `MetadataStores:<n>:Path`, `Backends:<n>:Store:Path` |

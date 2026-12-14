@@ -14,12 +14,14 @@ public sealed class ServerMessagesTests
         logger.LogConfigurationReloaded(Rules: 1, Tokens: 2);
         logger.LogReconcilerAbandoned(Count: 1, Namespace: "pg-a");
         logger.LogReconcilerRetiredKv(Count: 3, Namespace: "pg-a");
+        logger.LogReconcilerRetiredTransit(Count: 1, Namespace: "pg-a");
 
         Assert.Equal(
             [
                 (6001, "LogReloaded", "Configuration reloaded: 1 KMIP client rule, 2 Vault tokens"),
                 (5001, "LogAbandoned", "Reconciler abandoned 1 interrupted registration in namespace pg-a"),
                 (5004, "LogRetiredKv", "Reconciler advanced the material retirement of 3 destroyed KV versions in namespace pg-a"),
+                (5005, "LogRetiredTransit", "Reconciler advanced the material retirement of 1 destroyed Transit key version in namespace pg-a"),
             ],
             logger.Entries);
     }

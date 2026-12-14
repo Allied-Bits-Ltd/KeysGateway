@@ -8,6 +8,8 @@ app.MapVaultApi();
 
 - KV v2 data and metadata endpoints, plus the `sys` calls that clients make (`mounts`, `health`, `seal-status`,
   `leader`, `internal/ui/mounts`).
+- Transit mounts (`TransitRequestHandler`): key create, read, list, config, rotate and delete; encrypt, decrypt and
+  rewrap, single and batch; datakey.
 - Token authentication: tokens are stored only as peppered HMAC hashes (`VaultTokens`, `VaultTokenAuthenticator`).
 - `VaultApiOptions` maps mounts to namespaces and sets their write policy.
 

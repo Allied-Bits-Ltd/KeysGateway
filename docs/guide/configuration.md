@@ -472,13 +472,16 @@ CredentialUsername and CredentialPasswordHash, or neither.", "The password hash 
 | Name | Grants |
 |---|---|
 | `Read` | read key material (KMIP Get, Vault read) |
-| `ReadMetadata` | read metadata and attributes (KMIP Get Attributes, Vault metadata) |
-| `Locate` | find objects (KMIP Locate, Vault list) |
-| `Create` | create or register objects (KMIP Register and Create, Vault write) |
+| `ReadMetadata` | read metadata and attributes (KMIP Get Attributes, Vault metadata, Transit key information) |
+| `Locate` | find objects (KMIP Locate, Vault and Transit list) |
+| `Create` | create or register objects (KMIP Register and Create, Vault write, Transit key create; with Transit `encrypt` it also lets a missing key be created) |
 | `ModifyAttributes` | modify attributes |
-| `Lifecycle` | lifecycle changes other than Destroy (Activate, Revoke; Vault soft delete and undelete) |
-| `Destroy` | destroy objects; also needs `AllowDestroy` on the namespace |
+| `Lifecycle` | lifecycle changes other than Destroy (Activate, Revoke; Vault soft delete and undelete; Transit key rotate and config) |
+| `Destroy` | destroy objects (also Vault destroy and Transit key delete); also needs `AllowDestroy` on the namespace |
 | `Admin` | administrative operations |
+| `Encrypt` | Transit `encrypt`, `datakey` and (with `Decrypt`) `rewrap` |
+| `Decrypt` | Transit `decrypt` and (with `Encrypt`) `rewrap` |
+| `TransitClient` | shorthand for `Encrypt`, `Decrypt` and `ReadMetadata`, the permissions of an application that encrypts and decrypts with Transit keys |
 | `DatabaseClient` | shorthand for `Read`, `ReadMetadata`, `Locate` and `Create`, the permissions of a database client such as pg_tde |
 
 ### `Vault`
@@ -494,7 +497,7 @@ HTTP/2.
 | `CertificateKeyPath` | string | none | TLS private key, PEM, not encrypted. Required with `https`. | yes |
 | `TokenPepperEnvironmentVariable` | string | `KEYSGATEWAY_TOKEN_PEPPER` | Environment variable with the base64 token pepper, at least 32 bytes. Required in both modes unless `TokenPepperFile` is set. | no |
 | `TokenPepperFile` | string | none | File with the base64 token pepper, at least 32 bytes. If set, it is used and the environment variable is ignored (a start-up warning is logged if the variable is set too). A relative path resolves against the content root. | no |
-| `Mounts` | list | empty | KV v2 mounts. See [`Vault:Mounts`](#vaultmounts). | no |
+| `Mounts` | list | empty | KV v2 and Transit mounts. See [`Vault:Mounts`](#vaultmounts). | no |
 | `Tokens` | list | empty | Tokens. See [`Vault:Tokens`](#vaulttokens). | yes |
 
 The health endpoints are also served on this URL when `Health:Enabled` is `true`.
@@ -511,15 +514,23 @@ valid base64."
 |---|---|---|---|
 | `Path` | string | empty | The mount path, for example `tde`. Leading and trailing `/` are removed. |
 | `Namespace` | string | empty | A configured namespace. Required. |
+| `Type` | string | `Kv` | `Kv` (KV v2) or `Transit`. A Transit mount is listed by `sys/mounts` with the type `transit`. |
+| `Description` | string | empty | Free text that `sys/mounts` reports for the mount. |
 | `WritePolicy` | string | `WriteOnce` | `WriteOnce`: a path can be written once; a write to a path whose latest version exists and is not destroyed fails with Vault's check-and-set error, also after a soft delete. Suited to database keys, which must never change. `Versioned`: standard KV v2 versioning. |
 | `MaxVersions` | integer | `0` | Maximum versions kept per path; 0 means 10. A per-secret `max_versions` set through the API takes precedence. |
 | `CasRequired` | boolean | `false` | Whether every write must carry the check-and-set parameter. |
+
+`WritePolicy`, `MaxVersions` and `CasRequired` belong to KV mounts; setting one on a `Transit` mount is a configuration
+error. No two mounts of a namespace can have the same path, whatever their types. A token's `Mounts` list may name
+mounts of either type; an empty list covers every mount of the token's namespace, of both types.
 
 Mounts resolve by longest prefix, so a client can name a deeper mount path, such as the `tde/data/global-key` form in
 the pg_tde documentation, and still reach the `tde` mount.
 
 Validation messages: "Vault:Mounts:<path>: invalid mount path." (empty, starting with `sys` or `auth`, or containing an
-empty, `.` or `..` segment), "unknown namespace '...'.", "unknown write policy '...'."
+empty, `.` or `..` segment), "unknown namespace '...'.", "unknown write policy '...'.", "unknown mount type '...'; use Kv or Transit.",
+"Vault:Mounts:<path>:<setting>: ... is a setting of KV mounts and must not be set on a Transit mount.", "another mount
+of the namespace '...' already uses this path; two mounts of a namespace cannot share a path."
 
 Reload: no.
 
@@ -531,7 +542,7 @@ Reload: no.
 | `TokenHash` | string | empty | The keyed hash of the token: 64 hexadecimal characters from `token create`. |
 | `Namespace` | string | empty | A configured namespace. Required. |
 | `Permissions` | list of strings | `DatabaseClient` | Permission names (see the [permissions table](#kmipclientrules)). An empty list means `DatabaseClient`. |
-| `Mounts` | list of strings | empty | Mount paths the token may use. Empty means every mount of its namespace. |
+| `Mounts` | list of strings | empty | Mount paths the token may use. Empty means every mount of its namespace, KV and Transit mounts alike: name the mounts in each token. |
 
 Clients send the token as `X-Vault-Token` or `Authorization: Bearer`. The token itself never appears in the
 configuration or the logs.
@@ -596,10 +607,14 @@ Reload: no.
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `PlaintextTtl` | time span | `00:00:00` | How long decrypted material stays in memory: 0 (off) to 5 minutes. It absorbs bursts and short KEK outages, at the cost of plaintext keys held in process memory for that long. |
+| `TransitKeyTtl` | time span | `00:15:00` | How long an unwrapped Transit key version stays in memory: 0 (off) to 24 hours. The cache holds unwrapped key material in process memory. The key document is still read fresh for every request, so a rotation or a raised `min_decryption_version` applies at once, also with a warm cache. |
+| `TransitKeyCapacity` | integer | `10000` | The most unwrapped Transit key versions held in memory: 0 (off) to 1,000,000. When the cache is full, expired entries go first, then the oldest. |
 
-When the cache is on, the server logs a warning at start-up. Metadata is still read fresh for every request, and
-Destroy evicts the object at once on the instance that destroyed it. Validation: "Cache: PlaintextTtl must be from 0
-(off) to 5 minutes."
+When the plaintext cache is on, the server logs a warning at start-up; the Transit key cache logs no such warning, although it also
+holds key material in memory. Metadata is still read fresh for every request, and Destroy evicts the object at once on
+the instance that destroyed it (for Transit, the destroyed key version). Validation: "Cache: PlaintextTtl must be from 0
+(off) to 5 minutes." The Transit settings are validated the same way: "Cache: TransitKeyTtl must be from 0 (off) to 24
+hours." and "Cache: TransitKeyCapacity must be from 0 (off) to 1,000,000."
 
 The ciphertext cache of each material store is set separately with `Backends:<name>:Store:CacheCapacity`.
 

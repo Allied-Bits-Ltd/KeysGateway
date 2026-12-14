@@ -1,0 +1,63 @@
+{
+  "description": "Known-answer vectors for Transit aes256-gcm96 ciphertext: an exportable throw-away key created on each reference server, five encryptions with it, and the key exported once. Made by interop/vault-clients/transit-compare/transit_compare.py (vectors). The keys are test-only keys: never use them for anything else.",
+  "sets": [
+    {
+      "source": "OpenBao 2.7.3 dev server",
+      "note": "test-only key, never use",
+      "type": "aes256-gcm96",
+      "version": 1,
+      "key": "foWelQA3e3JCOP2iIKpbUkK0x0z9MVdawN/DR4NapYA=",
+      "vectors": [
+        {
+          "plaintext": "",
+          "ciphertext": "vault:v1:PypXlyNzsoRycfF0xh6zD9uqoO2t0HDKnezfOw=="
+        },
+        {
+          "plaintext": "Aw==",
+          "ciphertext": "vault:v1:wlNM2a8Gjov74QaZgHVV2RzhEo1whvaYvEN8W8s="
+        },
+        {
+          "plaintext": "AwoRGB8mLTQ7QklQV15lbA==",
+          "ciphertext": "vault:v1:WG/Hn5QY22pKeJQJPmM9oFoDGoeQK6wVXSyRB7KGWvgrA++ow0V0QGEKaEg="
+        },
+        {
+          "plaintext": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=",
+          "ciphertext": "vault:v1:cAp1aS/AmgWMpfnwteJpY2V4//HwwIQCXjRJG0JtvHemV28Br5uNOqgZO0HUcfCHp67Dki94rHvQTBU5"
+        },
+        {
+          "plaintext": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4/wYNFBsiKTA3PkVMU1phaG92fYSLkpmgp661vMPK0djf5u30+wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL/GzdTb4unw9/4FDBMaISgvNj1ES1JZYGdudXyDipGYn6attLvCydDX3uXs8/oBCA8WHSQrMjlAR05VXGNqcXh/ho2Um6KpsLe+xczT2uHo7/b9BAsSGSAnLjU8Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6/L5AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK+2vcTL0tng5+71/AMKERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4+rx+P8GDRQbIikwNz5FTFNaYWhvdn2Ei5KZoKeutbzDytHY3+bt9PsCCRAXHiUsMzpBSE9WXWRrcnmAh46VnKOqsbi/xs3U2+Lp8Pf+BQwTGiEoLzY9REtSWWBnbnV8g4qRmJ+mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O/2/QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHIz9bd5Ovy+QAHDhUcIyoxOD9GTVRbYmlwd36FjJOaoaivtr3Ey9LZ4Ofu9fwDChEYHyYtNDtCSVBXXmVsc3qBiI+WnaSrsrnAx87V3OPq8fj/Bg0UGyIpMDc+RUxTWmFob3Z9hIuSmaCnrrW8w8rR2N/m7fT7AgkQFx4lLDM6QUhPVl1ka3J5gIeOlZyjqrG4v8bN1Nvi6fD3/gUMExohKC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz+gEIDxYdJCsyOUBHTlVcY2pxeH+GjZSboqmwt77FzNPa4ejv9v0ECxIZICcuNTxDSlFYX2ZtdHuCiZCXnqWss7rByM/W3eTr8vkABw4VHCMqMTg/Rk1UW2JpcHd+hYyTmqGor7a9xMvS2eDn7vX8AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4/wYNFBsiKTA3PkVMU1phaG92fYSLkpmgp661vMPK0djf5u30+wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL/GzdTb4unw9/4FDBMaISgvNj1ES1JZYGdudXyDipGYn6attLvCydDX3uXs8/oBCA8WHSQrMjlAR05VXGNqcXh/ho2Um6KpsLe+xczT2uHo7/b9BAsSGSAnLjU8Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6/L5AAcOFRwjKjE4P0ZNVA==",
+          "ciphertext": "vault:v1:TUqATiXoeBpv25/QU2bWTieleWh0bDbRkBQiH0/t3RnnPEwVSrVZJaRahAKod8d611aEsTQKEX4bVtTVfAU7BKCCJNED+slijDTptoXU7E82dGMwEp5NTmnifV6l+ByG7N+MAPeSh88QRIY3dwAPUic2nDEkkvYUFTTZKzdZJhTWkZo4Sd3UvfPmO1OYDoPsruuOeIpOOTLKda3x98UnCcrpbIR97XXIA+y1QmThIlD67I9VzPewRtfjC6khkuYu0LNwPfSntZ92vwSEa17q5sYzgLoedqagEF/dd0UPwZIA6UqTaM9t+8pYtzbDcg6EftZXtHypafmjvcTQ/eGd9YiZSZEd2qrCh8xMSGMHTjAEBCHeBZUkqW0vdfkbnGOOPMsCXuqrKtgXaCx1XMZWPQISTS3QjPKwUyh+i3KfTiFXBoepWi5QKKGGk5Mn2hEiW/F9219vAw8tFN7HCu/lxwJFvOw8WT2cd8gsBtIF/1qPqpQQ3J4D92wN3q3IkGALnW7TPN4YczoSeiPrK+iP8GOXJXOUyLSgAdOEKKu5QKqpROKnBvlcMXdo9H+B0z+1XpuNc1qeV1X1APS5A7eT7u90ou1gPLezFKIDC1v1B8uV5oOWGxmSBKLOgLaSB0friv2y6lsWFdKCGIHmdxFZlyynqTdf8S/q2PQNqkCh+aTHmrwHr7TNrO3MTKsgP9ZU5mBrmtjKvf/2uv/mM8NwsMWpQQIKjtfIHyW1sk09RE5n329kub2JDt79cdKQXI35GKBc9yxImzpD3IhDRXYvXu6h7oqS4ZNieVGmCI2icDbPulJeLURq62PH2cVbI0rTt/wSt9KsAbNktnvblgBhBhPxAcpA7ke8MUBMUtKhEBDPHxNc60z5FxpOPgSBdoh/TljViVZFgRClI2Q0/ViGk1ol51qQHD+2YFYtlRc9hJ24hU5YlmeoPcBJQwduYLGJJ5vBWFRLYxPhiCAU0vdET13RKoMJBUvIRxbja+GNOM/jglxuWHmDoQ9RG6g+u9l34lip2Tq+pvfELJRnd7sCRaxwgHtiqjhWt5ftdQmUCDTGP5/TvwQdYeDOo5NO2N0jkubycF8XH4+mUg1c0p6AuarGPXJPR8Ah7/IFVzew0D4AKy+HfT6nawYMJ8C2Q8SFM4VYgtND5frdGyeq/9Z2XqXgUsj9yXPHX6inWaJyYuujwTviE6Y9SeQcUcIe/PaslgYAs6aVy2AvjY1NtaaeVkaasp4aGf6/gOlnY4hl0Cwfrj7AWkuh4G38lsmQ77Vkv60i504LI+48LfbkJ+1Z2Nz64eyZ4x1BvIQwVWiBxbx0qComXqdps1erLT4HXgfV/IXybg8XA2kdNJYtMLFdC5zaRZc="
+        }
+      ]
+    },
+    {
+      "source": "HashiCorp Vault 2.2.2 dev server",
+      "note": "test-only key, never use",
+      "type": "aes256-gcm96",
+      "version": 1,
+      "key": "ORhJytS41Fr2r/6sQtB+r2SG7aoP8oaLkD7JIbBVEXY=",
+      "vectors": [
+        {
+          "plaintext": "",
+          "ciphertext": "vault:v1:smftgLibVDxHK4nLudon7VBExclNYaoIhJCdOg=="
+        },
+        {
+          "plaintext": "Aw==",
+          "ciphertext": "vault:v1:Nz4uliUU6cXj9SL0N8ABSvBFcWjZIo0CWY4i8So="
+        },
+        {
+          "plaintext": "AwoRGB8mLTQ7QklQV15lbA==",
+          "ciphertext": "vault:v1:g2oWfsIjNVrNNPDU8xEb3ky1CSYc1bfZzDSj598Gz+N5JGOrHyK9g73CPrA="
+        },
+        {
+          "plaintext": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=",
+          "ciphertext": "vault:v1:08YZcbCDFdRnod5Wckqs/C7RRewbMhr0UWZkLCztv1V0d6k8IBwQzYjg8WAAcJb/h7Yo2rm0XfDiRCXA"
+        },
+        {
+          "plaintext": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4/wYNFBsiKTA3PkVMU1phaG92fYSLkpmgp661vMPK0djf5u30+wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL/GzdTb4unw9/4FDBMaISgvNj1ES1JZYGdudXyDipGYn6attLvCydDX3uXs8/oBCA8WHSQrMjlAR05VXGNqcXh/ho2Um6KpsLe+xczT2uHo7/b9BAsSGSAnLjU8Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6/L5AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK+2vcTL0tng5+71/AMKERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4+rx+P8GDRQbIikwNz5FTFNaYWhvdn2Ei5KZoKeutbzDytHY3+bt9PsCCRAXHiUsMzpBSE9WXWRrcnmAh46VnKOqsbi/xs3U2+Lp8Pf+BQwTGiEoLzY9REtSWWBnbnV8g4qRmJ+mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O/2/QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHIz9bd5Ovy+QAHDhUcIyoxOD9GTVRbYmlwd36FjJOaoaivtr3Ey9LZ4Ofu9fwDChEYHyYtNDtCSVBXXmVsc3qBiI+WnaSrsrnAx87V3OPq8fj/Bg0UGyIpMDc+RUxTWmFob3Z9hIuSmaCnrrW8w8rR2N/m7fT7AgkQFx4lLDM6QUhPVl1ka3J5gIeOlZyjqrG4v8bN1Nvi6fD3/gUMExohKC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz+gEIDxYdJCsyOUBHTlVcY2pxeH+GjZSboqmwt77FzNPa4ejv9v0ECxIZICcuNTxDSlFYX2ZtdHuCiZCXnqWss7rByM/W3eTr8vkABw4VHCMqMTg/Rk1UW2JpcHd+hYyTmqGor7a9xMvS2eDn7vX8AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4/wYNFBsiKTA3PkVMU1phaG92fYSLkpmgp661vMPK0djf5u30+wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL/GzdTb4unw9/4FDBMaISgvNj1ES1JZYGdudXyDipGYn6attLvCydDX3uXs8/oBCA8WHSQrMjlAR05VXGNqcXh/ho2Um6KpsLe+xczT2uHo7/b9BAsSGSAnLjU8Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6/L5AAcOFRwjKjE4P0ZNVA==",
+          "ciphertext": "vault:v1:HofYM7vw/K0yXMXyfa3wZmBcqFuhlzm4adoit9gwEpennT53mk7iGOL0h86Hsh+LV3Au9rO3nLpW/rEbqtGuqM3uGgedvLt7MC2mIEderPB//X4baFsnZHyMfOYXcbFlnriJSLKYJrhBrfON0iA2j/YMi/Qx3Xer1ZBLu9rSWdAcgyDjJ9iDMCUsYnauACj7fhcx6fG/PNJY3mdb3YxFrfqY0B53hCD2124a3MK3qRLW7ng4kIkYmhjUlHeCXjqgfPLV1/dNSTyodEV3zO8C2QPvd19x4lnmBD9ncUxCcZz9rkzJZ3lx0mrYqg8lkAMAbsJW5AU8hQ+AP1L1S5KUKkoxdzS8rZZ3A0h1nfmzNk0j+oyk1wD+pYBdBiN4Nn0yhu4gWeh1wAf6totuoWDh1gjExLPI+gr/+sKoLXnrw70m0GYbF1fvZY0cAbBknITxyRe6+sl0A9tXp/IcnC13N3ypKxu35GHrBVHgtZ+I18vfaaQNtcCDMP68Y5B3VTd/50v9cZ9jFwjDIjxlqoTKHkMtQjnlMWiEqw8tnuaNmtjyxtv4FD4yI7Gu+9eoNsmlUhsf9hrwcr8YiEDQcMBOrawZBVzc+f4jfAr2Yc7JOr3qh2J6tt4ryONMWDjaBXwAJZyqJWjqWCrrG/Wrt1XUJD6jDA68Y9b4W3k6BrhgIv8nyIlIz5L2Gf1A+7NKzm1eBkfeNwzEnY6pTjIBrIZnS70Sn4pm6fKmKkCy4RfhRIRESDK6OYS/2WJ8+6R0J3cd+uIiH1D56krwbNzRQDMNp8Wi1bkBuKfSiUF8kiyiJYSSi1+bZAzLhWJTDp7iPoJQakEvRQJ+hR8idae+JRIP/JLsmmM8dcOOro5V6PsNFtyOifYliTp7slzmtDTnx5itxWpdpoWfvbwqknMpHW5f+/Pj7D7CX8bMhIRNJRBVbY6GGUFNiOphQt1Vzbu/nXcTdcs0yszPOffEZB4LqtdJJOtdo3WVKI1hm0dC3rtMKUYEG54TDi61xxL6Qq65cHwMa7rqbzxYd1a0GRZxHsTT1nQbZhTtD5EBdpFPe/0BLU/ZdzmSQ+5mtqts3edzpF0eMrEUMVLQi6GuqEkuvEC/PUrdDi9cnrsOtBuIA+rkOI3zm4FOqOBSxVdVD+ONh2y9EOv+KRDilkPEbXaIGlp9AqYYzUh/p2CQXnrHRDdNS0CqDhxw8Bpa5UZ6KCiOINVs5TRnbeZ/rbdbyMVRmQylPQDz8UIyF1t2Ebmd0MPg9m8Ab/wVyarpVbZh6//fMiSBo/sj7Uv4dxrx+J0IW+wW5p+pwTfrUawJDsFxV+C+qVVpm1f9GAN1w2Ja62O9MmL4iHEn8lZLStsO0if4t8pRG0ZRBHU="
+        }
+      ]
+    }
+  ]
+}

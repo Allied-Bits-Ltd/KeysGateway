@@ -33,6 +33,9 @@ public sealed record RebuildReport
     /// <summary>Gets the recovered KV secrets.</summary>
     public IReadOnlyList<RecoveredKvSecret> KvSecrets { get; init; } = [];
 
+    /// <summary>Gets the recovered Transit keys.</summary>
+    public IReadOnlyList<RecoveredTransitKey> TransitKeys { get; init; } = [];
+
     /// <summary>
     /// Gets the check value of the new namespace root key that the rebuild created. Set it as
     /// <c>Namespaces:&lt;id&gt;:RootKeyCheck</c> before switching the gateway to the rebuilt store.
