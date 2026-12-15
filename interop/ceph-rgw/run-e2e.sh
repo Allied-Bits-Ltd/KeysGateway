@@ -85,7 +85,7 @@ check "the S3 endpoint answers with the user's credentials" s3 s3api list-bucket
 rgw_configure() {
   { echo "[client.rgw.test]"; printf '%s\n' "$@"; } > "$WORK/rgw-extra.conf"
   "$DOCKER" cp "$(win "$WORK/rgw-extra.conf")" "$CEPH:/etc/ceph/rgw-extra.conf" >/dev/null &&
-  ceph_sh 'cat /etc/ceph/ceph.base /etc/ceph/rgw-extra.conf > /etc/ceph/ceph.conf && rgw-start; for i in $(seq 1 90); do curl -sf http://127.0.0.1:8000/ >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+  ceph_sh 'chmod 600 /etc/ceph/kg/* && cat /etc/ceph/ceph.base /etc/ceph/rgw-extra.conf > /etc/ceph/ceph.conf && rgw-start; for i in $(seq 1 90); do curl -sf http://127.0.0.1:8000/ >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
 }
 rgw_restart() { ceph_sh 'rgw-start; for i in $(seq 1 90); do curl -sf http://127.0.0.1:8000/ >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'; }
 # register_lines: turn the PASS/FAIL lines a phase script printed into check results.

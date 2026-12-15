@@ -19,6 +19,7 @@ its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.
 | Percona Server for MySQL (official image `percona-server:8.4.11-12`) | 8.4.11 | KMIP 1.4 (`component_keyring_kmip`) and Vault KV v2 (`component_keyring_vault`) | 104 of 104 end-to-end checks (`interop/mysql/run-e2e.sh`) |
 | Percona Server for MongoDB (official image `percona-server-mongodb:8.0.38-16`) | 8.0.38 | KMIP 1.0 and Vault KV v2 | 62 of 62 end-to-end checks (`interop/mongodb/run-e2e.sh`) |
 | MariaDB `hashicorp_key_management` plugin (official image `mariadb:11.8` plus the plugin package) | 11.8.10 | Vault KV v2 | 55 of 55 end-to-end checks (`interop/mariadb/run-e2e.sh`) |
+| Ceph RADOS Gateway SSE-KMS (image `quay.io/ceph/ceph:v19`) | 19.2.7 | KMIP (Locate and Get) and Vault KV v2 | 72 of 72 end-to-end checks, both backends (`interop/ceph-rgw/run-e2e.sh`) |
 | Terraform Vault provider (Terraform 1.13 image; the provider version is not pinned and was the newest at the time) | 1.13 | Vault KV v2, static token with `skip_child_token = true` | 20 of 20 checks |
 | consul-template (`hashicorp/consul-template:0.41`) | 0.41 | Vault KV v2, static token | 20 of 20 checks |
 | Ansible `community.hashi_vault` (lookups and modules) | 7.1.0 | Vault KV v2, static token | 13 of 13 checks |
@@ -460,6 +461,51 @@ Gateway side:
 mariadbd does not start when it cannot read its keys: gateway down, wrong token, or a gateway certificate not issued by
 the configured `vault_ca`. The error log says `InnoDB: cannot enable encryption, encryption plugin is not available`.
 It starts normally once the problem is fixed.
+
+## Ceph Object Gateway (S3 server-side encryption)
+
+The Ceph RADOS Gateway (RGW) fetches the keys for S3 SSE-KMS (`x-amz-server-side-encryption: aws:kms` with a key id) from
+the gateway, either over KMIP or from a Vault KV v2 mount. RGW only reads keys: an administrator creates them first. The
+end-to-end test is `interop/ceph-rgw/run-e2e.sh` (Ceph 19.2.7). RGW's Vault Transit mode is not covered.
+
+### KMIP
+
+```ini
+[client.rgw.<name>]
+rgw_crypt_s3_kms_backend = kmip
+rgw_crypt_kmip_addr = <gateway-host>:5696
+rgw_crypt_kmip_ca_path = /etc/ceph/gateway-ca.pem
+rgw_crypt_kmip_client_cert = /etc/ceph/rgw-client.pem
+rgw_crypt_kmip_client_key = /etc/ceph/rgw-client.key
+rgw_crypt_kmip_kms_key_template = kg-$keyid
+```
+
+Create the key with any KMIP client: an AES-256 key named `kg-<key id>`, then Activate it. RGW sends Locate (by name) and Get
+and nothing else. Gateway side, a client rule with `"Permissions": [ "Read", "ReadMetadata", "Locate" ]`.
+
+### Vault, KV mode
+
+```ini
+[client.rgw.<name>]
+rgw_crypt_s3_kms_backend = vault
+rgw_crypt_vault_auth = token
+rgw_crypt_vault_token_file = /etc/ceph/vault-token
+rgw_crypt_vault_addr = https://<gateway-host>:8200
+rgw_crypt_vault_secret_engine = kv
+rgw_crypt_vault_prefix = /v1/<mount>/data
+rgw_crypt_vault_ssl_cacert = /etc/ceph/gateway-ca.pem
+```
+
+Create each key as a secret with the field `key` holding 32 random bytes in base64, for example
+`vault kv put -mount=<mount> ceph/bucketkey key="$(openssl rand -base64 32)"`; the S3 key id is `ceph/bucketkey`. Gateway side,
+a token with `"Permissions": [ "Read", "ReadMetadata", "Locate" ]` on a KV mount. RGW reads only `GET <mount>/data/<key id>`.
+RGW refuses a token file that other users can read: make it mode 0600.
+
+### What RGW does when the gateway is unavailable
+
+RGW did not cache keys in the test: it asked the gateway on every request. With the gateway down, reading an SSE-KMS object hangs until the S3 client times out;
+unencrypted objects are not affected. With a wrong token or an unmapped client certificate, RGW answers the request with
+"Failed to retrieve the actual key". Reads work again as soon as the gateway is back, without restarting RGW.
 
 ## Generic KMIP clients
 
