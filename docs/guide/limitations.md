@@ -244,7 +244,10 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 - **Records left by failed writes.** When a KV write, a Transit create or a rotation fails in the metadata store and the
   gateway cannot tell whether the write took effect, it keeps the new record and lets the reconciler decide later. This
   list is kept in memory, so after a restart such a record stays until you delete it; `admin check` reports it as
-  `MATERIAL_ORPHANED`, and a metadata rebuild could restore it as a competing record of its version.
+  `MATERIAL_ORPHANED`, and a metadata rebuild could restore it as a competing record of its version. A record that the
+  gateway had already tagged as destroyed (its write could no longer take effect, but its purge failed) does not stay:
+  the reconciler's daily sweep finds it in the material store and requests its deletion, and `admin check` reports it
+  as `MATERIAL_LEFTOVER` until then.
 - **Version numbers.** A KV secret can reach version 1,073,741,824 and a Transit key version 1,000; later writes and
   rotations are refused. A metadata rebuild refuses records with higher numbers, and Transit generations above
   536,870,912, as failed verification.

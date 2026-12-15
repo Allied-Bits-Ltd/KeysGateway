@@ -182,7 +182,10 @@ The events logged today:
 | 1608 | Warning | `KV write in {Mount}: writing the secret's version list failed ({Error}); material record {RecordId} of the new version {Version}: {Outcome}` | the metadata store failed during a KV write. `unreferenced`: the write can no longer take effect, the new record is purged (event 1148) and the client can retry. `referenced`: the version was written although the client got an error. `committed`: the secret did not exist yet, and the gateway wrote the version list itself; the version exists although the client got an error. `unknown`: the record stays and the reconciler checks it again (event 1612) |
 | 1606 | Warning | `Transit {Operation} {Mount}/{Key}: writing the key document failed ({Error}); material record {RecordId} of the new version {Version}: {Outcome}` | the metadata store failed during a create or rotate. `unreferenced`: the write can no longer take effect, the new record is purged (event 1532) and the client can retry. `referenced`: the version was committed although the client got an error. `committed`: the key did not exist yet, and the gateway wrote the key document itself; the key exists although the client got an error. `unknown`: the record stays and the reconciler checks it again (event 1612) |
 | 1611 | Warning | `{Engine} {Mount}: material record {RecordId} could be neither purged nor tagged as destroyed ({Error}) ...` | the material store failed. The reconciler retries while the gateway runs. If the gateway stops first, the record stays untagged: `admin check` reports it as `MATERIAL_ORPHANED`, and a metadata rebuild could restore it; delete it in the material store |
-| 1613 | Warning | `{Engine} {Mount}: {Capacity} material records already wait for the reconciler; record {RecordId} is not tracked ...` | many writes failed while the stores were unavailable. The record is tagged as destroyed when possible (event 1610); otherwise delete it in the material store once `admin check` reports it as `MATERIAL_ORPHANED` |
+| 1613 | Warning | `{Engine} {Mount}: {Capacity} material records already wait for the reconciler; record {RecordId} is not tracked ...` | many writes failed while the stores were unavailable. The record is tagged as destroyed when possible (event 1610), and the daily sweep deletes it (event 1617); otherwise delete it in the material store once `admin check` reports it as `MATERIAL_ORPHANED` |
+| 1617 | Information | `Material record {RecordId} in namespace {Namespace} was left by a failed write, is tagged as destroyed and is referenced by nothing; its deletion was requested ({Mode})` | none; the daily leftover sweep of the reconciler handed the record to the destroy policy (`purge` or `window-<days>`) |
+| 1618 | Warning | `Leftover sweep of {Namespace} skipped: the consistency check of the namespace found {Errors} errors ...` | run `admin check` and fix the errors; the sweep deletes nothing while a document could not be read |
+| 1619 | Warning | `Deletion of the leftover material record {RecordId} in namespace {Namespace} failed ({Error}) ...` | the material store failed; the next sweep (a day later, or after a restart) retries |
 | 1605 | Warning | `Rebuild of {Namespace}: Transit key {Mount}/{Key} has {Versions} versions, and its {Setting} is back at 1 ...` | written by `admin rebuild-metadata`; set `min_decryption_version` of the key again if it was raised (see [Metadata rebuild](#metadata-rebuild)) |
 | 1590 | Information | `Transit key {Key} deleted in {Mount} by {Principal}: ...` | expected only for deliberate deletions; ciphertext under the key can no longer be decrypted |
 | 1592 | Warning | `Transit material retirement in {Mount} deferred: {Reason}` | the reconciler retries |
@@ -465,6 +468,7 @@ file of each project.
 | 1610 | Debug | {Engine} {Mount}: material record {RecordId} could not be purg... | an unreferenced record that could not be purged was tagged as destroyed, so a metadata rebuild skips it |
 | 1612 | Debug | {Engine} {Mount}: material record {RecordId} left to the recon... | a record whose write outcome is unknown, or whose purge failed, waits for the reconciler: unknown, purge-failed |
 | 1614 | Debug | {Engine} {Mount}: the reconciler checked material record {Reco... | the reconciler settled a waiting record: referenced, purged, kept |
+| 1616 | Debug | Leftover sweep of {Namespace}: {Candidates} destroyed records without a deletion request ... | how many leftover records the daily sweep found and handed to the destroy policy |
 | 1615 | Debug | {Engine} reconciler run in namespace {Namespace}: {Checked} mat... | how many waiting records the reconciler checked and settled in a namespace |
 
 #### KMIP
@@ -556,7 +560,7 @@ file of each project.
 | 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |
 | 5013 | Debug | `Namespace {Namespace} skipped by the reconciler ...` | skipped namespace |
 | 5014 | Debug | `Reconciliation cycle completed in {ElapsedMs} ms ...` | cycle end |
-| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration; the steps are `lookup`, `abandon-registrations`, `retire-objects`, `retire-kv` and `retire-transit` |
+| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration; the steps are `lookup`, `abandon-registrations`, `retire-objects`, `retire-kv`, `sweep-leftovers` (once after the start, then daily) and `retire-transit` |
 | 5110 | Debug | `Material store backup of backend {Backend} scheduled ...` | backup schedule |
 | 5111 | Debug | `Material store backup of backend {Backend} written to {File} in {ElapsedMs} ms` | backup succeeded |
 | 5112 | Debug | `Material store backup of backend {Backend} failed at step {Step} ...` | which step failed |
@@ -772,6 +776,7 @@ secrets; the summary line that `admin check` prints does not show these two coun
 | `KV_VERSIONS` | error | a KV container has duplicate or impossible versions |
 | `TRANSIT_VERSIONS` | error | a Transit key document has duplicate versions or versions above its latest version |
 | `MATERIAL_ORPHANED` | warning | a material record that no metadata refers to, for example from an interrupted request |
+| `MATERIAL_LEFTOVER` | warning | a material record tagged as destroyed that no metadata refers to and whose deletion was never requested: a failed write left it and its purge failed. The reconciler requests its deletion within a day; nothing can read it |
 | `UNKNOWN_KEY` | warning | a metadata key that no gateway component writes |
 | `EMPTY` | info | the namespace has no metadata yet |
 
@@ -920,7 +925,12 @@ it retries. The work is idempotent. The step `retire-transit` advances the retir
 keys, as `retire-kv` does for KV (events 1593-1597 at Debug show each record). The steps `retire-kv` and `retire-transit`
 also settle the material records that failed KV writes, Transit creates and rotations of this instance left behind: a
 record whose write outcome was unknown, or whose purge failed (events 1612, 1614 and 1615 at Debug). This list is kept
-in memory; after a restart, `admin check` reports such a record as `MATERIAL_ORPHANED`. Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
+in memory. After a restart, a record whose outcome was unknown is reported by `admin check` as `MATERIAL_ORPHANED`
+(delete it after review), and a record that was already tagged as destroyed as `MATERIAL_LEFTOVER`. The step
+`sweep-leftovers`, once after the start and then once a day per namespace, requests the deletion of every
+`MATERIAL_LEFTOVER` record older than an hour, by the namespace's destroy policy (a purge with `Purge`, else the
+backend's recovery window; events 1616 and 1617). It lists the material store and reads every document, and it does
+nothing in a namespace where the consistency check finds errors (event 1618). Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
 the material retirement ...` of objects, of KV versions and of Transit key versions), 5002 (`Reconciler failed in
 namespace ...`).
 

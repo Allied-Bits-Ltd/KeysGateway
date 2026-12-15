@@ -238,6 +238,11 @@ Fixes from the security review before the first release.
 - The Windows uninstaller ends any process still running as the service account before it deletes the configuration
   and logs. The Windows deployment and XCOPY instructions create folders already locked, with absolute paths, and stop
   at the first error.
+- A material record left by a failed write that was tagged as destroyed because its purge failed is no longer lost
+  after a restart: `admin check` reports it as `MATERIAL_LEFTOVER`, and the reconciler requests its deletion by the
+  destroy policy once after the start and then daily (step `sweep-leftovers`, events 1616-1619).
+- Scheduled SQLite backups are pruned also when `BackupDirectory` ends with a path separator; before, no backup was
+  ever deleted, and copies of purged and destroyed keys stayed in them.
 - Linux packaging on Windows names a `tar.exe` without xz support and says where to get one; the rpm check refuses a
   header tag that appears twice.
 - Windows uninstaller: runs the installed helper instead of a copy in the temporary folder, and purging the

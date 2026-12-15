@@ -2,6 +2,7 @@ using KeysGateway.Server.Admin;
 using KeysGateway.Server.Configuration;
 using KeysGateway.Storage.Sqlite;
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace KeysGateway.Server.Tests;
@@ -154,6 +155,80 @@ public sealed class HostHardeningTests : IDisposable
             Assert.True(File.Exists(other)); // another backend's file is never touched
             Assert.True(File.Exists(manual)); // neither is an admin backup
             Assert.False(SqliteMaterialBackupService.IsScheduledName("material-local-backup-copy.db", "local"));
+        }
+        finally
+        {
+            foreach (IDisposable d in runtime.Disposables)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_backup_directory_written_with_a_trailing_separator_still_prunes_old_backups(bool configured)
+    {
+        // The configured "D:\backups\" kept its separator, and each recorded backup's folder ("D:\backups") then looked
+        // like another folder's: no backup was ever pruned, and copies of purged and destroyed keys stayed.
+        GatewayConfiguration config = Config();
+        if (configured)
+        {
+            config.Backends["local"].Store.BackupDirectory += Path.DirectorySeparatorChar;
+        }
+
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false);
+        try
+        {
+            SqliteMaterialBackup backup = Assert.Single(runtime.Backups) with { Retention = 1 };
+            Assert.False(Path.EndsInDirectorySeparator(backup.Directory)); // normalized where it is read
+            if (!configured)
+            {
+                backup = backup with { Directory = backup.Directory + Path.DirectorySeparatorChar }; // and compared without it
+            }
+
+            DateTimeOffset now = DateTimeOffset.Parse("2026-11-30T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+            string first = await SqliteMaterialBackupService.BackupOnceAsync(backup, now, Ct);
+            string second = await SqliteMaterialBackupService.BackupOnceAsync(backup, now.AddHours(1), Ct);
+            string third = await SqliteMaterialBackupService.BackupOnceAsync(backup, now.AddHours(2), Ct);
+
+            Assert.False(File.Exists(first));
+            Assert.False(File.Exists(second));
+            Assert.True(File.Exists(third));
+        }
+        finally
+        {
+            foreach (IDisposable d in runtime.Disposables)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task The_reconciler_sweeps_each_namespace_for_leftover_records_in_its_first_cycle()
+    {
+        GatewayConfiguration config = Config();
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false);
+        using KeysGateway.TestUtilities.CollectingLoggerFactory logs = new();
+        try
+        {
+            using KeysGateway.Core.Objects.ManagedObjectService objects = new(runtime.Registry, TimeProvider.System, NullLogger<KeysGateway.Core.Objects.ManagedObjectService>.Instance);
+            using KeysGateway.Core.Kv.KvService kv = new(runtime.Registry, TimeProvider.System, NullLogger<KeysGateway.Core.Kv.KvService>.Instance);
+            using KeysGateway.Core.Transit.TransitService transit = new(runtime.Registry, TimeProvider.System, NullLogger<KeysGateway.Core.Transit.TransitService>.Instance);
+            using ReconcilerService reconciler = new(objects, kv, transit, runtime.Registry, config, logs.CreateLogger<ReconcilerService>());
+            await reconciler.StartAsync(Ct);
+            for (int i = 0; i < 200 && !logs.Entries.Any(e => e.EventId == 5014); i++)
+            {
+                await Task.Delay(25, Ct);
+            }
+
+            await reconciler.StopAsync(CancellationToken.None);
+
+            Assert.Contains(logs.Entries, e => e.EventId == 5015 && e.Message.Contains("step sweep-leftovers in namespace pg-a", StringComparison.Ordinal));
+            Assert.Contains(logs.Entries, e => e.EventId == 1616 && e.Message.Contains("Leftover sweep of pg-a", StringComparison.Ordinal));
+            Assert.Equal(TimeSpan.FromDays(1), ReconcilerService.SweepInterval);
         }
         finally
         {

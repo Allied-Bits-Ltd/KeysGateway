@@ -1,5 +1,6 @@
 using System.Diagnostics;
 
+using KeysGateway.Core.Admin;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Transit;
@@ -11,7 +12,9 @@ namespace KeysGateway.Server;
 /// <summary>
 /// Periodically abandons interrupted registrations and purges their orphaned material, and retires the material of
 /// destroyed objects, destroyed KV versions and destroyed Transit key versions according to the destroy policy, in every
-/// namespace. Safe to run on several instances; the work is idempotent.
+/// namespace. Once after the start and then once a day per namespace it also deletes the material records that failed
+/// writes left behind and that no running instance tracks any more (<see cref="LeftoverSweep"/>). Safe to run on several
+/// instances; the work is idempotent.
 /// </summary>
 internal sealed class ReconcilerService : BackgroundService
 {
@@ -21,6 +24,9 @@ internal sealed class ReconcilerService : BackgroundService
     private readonly NamespaceRegistry registry;
     private readonly GatewayConfiguration config;
     private readonly ILogger<ReconcilerService> logger;
+
+    // When each namespace was last swept for leftover records (Stopwatch timestamps); absent means not yet since the start.
+    private readonly Dictionary<NamespaceId, long> lastSweep = [];
 
     public ReconcilerService(
         ManagedObjectService service, KvService kv, TransitService transit, NamespaceRegistry registry, GatewayConfiguration config, ILogger<ReconcilerService> logger)
@@ -32,6 +38,9 @@ internal sealed class ReconcilerService : BackgroundService
         this.config = config;
         this.logger = logger;
     }
+
+    /// <summary>Gets how often each namespace is swept for leftover records (a day): the sweep reads every document.</summary>
+    internal static TimeSpan SweepInterval { get; } = TimeSpan.FromDays(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -97,6 +106,15 @@ internal sealed class ReconcilerService : BackgroundService
             if (retiredKv > 0)
             {
                 logger.LogReconcilerRetiredKv(Namespace: id, Count: retiredKv);
+            }
+
+            if (!lastSweep.TryGetValue(ns, out long swept) || Stopwatch.GetElapsedTime(swept) >= SweepInterval)
+            {
+                step = "sweep-leftovers";
+                stepStarted = Stopwatch.GetTimestamp();
+                int leftovers = await LeftoverSweep.SweepAsync(registry.GetNamespace(ns), TimeProvider.System, LeftoverSweep.DefaultMinimumAge, logger, stoppingToken).ConfigureAwait(false);
+                lastSweep[ns] = Stopwatch.GetTimestamp();
+                logger.LogReconcileStep(step, id, leftovers, Stopwatch.GetElapsedTime(stepStarted).TotalMilliseconds);
             }
 
             step = "retire-transit";
