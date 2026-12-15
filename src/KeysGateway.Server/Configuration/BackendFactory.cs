@@ -195,7 +195,8 @@ internal static class BackendFactory
 
     private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(string where, MaterialStoreConfiguration s, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
     {
-        string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.GetFullPath(s.BackupDirectory);
+        // Without its trailing separator, as Path.GetDirectoryName gives the folder of each backup file.
+        string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(s.BackupDirectory));
         SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path!, Logger = loggers.CreateLogger<SqliteMaterialStore>() }, ct).ConfigureAwait(false);
         if (backupDir is not null)
         {

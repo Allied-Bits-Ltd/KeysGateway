@@ -35,11 +35,14 @@ internal sealed class SqliteMaterialBackupService : BackgroundService
         // writes. A file someone else put in the directory, whatever its name or date, is never counted (so it cannot
         // push out a genuine backup) and never deleted.
         await backup.Store.RecordBackupAsync(Path.GetFullPath(file), now, ct).ConfigureAwait(false);
-        string directory = Path.GetFullPath(backup.Directory);
+        // A trailing separator ("D:\backups\") must not make every recorded backup look like another folder's: then none
+        // would ever be pruned, and copies of purged and destroyed keys would stay.
+        string directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(backup.Directory));
         StringComparison paths = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         IReadOnlyList<KeysGateway.Storage.Sqlite.SqliteBackupRecord> recorded = await backup.Store.ListBackupsAsync(ct).ConfigureAwait(false);
         List<KeysGateway.Storage.Sqlite.SqliteBackupRecord> own = recorded
-            .Where(r => string.Equals(Path.GetDirectoryName(Path.GetFullPath(r.Path)), directory, paths) && IsScheduledName(Path.GetFileName(r.Path), backup.Backend))
+            .Where(r => string.Equals(Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(r.Path)) ?? string.Empty), directory, paths)
+                && IsScheduledName(Path.GetFileName(r.Path), backup.Backend))
             .ToList();
         foreach (KeysGateway.Storage.Sqlite.SqliteBackupRecord old in own.Skip(backup.Retention))
         {
