@@ -31,8 +31,8 @@ referenced directly.
 | `Microsoft.Identity.Client` 4.90.0, `Microsoft.Identity.Client.Extensions.Msal` 4.90.0, `Microsoft.IdentityModel.Abstractions` 8.14.0 | `Azure.Identity` | MIT | Microsoft Corporation |
 | `Microsoft.Bcl.AsyncInterfaces` 10.0.10, `System.Memory.Data` 10.0.10, `System.IO.Hashing` 11.0.0 | Azure SDK packages | MIT | Microsoft Corporation |
 | `System.Security.Cryptography.ProtectedData` 4.5.0 | `Microsoft.Identity.Client.Extensions.Msal` | MIT (.NET Core license) | Microsoft Corporation |
-| `System.ServiceProcess.ServiceController` 10.0.15 | `Microsoft.Extensions.Hosting.WindowsServices` | MIT | Microsoft Corporation |
-| `Microsoft.Data.Sqlite.Core` 10.0.15 | `Microsoft.Data.Sqlite` | MIT | Microsoft Corporation |
+| `System.ServiceProcess.ServiceController` 10.0.16 | `Microsoft.Extensions.Hosting.WindowsServices` | MIT | Microsoft Corporation |
+| `Microsoft.Data.Sqlite.Core` 10.0.16 | `Microsoft.Data.Sqlite` | MIT | Microsoft Corporation |
 | `SQLitePCLRaw.lib.e_sqlite3` 2.1.13 (with the bundle, core and provider packages above) | `Microsoft.Data.Sqlite` | Apache-2.0 | SourceGear, LLC |
 
 The full license texts of these components are distributed with their NuGet packages. Apache-2.0 requires a
