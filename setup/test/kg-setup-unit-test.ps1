@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Unit tests of setup/Windows/kg-setup.ps1 that need no elevation (Windows PowerShell 5.1 and PowerShell 7).
 .DESCRIPTION

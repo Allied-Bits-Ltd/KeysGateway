@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Service, permission and configuration steps of the KeysGateway Windows installer (Windows PowerShell 5.1).
 .DESCRIPTION
