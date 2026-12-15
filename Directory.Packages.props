@@ -10,9 +10,9 @@
        update them deliberately. -->
   <ItemGroup>
     <GlobalPackageReference Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="11.0.100" />
-    <GlobalPackageReference Include="Roslynator.Analyzers" Version="4.16.1" />
-    <GlobalPackageReference Include="Roslynator.CodeAnalysis.Analyzers" Version="4.16.1" />
-    <GlobalPackageReference Include="Roslynator.Formatting.Analyzers" Version="4.16.1" />
+    <GlobalPackageReference Include="Roslynator.Analyzers" Version="5.0.1" />
+    <GlobalPackageReference Include="Roslynator.CodeAnalysis.Analyzers" Version="5.0.1" />
+    <GlobalPackageReference Include="Roslynator.Formatting.Analyzers" Version="5.0.1" />
     <GlobalPackageReference Include="SonarAnalyzer.CSharp" Version="10.37.0.15768" />
     <GlobalPackageReference Include="StyleCop.Analyzers" Version="1.3.180" />
     <GlobalPackageReference Include="Meziantou.Analyzer" Version="3.0.343" />
@@ -20,18 +20,18 @@
 
   <!-- Runtime: Microsoft-published extension abstractions. -->
   <ItemGroup>
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.16" />
   </ItemGroup>
 
   <!-- Runtime: per-principal rate limiting (Core) and service-manager integration (Server);
        Microsoft-published. -->
   <ItemGroup>
-    <PackageVersion Include="System.Threading.RateLimiting" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
+    <PackageVersion Include="System.Threading.RateLimiting" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.16" />
   </ItemGroup>
 
   <!-- Runtime: localization of messages (Allied Bits). Includes the source generator that turns the translation
@@ -42,7 +42,7 @@
 
   <!-- Runtime: SQLite metadata store provider. Brings SQLitePCLRaw and native SQLite. -->
   <ItemGroup>
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.16" />
   </ItemGroup>
 
   <!-- Runtime: official cloud SDKs. Each is confined to its backend package. -->
