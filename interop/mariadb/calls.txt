@@ -1,0 +1,7 @@
+# Vault calls made by hashicorp_key_management against the gateway, 2026-12-14
+# count method path -> status (gateway operation)
+    103 mariadb-plugin GET mariadb/data/1 -> 200 (kv-data-read)
+     82 mariadb-plugin GET mariadb/data/2 -> 200 (kv-data-read)
+      7 mariadb-plugin GET sys/mounts/mariadb/tune -> 200 (sys-mounts)
+
+# requests the gateway refused or has no endpoint for

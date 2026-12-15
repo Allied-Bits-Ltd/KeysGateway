@@ -10,6 +10,14 @@ has no matching heading and uses that section as the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Tested clients: MariaDB (`hashicorp_key_management` plugin, Vault KV v2), Ceph RADOS Gateway SSE-KMS (KMIP and Vault KV v2),
+  and the Terraform Vault provider,
+  consul-template, Ansible `community.hashi_vault` and the Argo CD Vault Plugin with a static token. Each has an
+  end-to-end test under `interop/` and a section in the clients guide. The limitations guide lists what was not tested
+  or cannot work (MinIO KES needs AppRole; the Terraform provider needs `skip_child_token = true`).
+
 ## [1.0.0] - 2026-12-13
 
 The first release.

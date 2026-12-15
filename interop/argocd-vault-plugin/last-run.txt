@@ -1,0 +1,24 @@
+# Argo CD Vault Plugin (kg-avp:e2e), 2026-12-14
+--    Setup: PKI, secrets, gateway configuration (image kg-avp:e2e)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (Vault :28206)
+PASS  kv/app version 1 written
+PASS  kv/app version 2 written
+PASS  kv/other/db written
+--    argocd-vault-plugin: generate
+PASS  container created
+PASS  container started
+PASS  manifests and CA copied
+PASS  generate with the annotation path and inline placeholders
+PASS  username replaced
+PASS  password: latest version (2) from the annotation path
+PASS  pinned version 1 from <path:...#key#1>
+PASS  other path read
+PASS  no placeholder left
+PASS  wrong token: refused (403)
+--    Vault calls argocd-vault-plugin made (from the gateway log)
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+
+Summary: 17 passed, 0 failed

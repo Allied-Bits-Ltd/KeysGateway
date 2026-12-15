@@ -1,0 +1,5 @@
+# PyKMIP, to create the SSE-KMS key at the gateway before the Ceph test (Ceph RGW only reads keys). Test tool only.
+FROM python:3.12-slim
+RUN pip install --no-cache-dir --disable-pip-version-check pykmip
+COPY kmip_create_key.py /kmip_create_key.py
+ENTRYPOINT ["python", "-I", "/kmip_create_key.py"]

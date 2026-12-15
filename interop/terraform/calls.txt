@@ -1,0 +1,14 @@
+# Vault calls made by the Terraform Vault provider against the gateway, 2026-12-14
+      1 terraform DELETE kv/data/written-by-terraform -> 204 (kv-data-delete)
+      8 terraform GET auth/token/lookup-self -> 200 (token-lookup-self)
+      4 terraform GET kv/data/app -> 200 (kv-data-read)
+      6 terraform GET kv/data/written-by-terraform -> 200 (kv-data-read)
+      1 terraform GET kv/data/written-by-terraform -> 404 (kv-data-read)
+      6 terraform GET kv/metadata/written-by-terraform -> 200 (kv-metadata-read)
+      1 terraform POST auth/token/create -> 403 (kv-unknown)
+      1 terraform POST kv/data/app -> 200 (kv-data-write)
+      2 terraform PUT kv/data/written-by-terraform -> 200 (kv-data-write)
+      1 terraform PUT kv/metadata/written-by-terraform -> 204 (kv-metadata-write)
+
+# requests the gateway refused or has no endpoint for
+      1 Vault request POST auth/token/create refused (403): no mount of token terraform covers the path; the token's mounts: kv

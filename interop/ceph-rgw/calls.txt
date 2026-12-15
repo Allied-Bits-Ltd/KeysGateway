@@ -1,0 +1,10 @@
+# Calls made by Ceph RGW against the gateway, 2026-12-15
+# KMIP operations (principal, operation, outcome)
+     22 rgw Get -> success
+     23 rgw Locate -> success
+
+# Vault requests (principal, method, path -> status)
+     22 rgw-vault GET kv/data/ceph/bucketkey -> 200 (kv-data-read)
+      1 rgw-vault GET kv/data/no-such-key -> 404 (kv-data-read)
+
+# requests the gateway refused or has no endpoint for

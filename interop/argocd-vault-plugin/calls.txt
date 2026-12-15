@@ -1,0 +1,7 @@
+# Vault calls made by argocd-vault-plugin against the gateway, 2026-12-14
+      2 avp GET kv/data/app -> 200 (kv-data-read)
+      1 avp GET kv/data/other/db -> 200 (kv-data-read)
+      2 avp POST kv/data/app -> 200 (kv-data-write)
+      1 avp POST kv/data/other/db -> 200 (kv-data-write)
+
+# requests the gateway refused or has no endpoint for

@@ -18,6 +18,12 @@ its namespace. See [concepts.md](concepts.md) for namespaces and [configuration.
 | Percona pg_tde (image built from the tagged source) | 2.3.0 | KMIP 1.4 and Vault v2 | 73 of 73 checks |
 | Percona Server for MySQL (official image `percona-server:8.4.11-12`) | 8.4.11 | KMIP 1.4 (`component_keyring_kmip`) and Vault KV v2 (`component_keyring_vault`) | 104 of 104 end-to-end checks (`interop/mysql/run-e2e.sh`) |
 | Percona Server for MongoDB (official image `percona-server-mongodb:8.0.38-16`) | 8.0.38 | KMIP 1.0 and Vault KV v2 | 62 of 62 end-to-end checks (`interop/mongodb/run-e2e.sh`) |
+| MariaDB `hashicorp_key_management` plugin (official image `mariadb:11.8` plus the plugin package) | 11.8.10 | Vault KV v2 | 55 of 55 end-to-end checks (`interop/mariadb/run-e2e.sh`) |
+| Ceph RADOS Gateway SSE-KMS (image `quay.io/ceph/ceph:v19`) | 19.2.7 | KMIP (Locate and Get) and Vault KV v2 | 72 of 72 end-to-end checks, both backends (`interop/ceph-rgw/run-e2e.sh`) |
+| Terraform Vault provider (Terraform 1.13 image; the provider version is not pinned and was the newest at the time) | 1.13 | Vault KV v2, static token with `skip_child_token = true` | 20 of 20 checks |
+| consul-template (`hashicorp/consul-template:0.41`) | 0.41 | Vault KV v2, static token | 20 of 20 checks |
+| Ansible `community.hashi_vault` (lookups and modules) | 7.1.0 | Vault KV v2, static token | 13 of 13 checks |
+| Argo CD Vault Plugin (command line, not Argo CD) | 1.18.1 | Vault KV v2, static token | 17 of 17 checks |
 | PyKMIP | 0.11.0 | KMIP 1.4 and 2.0 | 19 of 19 steps in each version |
 | SecureBlackbox `TElKMIPClient` | — | KMIP 1.2, 1.3, 1.4 | 16 of 16 steps; also with a header credential on 1.4 |
 | HashiCorp `vault` CLI | 2.2.2 | Vault KV v2 | 21 of 21 steps |
@@ -394,6 +400,113 @@ oldest one (not exercised by the test).
 mongod does not start when it cannot read its master key: gateway down, unmapped or untrusted client certificate,
 wrong token, or a gateway certificate not issued by the configured CA. It starts normally once the problem is fixed.
 
+## MariaDB
+
+MariaDB encrypts InnoDB tables, the redo log, Aria tables and the binary log with keys that its
+`hashicorp_key_management` plugin reads from a Vault KV v2 server. MariaDB has no KMIP key management plugin. The
+plugin is a separate package in some distributions (`mariadb-plugin-hashicorp-key-management` in the MariaDB Debian and
+Ubuntu repositories); the official Docker image does not contain it. The end-to-end test is
+`interop/mariadb/run-e2e.sh` (MariaDB 11.8.10).
+
+The plugin only reads keys. An administrator writes them, one secret per key id, with the field `data` holding the key as
+hex (32 bytes, 64 characters, for AES-256):
+
+```sh
+vault kv put -mount=mariadb 1 data="$(openssl rand -hex 32)"
+vault kv put -mount=mariadb 2 data="$(openssl rand -hex 32)"
+```
+
+Key 1 is the default key id of encrypted InnoDB tables; MariaDB used key 2 for temporary files in the test, so create
+both. Writing the same path again creates a new KV version, and that is how a key is rotated. With
+`innodb_encryption_threads` above 0, MariaDB's background threads re-encrypt the tablespaces under the new version
+(the test watched `information_schema.innodb_tablespaces_encryption` move to key version 2), and data written under
+the old version stays readable.
+
+`/etc/mysql/conf.d/keysgateway.cnf`:
+
+```ini
+[mariadbd]
+plugin_load_add = hashicorp_key_management
+hashicorp_key_management_vault_url = https://<gateway-host>:8200/v1/mariadb
+hashicorp_key_management_token = <token>
+hashicorp_key_management_vault_ca = /etc/mysql/gateway-ca.pem
+innodb_encrypt_tables = ON
+innodb_encrypt_log = ON
+innodb_encryption_threads = 4
+aria_encrypt_tables = ON
+encrypt_binlog = ON
+```
+
+Gateway side:
+
+```json
+"Vault": {
+  "Mounts": [ { "Path": "mariadb", "Namespace": "mariadb-a", "WritePolicy": "Versioned" } ],
+  "Tokens": [
+    { "Name": "mariadb-host-1", "Namespace": "mariadb-a", "TokenHash": "<64-hex-characters-from-token-create>",
+      "Permissions": [ "Read", "ReadMetadata", "Locate" ] }
+  ]
+}
+```
+
+- The mount path is part of `vault_url`. The mount must be `Versioned`, so that a rotation can write a new version.
+- The plugin's token needs only `Read`, `ReadMetadata` and `Locate`. Use a separate token with `DatabaseClient` to write
+  the keys.
+- The plugin keeps the newest key version for `hashicorp_key_management_cache_version_timeout` (default 60,000 ms), so a
+  new version is noticed after at most that time.
+- The token is stored in the configuration file in plain text; protect that file.
+
+### What MariaDB does when the gateway is unavailable
+
+mariadbd does not start when it cannot read its keys: gateway down, wrong token, or a gateway certificate not issued by
+the configured `vault_ca`. The error log says `InnoDB: cannot enable encryption, encryption plugin is not available`.
+It starts normally once the problem is fixed.
+
+## Ceph Object Gateway (S3 server-side encryption)
+
+The Ceph RADOS Gateway (RGW) fetches the keys for S3 SSE-KMS (`x-amz-server-side-encryption: aws:kms` with a key id) from
+the gateway, either over KMIP or from a Vault KV v2 mount. RGW only reads keys: an administrator creates them first. The
+end-to-end test is `interop/ceph-rgw/run-e2e.sh` (Ceph 19.2.7). RGW's Vault Transit mode is not covered.
+
+### KMIP
+
+```ini
+[client.rgw.<name>]
+rgw_crypt_s3_kms_backend = kmip
+rgw_crypt_kmip_addr = <gateway-host>:5696
+rgw_crypt_kmip_ca_path = /etc/ceph/gateway-ca.pem
+rgw_crypt_kmip_client_cert = /etc/ceph/rgw-client.pem
+rgw_crypt_kmip_client_key = /etc/ceph/rgw-client.key
+rgw_crypt_kmip_kms_key_template = kg-$keyid
+```
+
+Create the key with any KMIP client: an AES-256 key named `kg-<key id>`, then Activate it. RGW sends Locate (by name) and Get
+and nothing else. Gateway side, a client rule with `"Permissions": [ "Read", "ReadMetadata", "Locate" ]`.
+
+### Vault, KV mode
+
+```ini
+[client.rgw.<name>]
+rgw_crypt_s3_kms_backend = vault
+rgw_crypt_vault_auth = token
+rgw_crypt_vault_token_file = /etc/ceph/vault-token
+rgw_crypt_vault_addr = https://<gateway-host>:8200
+rgw_crypt_vault_secret_engine = kv
+rgw_crypt_vault_prefix = /v1/<mount>/data
+rgw_crypt_vault_ssl_cacert = /etc/ceph/gateway-ca.pem
+```
+
+Create each key as a secret with the field `key` holding 32 random bytes in base64, for example
+`vault kv put -mount=<mount> ceph/bucketkey key="$(openssl rand -base64 32)"`; the S3 key id is `ceph/bucketkey`. Gateway side,
+a token with `"Permissions": [ "Read", "ReadMetadata", "Locate" ]` on a KV mount. RGW reads only `GET <mount>/data/<key id>`.
+RGW refuses a token file that other users can read: make it mode 0600.
+
+### What RGW does when the gateway is unavailable
+
+RGW did not cache keys in the test: it asked the gateway on every request. With the gateway down, reading an SSE-KMS object hangs until the S3 client times out;
+unencrypted objects are not affected. With a wrong token or an unmapped client certificate, RGW answers the request with
+"Failed to retrieve the actual key". Reads work again as soon as the gateway is back, without restarting RGW.
+
 ## Generic KMIP clients
 
 ### Protocol versions
@@ -539,6 +652,18 @@ hvac's `patch` reads the secret and writes it back with check-and-set, so it nee
 Create the client with `TokenAuthMethodInfo` and use `V1.Secrets.KeyValue.V2` with `mountPoint: "<mount>"`. To trust
 a private CA, validate the server certificate against it in `PostProcessHttpClientHandlerAction`. See
 `interop/vaultsharp/Program.cs` for the tested code.
+
+### Other KV v2 readers with a static token
+
+These clients only read (or write) KV v2 secrets with a configured token. Each has an end-to-end test under `interop/`
+that lists the Vault calls the client made (`calls.txt`).
+
+| Client | Notes |
+|---|---|
+| Terraform Vault provider (`hashicorp/vault`) | Set `skip_child_token = true` in the provider block. By default the provider creates a child token (`POST auth/token/create`), which the gateway does not implement. The token also needs `ModifyAttributes`, because the provider writes the secret's metadata after each write. |
+| consul-template | Reads `kv/data/<path>` and lists `kv/metadata/<folder>/`; it calls `sys/internal/ui/mounts/<path>` and `auth/token/renew-self`, which are implemented. New KV versions are rendered in daemon mode. |
+| Ansible `community.hashi_vault` | The `vault_kv2_get`, `vault_read`, `vault_list` and legacy `hashi_vault` lookups, and the `vault_kv2_write` and `vault_kv2_delete` modules. The modules do not read the `ANSIBLE_HASHI_VAULT_*` variables; set the connection options with `module_defaults`. |
+| Argo CD Vault Plugin (`argocd-vault-plugin generate`) | `AVP_AUTH_TYPE=token`, `AVP_KV_VERSION=2`. Annotation paths, inline `<path:...#key>` placeholders and pinned versions (`#key#version`). The test ran the plugin's command line, not Argo CD. |
 
 ### Transit (encryption as a service)
 
