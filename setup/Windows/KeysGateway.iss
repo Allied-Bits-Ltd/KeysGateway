@@ -113,6 +113,11 @@ var
   AzureManagedRadio, AzureCertificateRadio: TNewRadioButton;
   AzureCredentialPage: TInputQueryWizardPage;
   CertificatePage: TInputFileWizardPage;
+  CertChoicePage: TWizardPage;
+  CertHaveRadio, CertGenerateRadio: TNewRadioButton;
+  CertHostsLabel, CertNote: TNewStaticText;
+  CertHostsEdit: TNewEdit;
+  CertificateNote: String;
   CopyCertificatesCheck: TNewCheckBox;
   HelperMessages: TArrayOfString;
   WasRunning, StoppedBySetup, FilesTouched, NotStarted, ConfigureFailed: Boolean;
@@ -581,6 +586,66 @@ begin
   CopyCertificatesCheck.Checked := True;
 end;
 
+{ Only characters that are safe on the command line of the helper (the server checks the names again) }
+function HostNamesValid(const Value: String): Boolean;
+var
+  I: Integer;
+  C: String;
+begin
+  Result := Trim(Value) <> '';
+  for I := 1 to Length(Value) do
+  begin
+    C := Copy(Value, I, 1);
+    if (Pos(C, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-,; ') = 0) then
+      Result := False;
+  end;
+end;
+
+procedure UpdateCertChoiceControls(Sender: TObject);
+begin
+  CertHostsEdit.Enabled := CertGenerateRadio.Checked;
+  CertHostsLabel.Enabled := CertGenerateRadio.Checked;
+end;
+
+{ Own certificates, or certificates generated for a trial (a certificate authority, a server certificate and a client certificate) }
+procedure CreateCertChoicePage(AfterID: Integer);
+begin
+  CertChoicePage := CreateCustomPage(AfterID, CustomMessage('WinCertChoicePageTitle'), CustomMessage('WinCertChoicePageDescription'));
+  CertHaveRadio := TNewRadioButton.Create(CertChoicePage);
+  CertHaveRadio.Parent := CertChoicePage.Surface;
+  CertHaveRadio.Top := 0;
+  CertHaveRadio.Width := CertChoicePage.SurfaceWidth;
+  CertHaveRadio.Caption := CustomMessage('WinCertHave');
+  CertHaveRadio.Checked := True;
+  CertHaveRadio.OnClick := @UpdateCertChoiceControls;
+  CertGenerateRadio := TNewRadioButton.Create(CertChoicePage);
+  CertGenerateRadio.Parent := CertChoicePage.Surface;
+  CertGenerateRadio.Top := CertHaveRadio.Top + CertHaveRadio.Height + ScaleY(8);
+  CertGenerateRadio.Width := CertChoicePage.SurfaceWidth;
+  CertGenerateRadio.Caption := CustomMessage('WinCertGenerate');
+  CertGenerateRadio.OnClick := @UpdateCertChoiceControls;
+  CertHostsLabel := TNewStaticText.Create(CertChoicePage);
+  CertHostsLabel.Parent := CertChoicePage.Surface;
+  CertHostsLabel.Top := CertGenerateRadio.Top + CertGenerateRadio.Height + ScaleY(12);
+  CertHostsLabel.Left := ScaleX(18);
+  CertHostsLabel.Caption := CustomMessage('WinCertHosts');
+  CertHostsEdit := TNewEdit.Create(CertChoicePage);
+  CertHostsEdit.Parent := CertChoicePage.Surface;
+  CertHostsEdit.Top := CertHostsLabel.Top + CertHostsLabel.Height + ScaleY(4);
+  CertHostsEdit.Left := ScaleX(18);
+  CertHostsEdit.Width := CertChoicePage.SurfaceWidth - ScaleX(18);
+  CertHostsEdit.Text := GetComputerNameString;
+  CertNote := TNewStaticText.Create(CertChoicePage);
+  CertNote.Parent := CertChoicePage.Surface;
+  CertNote.Top := CertHostsEdit.Top + CertHostsEdit.Height + ScaleY(14);
+  CertNote.Width := CertChoicePage.SurfaceWidth;
+  CertNote.AutoSize := False;
+  CertNote.WordWrap := True;
+  CertNote.Height := ScaleY(70);
+  CertNote.Caption := CustomMessage('WinCertGenerateNote');
+  UpdateCertChoiceControls(nil);
+end;
+
 function InitializeSetup: Boolean;
 begin
   Result := True;
@@ -648,7 +713,8 @@ begin
   AwsPage.Add(CustomMessage('WinAwsKey'), False);
   AwsPage.Add(CustomMessage('WinAwsPrefix'), False);
   CreateAzurePages(AwsPage.ID);
-  CreateCertificatePage(AzureCredentialPage.ID);
+  CreateCertChoicePage(AzureCredentialPage.ID);
+  CreateCertificatePage(CertChoicePage.ID);
   UpdateEndpointControls(nil);
 end;
 
@@ -682,7 +748,7 @@ function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
   if (PageID = DataDirPage.ID) or (PageID = EndpointsPage.ID) or (PageID = BackendPage.ID) or (PageID = AwsPage.ID) or
-     (PageID = AzurePage.ID) or (PageID = AzureCredentialPage.ID) or (PageID = CertificatePage.ID) then
+     (PageID = AzurePage.ID) or (PageID = AzureCredentialPage.ID) or (PageID = CertChoicePage.ID) or (PageID = CertificatePage.ID) then
   begin
     if IsUpdate then
       Result := True
@@ -694,7 +760,9 @@ begin
     else if PageID = AzurePage.ID then
       Result := not BackendUsesAzure
     else if PageID = AzureCredentialPage.ID then
-      Result := not (BackendUsesAzure and AzureCertificateRadio.Checked);
+      Result := not (BackendUsesAzure and AzureCertificateRadio.Checked)
+    else if PageID = CertificatePage.ID then
+      Result := CertGenerateRadio.Checked;
   end;
 end;
 
@@ -861,6 +929,15 @@ begin
       RequireValue(AzureCredentialPage.Values[1], AzureCredentialPage.PromptLabels[1].Caption) and
       RequireValue(AzureCredentialPage.Values[2], AzureCredentialPage.PromptLabels[2].Caption) and
       CheckFiles(AzureCredentialPage.Values[2])
+  else if CurPageID = CertChoicePage.ID then
+  begin
+    if CertGenerateRadio.Checked and not HostNamesValid(CertHostsEdit.Text) then
+    begin
+      MsgBox(CustomMessage('WinCertHostsInvalid'), mbError, MB_OK);
+      WizardForm.ActiveControl := CertHostsEdit;
+      Result := False;
+    end;
+  end
   else if CurPageID = CertificatePage.ID then
     Result := CheckFiles(CertificatePage.Values[0]) and CheckFiles(CertificatePage.Values[1]) and CheckFiles(CertificatePage.Values[2]);
 end;
@@ -868,6 +945,8 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
   Result := MemoDirInfo + NewLine + NewLine + CustomMessage('CommonDataDirectoryPrompt') + ':' + NewLine + Space + DataDir;
+  if not IsUpdate and CertGenerateRadio.Checked then
+    Result := Result + NewLine + NewLine + CustomMessage('WinCertChoicePageTitle') + ':' + NewLine + Space + CustomMessage('WinCertGenerate');
   if SelectedLicense >= 0 then
     Result := Result + NewLine + NewLine + CustomMessage('CommonLicenseTypePrompt') + ':' + NewLine + Space + LicenseTypePage.CheckListBox.ItemCaption[SelectedLicense];
   if not IsUpdate then
@@ -948,17 +1027,20 @@ begin
   AddPortArguments(Items, KmipCheck, KmipEdit, 'kmip');
   AddPortArguments(Items, VaultCheck, VaultEdit, 'vault');
   AddPortArguments(Items, HealthCheck, HealthEdit, 'health');
-  if Trim(CertificatePage.Values[0]) <> '' then
+  if not CertGenerateRadio.Checked and (Trim(CertificatePage.Values[0]) <> '') then
   begin
     AddItem(Items, '--server-cert');
     AddItem(Items, Trim(CertificatePage.Values[0]));
   end;
-  if Trim(CertificatePage.Values[1]) <> '' then
+  if not CertGenerateRadio.Checked and (Trim(CertificatePage.Values[1]) <> '') then
   begin
     AddItem(Items, '--server-key');
     AddItem(Items, Trim(CertificatePage.Values[1]));
   end;
-  CaFiles := StringSplit(CertificatePage.Values[2], [';'], stExcludeEmpty);
+  if CertGenerateRadio.Checked then
+    SetArrayLength(CaFiles, 0)
+  else
+    CaFiles := StringSplit(CertificatePage.Values[2], [';'], stExcludeEmpty);
   for I := 0 to GetArrayLength(CaFiles) - 1 do
     if Trim(CaFiles[I]) <> '' then
     begin
@@ -1028,7 +1110,9 @@ begin
     if WriteInitArguments(ArgsFile) then
     begin
       Params := Params + ' -InitArgsFile ' + Q(ArgsFile);
-      if CopyCertificatesCheck.Checked then
+      if CertGenerateRadio.Checked then
+        Params := Params + ' -GenerateCertificates -CertificateHosts ' + Q(Trim(CertHostsEdit.Text))
+      else if CopyCertificatesCheck.Checked then
         Params := Params + ' -CopyCertificates';
     end;
   end;
@@ -1049,6 +1133,7 @@ begin
   // The copy in the temporary folder (extracted by PrepareToInstall) runs, not the one in the installation folder.
   Code := RunHelper(ExpandConstant('{tmp}\kg-setup.ps1'), 'Configure', Params);
   ConfigOk := Code = 0;
+  CertificateNote := HelperMessageText('CertificatesGenerated');
   if Code = 2 then
   begin
     ConfigureFailed := True;
@@ -1100,6 +1185,8 @@ begin
   begin
     if ResultText <> '' then
       WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + ResultText;
+    if CertificateNote <> '' then
+      WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + CertificateNote;
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
       Msg('CommonGuide', [ExpandConstant('{app}\docs\README.md'), '{#GuideUrl}']);
   end;

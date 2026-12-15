@@ -578,7 +578,7 @@ expect_rc "declining the license stops the installation" 1
 expect_output "the declined license was shown" "Internal Server License Agreement"
 expect_output "the declined license: the message says nothing was installed" "The license was not accepted"
 check "nothing was installed by the declined license" not_installed
-answers=$(printf '%s\n' 2 y '' n y '' y '' 5 y y "$fixtures/server.pem" "$fixtures/server.key" y y y)
+answers=$(printf '%s\n' 2 y '' n y '' y '' 5 y y n "$fixtures/server.pem" "$fixtures/server.key" y y y)
 run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh" /dev/null <<< "$answers"
 expect_rc "installed and started from the answers [container substitute]" 0
 check "the install log records the accepted license type" grep -q "License type: trial (the user accepted its terms)" "$log"
@@ -588,6 +588,27 @@ check "the configuration has the development backend and no KMIP" bash -c "grep 
 check "the certificates were copied into /etc/keysgateway/certs (root:keysgateway 0640)" \
     bash -c "test \"\$(stat -c '%a %U:%G' /etc/keysgateway/certs/server.key)\" = '640 root:keysgateway' && grep -q /etc/keysgateway/certs/server.pem '$config'"
 check "appsettings.json is root:keysgateway 0640" test "$(mode_owner "$config")" = "640 root:keysgateway"
+run_script bash "$n/uninstall.sh" --silent --purge-config
+expect_rc "uninstalled" 0
+clean_slate
+
+section "interactive first installation with generated certificates"
+answers=$(printf '%s\n' 1 y '' n y '' y '' 5 y y y gateway.test,10.0.0.5 y y)
+run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh" /dev/null <<< "$answers"
+expect_rc "installed and started with generated certificates [container substitute]" 0
+expect_output "the generated certificates are named in the output" "gateway.test, 10.0.0.5, localhost, 127.0.0.1, ::1"
+check "the service is active [container substitute]" test "$(state)" = active
+certs=/etc/keysgateway/certs
+check "the server certificate, its key and the authority are root:keysgateway 0640" \
+    bash -c "for f in ca.pem server.pem server.key; do test \"\$(stat -c '%a %U:%G' $certs/\$f)\" = '640 root:keysgateway' || exit 1; done"
+check "client.pem and client.key stay root only (0600)" \
+    bash -c "for f in client.pem client.key; do test \"\$(stat -c '%a %U:%G' $certs/\$f)\" = '600 root:root' || exit 1; done"
+check "the authority key was not kept" bash -c "! ls $certs | grep -q 'ca.key'"
+check "the configuration names the generated certificate and key" bash -c "grep -q $certs/server.pem '$config' && grep -q $certs/server.key '$config'"
+check "the server certificate lists the given names" bash -c "openssl x509 -in $certs/server.pem -noout -text | grep -q 'DNS:gateway.test' && openssl x509 -in $certs/server.pem -noout -text | grep -q 'IP Address:10.0.0.5'"
+check "the server certificate verifies against the authority" openssl verify -CAfile "$certs/ca.pem" "$certs/server.pem"
+check "the client certificate verifies against the authority" openssl verify -CAfile "$certs/ca.pem" "$certs/client.pem"
+check "the install log records no private key" bash -c "! grep -q 'PRIVATE KEY' '$log'"
 run_script bash "$n/uninstall.sh" --silent --purge-config
 expect_rc "uninstalled" 0
 clean_slate

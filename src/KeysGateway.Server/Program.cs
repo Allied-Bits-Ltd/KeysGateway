@@ -23,6 +23,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 //   KeysGateway.Server                 run the gateway
 //   KeysGateway.Server token create    create a Vault token; prints the token (show once) and its configuration hash
 //   KeysGateway.Server pepper create   create a random token pepper (base64) for KEYSGATEWAY_TOKEN_PEPPER
+//   KeysGateway.Server cert create --out-dir <dir> ...   make a certificate authority, a server and a client certificate for trials
 //   KeysGateway.Server kmip-credential create <username>   create a password for a KMIP client rule credential
 //   KeysGateway.Server admin <backup|check|rebuild-metadata> ...   offline administration (admin help)
 //   KeysGateway.Server config validate   check the configuration offline, as the server does at start-up
@@ -104,7 +105,7 @@ if (args.Length >= 1 && args[0] == "admin")
         hostArgs.ToArray(), adminArgs, localizationWarning, Environment.GetEnvironmentVariable, Console.Out, Console.Error, cancel.Token).ConfigureAwait(false);
 }
 
-if (localizationWarning is not null && args.Length >= 1 && args[0] is "token" or "pepper" or "kmip-credential")
+if (localizationWarning is not null && args.Length >= 1 && args[0] is "token" or "pepper" or "kmip-credential" or "cert")
 {
     Console.Error.WriteLine(localizationWarning);
 }
@@ -112,6 +113,11 @@ if (localizationWarning is not null && args.Length >= 1 && args[0] is "token" or
 if (CredentialCommands.TryRun(args, Environment.GetEnvironmentVariable, Console.Out, Console.Error) is { } credentialExit)
 {
     return credentialExit;
+}
+
+if (CertificateCommands.TryRun(args, Console.Out, Console.Error) is { } certificateExit)
+{
+    return certificateExit;
 }
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);

@@ -190,7 +190,8 @@ On a first installation, the installer asks, after the usual folder page:
 | Endpoints | enable KMIP, the Vault API or both, and the port of each; the health endpoint (this computer only); whether to open the firewall |
 | Key backend | AWS, Azure, local database with an AWS key, local database with an Azure key, or Development (evaluation). The local choices ask you to confirm that the local database is the only copy of the keys |
 | AWS or Azure settings | region and KMS key, or key identifier and secrets vault, and how the service signs in to Azure |
-| Certificates | the server certificate and key, and the client CA files (PEM). You can leave them empty and add them later; the service then does not start yet. You can copy the files into `config\certs` |
+| Certificates | whether you have certificates or want setup to generate them for a trial (see [Trial certificates](#trial-certificates)) |
+| Certificate files | the server certificate and key, and the client CA files (PEM). You can leave them empty and add them later; the service then does not start yet. You can copy the files into `config\certs` |
 
 An upgrade or repair skips all these pages and keeps what is there.
 
@@ -199,6 +200,17 @@ runs `config validate`. It starts the service only when the configuration is val
 service after installation"). It never overwrites an existing `appsettings.json` or token pepper. After the
 installation, add the KMIP client rules and the Vault tokens to `appsettings.json`
 ([Configuration](configuration.md)), then restart the service.
+
+### Trial certificates
+
+If you have no certificates yet, choose "Generate certificates for a trial" on the Certificates page and give the host
+names or IP addresses that clients use to reach this computer (the computer's name is the default). Setup runs
+[`cert create`](cli.md#cert-create) into `config\certs` and uses the files in the configuration: `server.pem` and
+`server.key` for the gateway, and, when KMIP is enabled, `ca.pem` as the CA of the client certificates. `client.pem`
+and `client.key` are for a first KMIP client: copy them to the client together with `ca.pem`, which the client must
+trust. The key of the authority is not kept, so no more client certificates can be made with it; for more clients,
+use your own certificate authority. These certificates are for trials only. The installer shows the choice only on a
+first installation, and a silent installation takes the configuration from `/CONFIG`.
 
 ### Evaluation mode
 
@@ -358,7 +370,10 @@ The script needs bash 4 or later, root, apt with dpkg (Debian, Ubuntu) or dnf or
 against `SHA256SUMS`, installs it with the package manager, and then:
 
 - **First installation** (no `/etc/keysgateway/appsettings.json`): it asks the same questions as the Windows installer
-  (data directory, endpoints, backend, certificates, whether to start), writes the configuration with `config init`,
+  (data directory, endpoints, backend, certificates, whether to start; for the certificates it also offers to generate
+  trial certificates with [`cert create`](cli.md#cert-create) into `/etc/keysgateway/certs`: the server certificate, its
+  key and `ca.pem` are readable by the service, `client.pem` and `client.key` stay root-only for a first KMIP client,
+  and the key of the authority is not kept), writes the configuration with `config init`,
   creates the pepper (or copies yours), validates the configuration, and enables and starts the service. With
   `--silent` and no `--config` it installs the package and the pepper and leaves the service stopped (exit code 10).
 - **Upgrade or reinstallation** (the configuration exists): it keeps the configuration, pepper and data. `--config` and

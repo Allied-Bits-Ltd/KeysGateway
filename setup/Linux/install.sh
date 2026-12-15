@@ -608,7 +608,27 @@ backend=
 init_args=()
 certificate_files=()
 copy_certificates=no
+generate_certificates=no
+client_ca_wanted=no
+certificate_hosts=()
 start_after=yes
+
+# ask_certificate_hosts: the names and addresses that clients use to reach this computer, for the server certificate
+# (sets certificate_hosts; the default is the name of this computer).
+ask_certificate_hosts() {
+    local value default_host pattern='^[A-Za-z0-9._:, ;-]+$'
+    default_host=$(hostname -f 2> /dev/null || hostname 2> /dev/null || echo localhost)
+    while true; do
+        ask value "$(msg ShCertificateHosts)" "$default_host"
+        if [[ $value =~ $pattern ]]; then
+            IFS=', ;' read -r -a certificate_hosts <<< "$value"
+            if [ ${#certificate_hosts[@]} -gt 0 ]; then
+                return 0
+            fi
+        fi
+        msg ShCertificateHostsInvalid
+    done
+}
 
 ask_configuration() {
     local kmip=yes vault=yes health=yes kmip_port=5696 vault_port=8200 health_port=8201 choice value
@@ -717,21 +737,28 @@ ask_configuration() {
     if [ "$health" = yes ]; then init_args+=(--health-port "$health_port"); else init_args+=(--no-health); fi
 
     echo
-    msg ShCertificatesIntro
-    ask_file server_cert "$(msg ShServerCertificate)" yes
-    ask_file server_key "$(msg ShServerKey)" yes
-    if [ -n "$server_cert" ]; then init_args+=(--server-cert "$server_cert"); certificate_files+=("$server_cert"); fi
-    if [ -n "$server_key" ]; then init_args+=(--server-key "$server_key"); certificate_files+=("$server_key"); fi
-    if [ "$kmip" = yes ]; then
-        while true; do
-            ask_file ca "$(msg ShClientCa)" yes
-            [ -n "$ca" ] || break
-            init_args+=(--client-ca "$ca")
-            certificate_files+=("$ca")
-        done
-    fi
-    if [ ${#certificate_files[@]} -gt 0 ] && ask_yes_no "$(msg ShCopyCertificates Path="$certs_dir")" y; then
-        copy_certificates=yes
+    if ask_yes_no "$(msg ShGenerateCertificates)" n; then
+        # make_certificates (create_configuration) makes them with "cert create" and adds them to init_args.
+        ask_certificate_hosts
+        generate_certificates=yes
+        client_ca_wanted=$kmip
+    else
+        msg ShCertificatesIntro
+        ask_file server_cert "$(msg ShServerCertificate)" yes
+        ask_file server_key "$(msg ShServerKey)" yes
+        if [ -n "$server_cert" ]; then init_args+=(--server-cert "$server_cert"); certificate_files+=("$server_cert"); fi
+        if [ -n "$server_key" ]; then init_args+=(--server-key "$server_key"); certificate_files+=("$server_key"); fi
+        if [ "$kmip" = yes ]; then
+            while true; do
+                ask_file ca "$(msg ShClientCa)" yes
+                [ -n "$ca" ] || break
+                init_args+=(--client-ca "$ca")
+                certificate_files+=("$ca")
+            done
+        fi
+        if [ ${#certificate_files[@]} -gt 0 ] && ask_yes_no "$(msg ShCopyCertificates Path="$certs_dir")" y; then
+            copy_certificates=yes
+        fi
     fi
     ask_yes_no "$(msg ShStartService)" y || start_after=no
     echo
@@ -847,6 +874,26 @@ fi
 
 # ------------------------------------------------------------------------------------------------ configuration
 
+# make_certificates: trial certificates from "cert create" in /etc/keysgateway/certs, added to init_args. The service
+# group reads the server certificate, its key and the authority; client.pem and client.key (root only) are for the client.
+make_certificates() {
+    local args=() host
+    for host in "${certificate_hosts[@]}"; do
+        [ -z "$host" ] || args+=(--host "$host")
+    done
+    if ! run "$server" cert create --out-dir "$certs_dir" "${args[@]}"; then
+        warn ShCertificatesFailed LogFile="$log_file"
+        return 1
+    fi
+    run chown root:keysgateway "$certs_dir/ca.pem" "$certs_dir/server.pem" "$certs_dir/server.key" || return 1
+    run chmod 0640 "$certs_dir/ca.pem" "$certs_dir/server.pem" "$certs_dir/server.key" || return 1
+    init_args+=(--server-cert "$certs_dir/server.pem" --server-key "$certs_dir/server.key")
+    if [ "$client_ca_wanted" = yes ]; then
+        init_args+=(--client-ca "$certs_dir/ca.pem")
+    fi
+    say ShCertificatesGenerated Directory="$certs_dir"
+}
+
 # create_configuration: the data directory, the token pepper, appsettings.json and the development keys of a first
 # installation. Exits 10 when --silent gave no configuration.
 create_configuration() {
@@ -885,6 +932,9 @@ create_configuration() {
         say ShNoConfiguration Path="$config_file"
         exit 10
     else
+        if [ "$generate_certificates" = yes ]; then
+            make_certificates || exit 1
+        fi
         if [ "$copy_certificates" = yes ]; then
             for ((i = 1; i < ${#init_args[@]}; i++)); do
                 [[ ${init_args[$((i - 1))]} == --* ]] || continue
