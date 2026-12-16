@@ -52,6 +52,29 @@ internal sealed class LeftoverQueue(int capacity = LeftoverQueue.DefaultCapacity
         }
     }
 
+    /// <summary>Puts back a record taken with <see cref="TakeAll"/>, unless the queue is full or holds the record again
+    /// (the held one is then kept).</summary>
+    /// <param name="leftover">The record.</param>
+    /// <returns><see langword="true"/> if the record is held.</returns>
+    public bool TryRestore(Leftover leftover)
+    {
+        lock (sync)
+        {
+            if (items.Exists(l => l.Namespace == leftover.Namespace && string.Equals(l.RecordId, leftover.RecordId, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+
+            if (items.Count >= Capacity)
+            {
+                return false;
+            }
+
+            items.Add(leftover);
+            return true;
+        }
+    }
+
     /// <summary>Removes and returns the records of one namespace.</summary>
     /// <param name="ns">The namespace.</param>
     /// <returns>The records, in the order they were added.</returns>

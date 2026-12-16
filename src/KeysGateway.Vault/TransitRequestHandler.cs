@@ -412,7 +412,7 @@ public sealed class TransitRequestHandler
         using (JsonBody received = await ReadObjectAsync(r, includePlaintext ? Endpoint.DataKeyPlaintext : Endpoint.DataKeyWrapped).ConfigureAwait(false))
         {
             JsonElement body = ObjectOf(received);
-            RefusePaddingScheme(r, body);
+            RefuseItemOptions(r, body); // Vault's datakey takes associated_data too
             if (HasText(r, body, FieldNonce))
             {
                 throw Unsupported(r, FieldNonce);
@@ -546,10 +546,11 @@ public sealed class TransitRequestHandler
         // As Vault: 400 when an item failed, unless some succeeded and the request names a valid status for that. A rewrap
         // batch answers 200 whatever its items.
         int status = failed == 0 || endpoint == Endpoint.Rewrap ? 200 : 400;
-        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 200 and <= 599 && endpoint != Endpoint.Rewrap)
+        if (failed > 0 && failed < refused.Length && partialFailureCode is >= 200 and <= 599 and not (204 or 205 or 304) && endpoint != Endpoint.Rewrap)
         {
-            // Vault takes 1 to 599 and falls back to 400 for other values; a status below 200 is not a final answer in
-            // HTTP, so the gateway falls back for those too.
+            // Vault takes 1 to 599 and falls back to 400 for other values. A status below 200 is not a final answer in
+            // HTTP, and 204, 205 and 304 cannot carry the batch results (the server would abort the response), so the
+            // gateway falls back for those too.
             status = partialFailureCode.Value;
         }
 
@@ -622,7 +623,7 @@ public sealed class TransitRequestHandler
         _ => !TransitCiphertext.TryParse(item.Ciphertext, out int version, out _, out _) || version != result.KeyVersion,
     };
 
-    // Options of an encrypt, decrypt or rewrap item (or the body) that the gateway does not implement. Vault authenticates
+    // Options of an encrypt, decrypt or rewrap item (or the body), or of a datakey body, that the gateway does not implement. Vault authenticates
     // associated_data with the ciphertext: a ciphertext made without it would decrypt under any associated data.
     private void RefuseItemOptions(Request r, JsonElement node)
     {

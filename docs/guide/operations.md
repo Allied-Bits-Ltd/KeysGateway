@@ -68,7 +68,9 @@ Metrics use the .NET `Meter` named `KeysGateway`. There is no built-in exporter.
   `transit-key-delete`, `transit-encrypt`, `transit-decrypt`, `transit-rewrap`, `transit-datakey`, and
   `transit-unknown` for paths the gateway does not serve.
 - `outcome` is one of `success`, `denied`, `not_found`, `rejected`, `rate_limited`, `unavailable`, `error`, and for the
-  Vault API `cancelled` (the client went away before the answer; the request may or may not have taken effect).
+  Vault API `cancelled` (the client went away before the answer; the request may or may not have taken effect). A
+  client that goes away once the request is done and its answer is being sent (a decrypt whose plaintext was sent) is
+  recorded with the request's own outcome.
 
 Tags never contain names, identifiers, paths or principals.
 

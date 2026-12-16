@@ -163,12 +163,136 @@ public sealed class VaultDiagnosticsTests
     }
 
     [Fact]
+    public async Task A_decrypt_whose_client_went_away_after_the_answer_started_is_audited_as_success()
+    {
+        // The client reset the connection while the plaintext was being sent: it had the plaintext, but the decrypt was
+        // audited as cancelled because the request-aborted token was set by the time the audit was written.
+        using CollectingLoggerFactory logs = new();
+        NamespaceId ns = NamespaceId.Parse("pg-a");
+        using DevelopmentKeyProtector protector = new();
+        NamespaceRegistry registry = new([new GatewayNamespace(ns, new InMemoryMetadataStore(), new InMemoryMaterialStore(), protector, new NamespaceOptions())]);
+        string token = VaultTokens.Create();
+        VaultApiOptions options = new() { TokenPepper = Pepper };
+        options.TransitMounts.Add(new TransitMount("transit", ns));
+        VaultTokenEntry entry = new()
+        {
+            Name = "app", TokenHash = VaultTokens.Hash(Pepper, token), Namespace = ns, Permissions = GatewayPermissions.TransitClient | GatewayPermissions.Create,
+        };
+        entry.Mounts.Add("transit");
+        options.Tokens.Add(entry);
+        using KvService kv = new(registry, TimeProvider.System, NullLogger<KvService>.Instance);
+        using TransitService transit = new(registry, TimeProvider.System, NullLogger<TransitService>.Instance);
+        VaultRequestHandler handler = new(
+            kv,
+            new VaultTokenAuthenticator(options),
+            options,
+            logs.CreateLogger<VaultRequestHandler>(),
+            new RequestAudit(logs),
+            transit: new TransitRequestHandler(transit, options, NullLogger<TransitRequestHandler>.Instance));
+        string plaintext = Convert.ToBase64String(Encoding.UTF8.GetBytes("s3cr3t-value"));
+
+        using CancellationTokenSource notAborted = new();
+        (Microsoft.AspNetCore.Http.DefaultHttpContext encrypt, ResettingBody encrypted) = TransitContext("encrypt", token, $"{{\"plaintext\":\"{plaintext}\"}}", notAborted, reset: false);
+        await handler.HandleAsync(encrypt);
+        string ciphertext = System.Text.Json.JsonDocument.Parse(encrypted.ToArray()).RootElement.GetProperty("data").GetProperty("ciphertext").GetString()!;
+
+        // The reset arrives while the answer is written; the handler finishes normally.
+        using CancellationTokenSource aborted = new();
+        (Microsoft.AspNetCore.Http.DefaultHttpContext decrypt, ResettingBody decrypted) = TransitContext("decrypt", token, $"{{\"ciphertext\":\"{ciphertext}\"}}", aborted, reset: true);
+        await handler.HandleAsync(decrypt);
+
+        Assert.True(decrypt.RequestAborted.IsCancellationRequested);
+        Assert.Contains(plaintext, Encoding.UTF8.GetString(decrypted.ToArray()), StringComparison.Ordinal);
+        IReadOnlyList<CollectingLoggerFactory.LogEntry> audit = logs.For(RequestAudit.Category);
+        Assert.Equal(2, audit.Count);
+        Assert.Contains("operation=transit-decrypt", audit[1].Message, StringComparison.Ordinal);
+        Assert.StartsWith("audit outcome=success detail=200 ", audit[1].Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries, e => e.Text.Contains("s3cr3t-value", StringComparison.Ordinal) || e.Text.Contains(plaintext, StringComparison.Ordinal));
+
+        // A reset before the handler finished stays cancelled: the decrypt may not have been answered.
+        using CancellationTokenSource early = new();
+        await early.CancelAsync();
+        (Microsoft.AspNetCore.Http.DefaultHttpContext before, _) = TransitContext("decrypt", token, $"{{\"ciphertext\":\"{ciphertext}\"}}", early, reset: false);
+        _ = await Record.ExceptionAsync(() => handler.HandleAsync(before));
+        Assert.StartsWith("audit outcome=cancelled ", logs.For(RequestAudit.Category)[2].Message, StringComparison.Ordinal);
+    }
+
+    // A request to a Transit endpoint whose answer goes to a ResettingBody.
+    private static (Microsoft.AspNetCore.Http.DefaultHttpContext Context, ResettingBody Body) TransitContext(
+        string endpoint, string token, string json, CancellationTokenSource aborted, bool reset)
+    {
+        Microsoft.AspNetCore.Http.DefaultHttpContext context = new();
+        StartedResponse response = new();
+        context.Features.Set<Microsoft.AspNetCore.Http.Features.IHttpResponseFeature>(response);
+        context.Request.Method = "POST";
+        context.Request.Path = "/v1/transit/" + endpoint + "/k";
+        context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestFeature>()!.RawTarget = "/v1/transit/" + endpoint + "/k";
+        context.Request.Headers["X-Vault-Token"] = token;
+        context.Request.ContentType = "application/json";
+        byte[] body = Encoding.UTF8.GetBytes(json);
+        context.Request.ContentLength = body.Length;
+        context.Request.Body = new MemoryStream(body);
+        context.RequestAborted = aborted.Token;
+        ResettingBody answer = new(response, reset ? aborted : null);
+        context.Response.Body = answer;
+        return (context, answer);
+    }
+
+    // The response feature of a server: the answer has started once its first bytes are written.
+    private sealed class StartedResponse : Microsoft.AspNetCore.Http.Features.HttpResponseFeature
+    {
+        public bool Started { get; set; }
+
+        public override bool HasStarted => Started;
+    }
+
+    // The response body of a connection that the client resets as soon as the answer starts to arrive.
+    private sealed class ResettingBody(StartedResponse response, CancellationTokenSource? reset) : MemoryStream
+    {
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Start();
+            base.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            Start();
+            base.Write(buffer);
+        }
+
+        // As Kestrel does after a reset, writes and flushes complete without an error, whatever the token says.
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        private void Start()
+        {
+            response.Started = true;
+            reset?.Cancel();
+        }
+    }
+
+    [Fact]
     public async Task A_burst_of_refusals_followed_by_silence_is_reported_when_its_window_ends()
     {
         // The number left out was reported only with the next refusal of the same client, so a
         // burst followed by silence never showed up in the audit trail.
         using CollectingLoggerFactory logs = new();
-        await using Host host = await Host.StartAsync(logs, limiter: null, refusalInterval: TimeSpan.FromMilliseconds(300));
+        // The four refusals must fall into one window, also on a slow machine: a window of 300 ms could end between
+        // them. The waits below are longer than the window, so its end is never missed.
+        TimeSpan window = TimeSpan.FromSeconds(2);
+        await using Host host = await Host.StartAsync(logs, limiter: null, refusalInterval: window);
         const string Wrong = "kgt.thisisnotavalidtokenthisisnotavalidtokenxx";
         for (int i = 0; i < 4; i++)
         {
@@ -176,7 +300,7 @@ public sealed class VaultDiagnosticsTests
         }
 
         Assert.Single(logs.For(RequestAudit.Category), e => e.Message.Contains("outcome=denied", StringComparison.Ordinal));
-        await Task.Delay(400, Ct);
+        await Task.Delay(window + TimeSpan.FromMilliseconds(200), Ct);
 
         // Any later request, here a probe of another kind, reports the count once.
         Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Get, "/v1/sys/health", null));
@@ -185,7 +309,7 @@ public sealed class VaultDiagnosticsTests
         Assert.Contains("principal=(unauthenticated)", summary.Message, StringComparison.Ordinal);
         Assert.Contains("remote=127.0.0.1", summary.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("thisisnotavalidtoken", summary.Message, StringComparison.Ordinal);
-        await Task.Delay(400, Ct);
+        await Task.Delay(window + TimeSpan.FromMilliseconds(200), Ct);
         Assert.Equal(HttpStatusCode.OK, await host.SendAsync(HttpMethod.Get, "/v1/sys/health", null));
         Assert.Single(logs.For(RequestAudit.Category), e => e.Message.Contains("suppressed=", StringComparison.Ordinal));
     }

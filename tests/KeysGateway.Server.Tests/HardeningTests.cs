@@ -546,6 +546,42 @@ public sealed class HardeningTests : IDisposable
     }
 
     [Fact]
+    public async Task A_stop_signal_after_a_background_service_started_ends_with_exit_code_0_and_no_failure_event()
+    {
+        // A background service links its stopping token to the start token, so a stop during start-up cancels the
+        // services that had already started. Their cancelled tasks were taken for stray cancellations: event 6062 and
+        // exit code 70 for a plain stop.
+        using CollectingLoggerFactory logs = new();
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton<ILoggerFactory>(logs);
+        builder.Services.AddHostedService<Quiet>();
+        builder.Services.AddHostedService<StopSignalWhileStarting>();
+        builder.Services.AddHostedService<SlowStart>();
+        using IHost host = builder.Build();
+        IReadOnlyList<BackgroundService> services = HostExit.BackgroundServices(host.Services);
+        Func<int> exitCode = HostExit.ReportWhileStopping(host, services);
+        int before = Environment.ExitCode;
+        using StringWriter error = new();
+        int? code;
+        try
+        {
+            code = await HostExit.StartAsync(host, exitCode, error).WaitAsync(TimeSpan.FromSeconds(20), Ct);
+            Assert.Equal(before, Environment.ExitCode);
+        }
+        finally
+        {
+            Environment.ExitCode = before; // the test process's own exit code
+        }
+
+        Assert.True(services.OfType<Quiet>().Single().ExecuteTask!.IsCanceled);
+        Assert.Equal(0, code);
+        Assert.Equal(0, exitCode());
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 6062);
+        Assert.Contains("(stop-requested)", Assert.Single(logs.Entries, e => e.EventId == 6063).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Only_restart_settings_change_the_restart_fingerprint()
     {
         GatewayConfiguration a = Config();

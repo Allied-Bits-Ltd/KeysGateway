@@ -180,9 +180,9 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
   Vault's.
 - **Key names** must match Vault's name pattern: ASCII letters, digits and `_`, with `-` and `.` allowed inside the
   name. A create with any other name (a space, a quote, `=`) answers 404 `unsupported path`, as Vault's router does,
-  and `encrypt` does not create such a key. Keys that version 1.0.0 created with such names can still be read, used,
-  rotated, configured and deleted, where Vault would refuse every request to them. Move their data to a key with a
-  valid name and delete them.
+  and `encrypt` does not create such a key. A key with such a name that a pre-release build created can still be read,
+  used, rotated, configured and deleted, where Vault would refuse every request to it. Move its data to a key with a
+  valid name and delete it.
 - **A request body with a duplicated field name** (in the body or in a batch item) is refused with 400 `invalid value in
   request body`, where Vault uses the last value.
 - **Key information** has neither Vault's `key_usages` and `latest_version_type` nor OpenBao's `soft_deleted`.

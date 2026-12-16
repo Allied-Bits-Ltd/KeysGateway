@@ -1167,35 +1167,57 @@ public sealed class KvService : IDisposable
         }
 
         int settled = 0;
-        foreach (Leftover leftover in pending)
+        int next = 0;
+        try
         {
-            bool fenced = leftover.Fenced;
-            if (!fenced)
+            for (; next < pending.Count; next++)
             {
-                RecordFate fate = await LeftoverFence.ResolveAsync(
-                    ns.Metadata, leftover.Key, leftover.Closed, insertReferences: false, e => References(keys, e, leftover.RecordId), logger, Engine, leftover.Mount, leftover.RecordId)
-                    .ConfigureAwait(false);
-                if (fate is RecordFate.Referenced or RecordFate.Committed)
+                Leftover leftover = pending[next];
+                bool fenced = leftover.Fenced;
+                if (!fenced)
                 {
-                    logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "referenced");
+                    RecordFate fate = await LeftoverFence.ResolveAsync(
+                        ns.Metadata, leftover.Key, leftover.Closed, insertReferences: false, e => References(keys, e, leftover.RecordId), logger, Engine, leftover.Mount, leftover.RecordId)
+                        .ConfigureAwait(false);
+                    if (fate is RecordFate.Referenced or RecordFate.Committed)
+                    {
+                        logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "referenced");
+                        settled++;
+                        continue;
+                    }
+
+                    fenced = fate == RecordFate.Unreferenced;
+                }
+
+                if (fenced && await TryPurgeAsync(ns, leftover.Mount, leftover.RecordId, "reconciler").ConfigureAwait(false))
+                {
+                    logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "purged");
                     settled++;
                     continue;
                 }
 
-                fenced = fate == RecordFate.Unreferenced;
+                logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "kept");
+                if (!leftovers.TryAdd(leftover with { Fenced = fenced }))
+                {
+                    logger.LogLeftoverQueueFull(Engine, leftover.Mount, leftovers.Capacity, leftover.RecordId);
+                }
             }
-
-            if (fenced && await TryPurgeAsync(ns, leftover.Mount, leftover.RecordId, "reconciler").ConfigureAwait(false))
+        }
+        finally
+        {
+            // An unexpected error stopped the run: the record being checked and those not yet checked wait for the
+            // next run instead of being forgotten. The caller reports the error.
+            for (int i = next; i < pending.Count; i++)
             {
-                logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "purged");
-                settled++;
-                continue;
-            }
-
-            logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "kept");
-            if (!leftovers.TryAdd(leftover with { Fenced = fenced }))
-            {
-                logger.LogLeftoverQueueFull(Engine, leftover.Mount, leftovers.Capacity, leftover.RecordId);
+                Leftover leftover = pending[i];
+                if (leftovers.TryRestore(leftover))
+                {
+                    logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "kept");
+                }
+                else
+                {
+                    logger.LogLeftoverQueueFull(Engine, leftover.Mount, leftovers.Capacity, leftover.RecordId);
+                }
             }
         }
 

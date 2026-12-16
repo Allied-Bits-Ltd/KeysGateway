@@ -61,6 +61,7 @@ public sealed class TransitApiTests : IAsyncLifetime
         AddToken(options, ns, "read", GatewayPermissions.ReadMetadata);
         AddToken(options, ns, "database", GatewayPermissions.DatabaseClient);
         AddToken(options, ns, "kv-only", FullPermissions, "secret");
+        AddToken(options, ns, "no-mounts", FullPermissions | GatewayPermissions.DatabaseClient, string.Empty);
         AddToken(options, ns, "create", GatewayPermissions.Create);
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
@@ -394,6 +395,9 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData(403, 403)]
     [InlineData(150, 400)]
     [InlineData(600, 400)]
+    [InlineData(204, 400)] // these three cannot carry the batch results
+    [InlineData(205, 400)]
+    [InlineData(304, 400)]
     public async Task Batch_PartialFailureCode_IsTheStatusButNotTheAuditOutcome(int requested, int answered)
     {
         await CreateAsync("k");
@@ -630,6 +634,8 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"padding_scheme\":\"oaep\"}", "padding_scheme")]
     [InlineData("/v1/transit/decrypt/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\",\"padding_scheme\":\"pkcs1v15\"}]}", "padding_scheme")]
     [InlineData("/v1/transit/datakey/plaintext/k", "{\"padding_scheme\":\"oaep\"}", "padding_scheme")]
+    [InlineData("/v1/transit/datakey/plaintext/k", "{\"associated_data\":\"AAAA\"}", "associated_data")]
+    [InlineData("/v1/transit/datakey/wrapped/k", "{\"associated_data\":\"AAAA\"}", "associated_data")]
     [InlineData("/v1/transit/encrypt/k", "{\"batch_input\":[{\"plaintext\":\"AAAA\",\"associated_data\":\"AAAA\"}]}", "associated_data")]
     [InlineData("/v1/transit/decrypt/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\"},{\"ciphertext\":\"vault:v1:AAAA\",\"associated_data\":\"AAAA\"}]}", "associated_data")]
     [InlineData("/v1/transit/rewrap/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\",\"associated_data\":\"AAAA\"}]}", "associated_data")]
@@ -860,6 +866,12 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData("database", "POST", "/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
     [InlineData("kv-only", "GET", "/v1/transit/keys/k", null)]
     [InlineData("kv-only", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("no-mounts", "GET", "/v1/transit/keys/k", null)]
+    [InlineData("no-mounts", "LIST", "/v1/transit/keys", null)]
+    [InlineData("no-mounts", "POST", "/v1/transit/keys/other", "{}")]
+    [InlineData("no-mounts", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("no-mounts", "POST", "/v1/transit/encrypt/new", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("no-mounts", "POST", "/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
     public async Task Permissions_403(string token, string method, string path, string? body)
     {
         await CreateAsync("k");
@@ -868,6 +880,18 @@ public sealed class TransitApiTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.Forbidden, response.Status);
         Assert.Equal("permission denied", Error(response));
+    }
+
+    [Fact]
+    public async Task Permissions_ATokenWithAnEmptyMountsListReachesTheKvMountsOnly()
+    {
+        // An empty Mounts list covers the namespace's KV mounts; a Transit mount must be named (see Permissions_403).
+        await CreateAsync("k");
+
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/secret/data/app", tokens["no-mounts"], "{\"data\":{\"a\":\"b\"}}")).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", tokens["no-mounts"], $"{{\"plaintext\":\"{SecretBase64}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/created", tokens["no-mounts"], $"{{\"plaintext\":\"{SecretBase64}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/created", Full)).Status); // nothing was auto-created
     }
 
     [Fact]
@@ -1298,10 +1322,17 @@ public sealed class TransitApiTests : IAsyncLifetime
     {
         string token = VaultTokens.Create();
         VaultTokenEntry entry = new() { Name = name, TokenHash = VaultTokens.Hash(Pepper, token), Namespace = ns, Permissions = permissions };
-        // Transit mounts are reached only when a token names them; by default a token names both mounts.
-        foreach (string named in mount is null ? ["secret", "transit"] : (string[])[mount])
+        // Transit mounts are reached only when a token names them; by default a token names both mounts, and an empty
+        // mount leaves the token's Mounts list empty (the namespace's KV mounts only).
+        string[] named = mount switch
         {
-            entry.Mounts.Add(named);
+            null => ["secret", "transit"],
+            "" => [],
+            _ => [mount],
+        };
+        foreach (string one in named)
+        {
+            entry.Mounts.Add(one);
         }
 
         options.Tokens.Add(entry);

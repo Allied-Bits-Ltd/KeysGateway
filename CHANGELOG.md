@@ -244,6 +244,15 @@ Fixes from the security review before the first release.
   the other reconciler steps and on its own, so a failing sweep (for example a material store whose listing fails)
   never holds up the retirement of destroyed objects, KV versions or Transit key versions (event 5006); a sweep that
   failed or was skipped because of check errors is tried again after an hour (event 5016).
+- When an unexpected error stops the reconciler while it settles the material records left by failed writes, the
+  records it has not settled yet wait for its next run; before, they were dropped from its list and never purged.
+- Transit: `partial_failure_response_code` 204, 205 and 304 are ignored like other invalid values (the status stays
+  400); these statuses cannot carry the batch results, so the connection was aborted while the audit recorded success.
+  `datakey` refuses a non-empty `associated_data` like encrypt and decrypt; it was ignored.
+- Vault: a request whose client goes away once the gateway has done it and is sending the answer (a decrypt whose
+  plaintext was sent) is audited with its own outcome instead of `cancelled`.
+- A stop signal during start-up ends the gateway with exit code 0 also when background services had already started;
+  their cancellation by the stop was taken for a failure (event 6062, exit code 70).
 - Scheduled SQLite backups are pruned also when `BackupDirectory` ends with a path separator; before, no backup was
   ever deleted, and copies of purged and destroyed keys stayed in them.
 - Linux packaging on Windows names a `tar.exe` without xz support and says where to get one; the rpm check refuses a

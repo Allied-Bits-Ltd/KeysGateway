@@ -52,12 +52,15 @@ internal static class HostExit
     /// too late for the service manager's recovery actions.
     /// </summary>
     /// <remarks>
-    /// A background service that ended by cancellation before the host began to stop failed as well: a stray
+    /// <para>A background service that ended by cancellation before the host began to stop failed as well: a stray
     /// <see cref="OperationCanceledException"/> (a timeout or a token of its own) ended it, not the shutdown. The host
     /// treats such a task like a faulted one (it logs it and, with the default
     /// <see cref="BackgroundServiceExceptionBehavior.StopHost"/>, stops), but its task is <c>Canceled</c>, not
     /// <c>Faulted</c>. The check runs when the host begins to stop, before it cancels its services: a task already
-    /// cancelled then was not cancelled by the shutdown.
+    /// cancelled then was not cancelled by the shutdown.</para>
+    /// <para>This does not hold while the host is still starting: a background service links its stopping token to the
+    /// start token, which the stop cancels, so a stop during start-up cancels the services that had already started
+    /// before this check runs. Cancelled tasks are therefore not counted then; a faulted one still is.</para>
     /// </remarks>
     /// <param name="host">The host, before it runs.</param>
     /// <param name="services">The background services, from <see cref="BackgroundServices"/>.</param>
@@ -69,12 +72,17 @@ internal static class HostExit
         int whileStopping = 0;
         lifetime.ApplicationStopping.Register(() =>
         {
-            foreach (BackgroundService cancelled in services.Where(s => s.ExecuteTask is { IsCanceled: true }))
+            // Before the host has started, the stop itself cancelled the services that had started (see the remarks).
+            bool started = lifetime.ApplicationStarted.IsCancellationRequested;
+            if (started)
             {
-                logger.LogBackgroundServiceCancelled(cancelled.GetType().Name, BackgroundServiceFailed);
+                foreach (BackgroundService cancelled in services.Where(s => s.ExecuteTask is { IsCanceled: true }))
+                {
+                    logger.LogBackgroundServiceCancelled(cancelled.GetType().Name, BackgroundServiceFailed);
+                }
             }
 
-            whileStopping = services.Any(s => s.ExecuteTask is { IsFaulted: true } or { IsCanceled: true }) ? BackgroundServiceFailed : 0;
+            whileStopping = services.Any(s => s.ExecuteTask is { IsFaulted: true } || (started && s.ExecuteTask is { IsCanceled: true })) ? BackgroundServiceFailed : 0;
             if (whileStopping != 0)
             {
                 Set(host, whileStopping);

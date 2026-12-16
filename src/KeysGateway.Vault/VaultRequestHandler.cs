@@ -105,9 +105,11 @@ public sealed class VaultRequestHandler
         ArgumentNullException.ThrowIfNull(context);
         long started = Stopwatch.GetTimestamp();
         RequestInfo info = new();
+        bool completed = false;
         try
         {
             await HandleCoreAsync(context, info).ConfigureAwait(false);
+            completed = true;
         }
         finally
         {
@@ -130,8 +132,10 @@ public sealed class VaultRequestHandler
                 (outcome, detail) = (handled.Outcome, handled.Detail);
             }
 
-            // A client that went away is not audited as a success: the request may not have taken effect.
-            if (context.RequestAborted.IsCancellationRequested)
+            // A client that went away before its answer was produced is not audited as a success: the request may not have
+            // taken effect. One that went away once the handler had finished and its answer had started (a reset after a
+            // decrypt's plaintext was sent) is audited by what was done.
+            if (context.RequestAborted.IsCancellationRequested && !(completed && context.Response.HasStarted))
             {
                 outcome = RequestOutcome.Cancelled;
             }

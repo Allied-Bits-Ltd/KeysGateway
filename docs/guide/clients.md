@@ -722,8 +722,8 @@ Transit errors use the same format and, for the requests the gateway serves, Vau
 
 A batch with a failed item gets 400 (a rewrap batch gets 200), with a `batch_results` entry for every item and an `error`
 in each failed one; `partial_failure_response_code` in the request sets the status when only some items fail. As in
-Vault, it applies to encrypt and decrypt batches only; a value outside 200 to 599 is ignored and the status stays 400
-(Vault takes 1 to 599). The audit event records what happened, not the chosen status: `outcome=success` when any item
+Vault, it applies to encrypt and decrypt batches only; a value outside 200 to 599, and 204, 205 and 304, which cannot
+carry the batch results, are ignored and the status stays 400 (Vault takes 1 to 599). The audit event records what happened, not the chosen status: `outcome=success` when any item
 succeeded, with the status and the item counts in its detail (`detail="429 items=10 failed=3"`).
 
 For pg_tde's own messages and what to do about them, see [troubleshooting.md](troubleshooting.md).

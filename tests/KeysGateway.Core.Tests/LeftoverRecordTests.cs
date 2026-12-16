@@ -326,6 +326,55 @@ public sealed class LeftoverRecordTests
         Assert.Equal(2, (await env.RecordsAsync()).Count(r => r.IsDestroyed)); // both tagged all the same
     }
 
+    [Theory]
+    [InlineData("transit")]
+    [InlineData("kv")]
+    public async Task Records_not_yet_checked_when_an_unexpected_error_stops_the_reconciler_wait_for_the_next_run(string engine)
+    {
+        // The run takes the records out of the queue first. An error that nobody expected used to drop the records
+        // after the failing one, and nothing would ever purge them.
+        SwitchableMaterialStore material = new(new InMemoryMaterialStore()) { FailDeletion = true };
+        using Env env = new(material);
+        if (engine == "transit")
+        {
+            await env.CreateKeyAsync("orders");
+        }
+        else
+        {
+            await env.Kv.WriteAsync(env.KvClient, env.KvMount, "app/db", Json("v1"), null, Ct);
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            env.Metadata.FailNextReplace();
+            await Assert.ThrowsAsync<StorageUnavailableException>(() => engine == "transit"
+                ? env.Transit.RotateKeyAsync(env.TransitClient, env.Mount, "orders", Ct)
+                : env.Kv.WriteAsync(env.KvClient, env.KvMount, "app/db", Json(Secret), null, Ct));
+        }
+
+        Assert.Equal(3, env.Logs.Entries.Count(e => e.EventId == 1612));
+        Assert.Equal(3, (await env.RecordsAsync()).Count(r => r.IsDestroyed));
+        material.FailDeletion = false;
+        material.UnexpectedDeletionFailureAfter = 1; // the first purge works, the second throws
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Retire());
+
+        Assert.Single(env.Logs.Entries, e => e.EventId == 1614 && e.Message.EndsWith(": purged", StringComparison.Ordinal));
+        Assert.Equal(2, env.Logs.Entries.Count(e => e.EventId == 1614 && e.Message.EndsWith(": kept", StringComparison.Ordinal)));
+        Assert.DoesNotContain(env.Logs.Entries, e => e.EventId == 1615);
+        Assert.Equal(2, (await env.RecordsAsync()).Count(r => r.IsDestroyed));
+
+        await Retire();
+
+        AssertMentions(Assert.Single(env.Logs.Entries, e => e.EventId == 1615), "2 material records", "2 settled");
+        Assert.DoesNotContain(await env.RecordsAsync(), r => r.IsDestroyed);
+        env.AssertNoSecretLogged();
+
+        Task<int> Retire() => engine == "transit"
+            ? env.Transit.RetireDestroyedMaterialAsync(env.Fixture.Namespace, Ct)
+            : env.Kv.RetireDestroyedMaterialAsync(env.Fixture.Namespace, Ct);
+    }
+
     private static ReadOnlyMemory<byte> Json(string value) => Encoding.UTF8.GetBytes("{\"v\":\"" + value + "\"}");
 
     private static void AssertMentions(CollectingLoggerFactory.LogEntry entry, params string[] parts)
@@ -426,6 +475,9 @@ public sealed class LeftoverRecordTests
 
         public bool FailTagging { get; set; }
 
+        // After this many more deletions, the next one throws an error that the services do not expect (once).
+        public int? UnexpectedDeletionFailureAfter { get; set; }
+
         public MaterialStoreCapabilities Capabilities => inner.Capabilities;
 
         public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
@@ -435,7 +487,25 @@ public sealed class LeftoverRecordTests
             => inner.GetAsync(partition, id, cancellationToken);
 
         public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
-            => FailDeletion ? throw new StorageUnavailableException("deletion failed in the test store") : inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+        {
+            if (FailDeletion)
+            {
+                throw new StorageUnavailableException("deletion failed in the test store");
+            }
+
+            if (UnexpectedDeletionFailureAfter is int after)
+            {
+                if (after == 0)
+                {
+                    UnexpectedDeletionFailureAfter = null;
+                    throw new InvalidOperationException("unexpected failure in the test store");
+                }
+
+                UnexpectedDeletionFailureAfter = after - 1;
+            }
+
+            return inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+        }
 
         public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
             => inner.CancelDeletionAsync(partition, id, cancellationToken);
