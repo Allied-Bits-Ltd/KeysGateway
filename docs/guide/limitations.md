@@ -274,7 +274,7 @@ These values are not configurable in 1.0:
 | KMIP batch items per request | 64 |
 | KMIP response size | 4 MiB |
 | KMIP request size | 1 MiB |
-| KMIP handshakes in progress | 256 in total, 8 per source address (IPv6: per /64 network); 64 of them reserved for addresses of clients that authenticated in the last 24 hours |
+| KMIP handshakes in progress | 256 in total, 8 per source address (IPv6: per /64 network); 64 of them reserved for addresses of clients that authenticated in the last 24 hours (at most 4,096 addresses, of which 3,072 established) |
 | KMIP time until the whole ClientHello has arrived | 5 seconds |
 | KMIP ClientHello size | 16 KiB, in at most 32 KiB of TLS records; a larger one is refused |
 | KMIP handshake timeout | 10 seconds |

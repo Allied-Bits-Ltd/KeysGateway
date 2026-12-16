@@ -7,18 +7,23 @@ namespace KeysGateway.Core.Tests;
 /// <summary>The throttle that keeps refusals from filling the log and the audit trail.</summary>
 public sealed class RefusalThrottleTests
 {
+    // The throttle runs on the system clock. The steps that must fall within one interval take microseconds, but a busy
+    // machine can pause a test for far longer, so the intervals are long; the waits past an interval are always safe.
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan PastInterval = Interval + TimeSpan.FromMilliseconds(100);
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
     public async Task The_refusal_throttle_counts_what_it_leaves_out()
     {
-        RefusalThrottle throttle = new(TimeSpan.FromMilliseconds(200));
+        RefusalThrottle throttle = new(Interval);
         Assert.True(throttle.TryRecord("a", out int none));
         Assert.Equal(0, none);
         Assert.False(throttle.TryRecord("a", out _));
         Assert.False(throttle.TryRecord("a", out _));
         Assert.True(throttle.TryRecord("b", out _)); // keys are independent
-        await Task.Delay(250, Ct);
+        await Task.Delay(PastInterval, Ct);
         Assert.True(throttle.TryRecord("a", out int suppressed));
         Assert.Equal(2, suppressed);
     }
@@ -26,14 +31,14 @@ public sealed class RefusalThrottleTests
     [Fact]
     public async Task The_refusal_throttle_reports_ended_windows_at_most_once()
     {
-        RefusalThrottle throttle = new(TimeSpan.FromMilliseconds(200));
+        RefusalThrottle throttle = new(Interval);
         Assert.True(throttle.TryRecord("a", "subject-a", out _));
         Assert.False(throttle.TryRecord("a", "subject-a", out _));
         Assert.True(throttle.TryRecord("b", "subject-b", out _)); // nothing left out: nothing to report
         Assert.True(throttle.TryRecord("w", null, out _));
         Assert.False(throttle.TryRecord("w", null, out _)); // left out, but no report wanted
         Assert.Empty(throttle.TakeEnded()); // the window is not over yet
-        await Task.Delay(250, Ct);
+        await Task.Delay(PastInterval, Ct);
         (object subject, int count, bool overflow) = Assert.Single(throttle.TakeEnded());
         Assert.Equal(("subject-a", 1, false), ((string)subject, count, overflow));
         Assert.Empty(throttle.TakeEnded());
@@ -57,7 +62,7 @@ public sealed class RefusalThrottleTests
     {
         // The table holds 10,000 keys and forgets them after the interval, so one /48 cycling through its /64 networks
         // got 10,000 records per 10 seconds: 1,000 warnings a second.
-        RefusalThrottle throttle = new(TimeSpan.FromSeconds(2));
+        RefusalThrottle throttle = new(Interval);
         int recorded = 0;
         int shared = 0;
         for (int i = 0; i < 5_000; i++)
@@ -74,7 +79,7 @@ public sealed class RefusalThrottleTests
         Assert.False(throttle.TryRecord("2001:db8:1:0::/64", out _)); // the networks that got a record keep their count
 
         // The next interval gives the same bound, not another 10,000 records.
-        await Task.Delay(2_100, Ct);
+        await Task.Delay(PastInterval, Ct);
         int next = Enumerable.Range(5_000, 5_000).Count(i => throttle.TryRecord("2001:db8:1:" + i.ToString("x", CultureInfo.InvariantCulture) + "::/64", out _));
         Assert.Equal(101, next);
     }
@@ -82,7 +87,7 @@ public sealed class RefusalThrottleTests
     [Fact]
     public async Task Counts_of_the_shared_record_belong_to_many_clients()
     {
-        RefusalThrottle throttle = new(TimeSpan.FromMilliseconds(300), maxRecordsPerInterval: 2);
+        RefusalThrottle throttle = new(Interval, maxRecordsPerInterval: 2);
         Assert.True(throttle.TryRecord("a", "subject-a", out _, out bool overflowA));
         Assert.True(throttle.TryRecord("b", "subject-b", out _, out _));
         Assert.False(overflowA);
@@ -97,7 +102,7 @@ public sealed class RefusalThrottleTests
         Assert.False(throttle.TryRecord("a", "subject-a", out _, out bool overflowAgain)); // a tracked key keeps its own count
         Assert.False(overflowAgain);
 
-        await Task.Delay(350, Ct);
+        await Task.Delay(PastInterval, Ct);
         List<(object Subject, int Suppressed, bool Overflow)> ended = [.. throttle.TakeEnded().OrderBy(e => (string)e.Subject, StringComparer.Ordinal)];
         Assert.Equal([("subject-a", 1, false), ("subject-c", 2, true)], ended.Select(e => ((string)e.Subject, e.Suppressed, e.Overflow)));
 
@@ -111,13 +116,13 @@ public sealed class RefusalThrottleTests
     {
         // A flood from many addresses uses up the budget at the start of every interval. A client whose refusals fell to
         // the shared record gets a record of its own in a later interval, from a small reserved budget.
-        RefusalThrottle throttle = new(TimeSpan.FromMilliseconds(400), maxRecordsPerInterval: 5, reservedRecordsPerInterval: 1);
+        RefusalThrottle throttle = new(Interval, maxRecordsPerInterval: 5, reservedRecordsPerInterval: 1);
         Flood(throttle, 0);
         Assert.True(throttle.TryRecord("target", "subject-target", out _, out bool shared)); // the shared record of the interval
         Assert.True(shared);
         Assert.False(throttle.TryRecord("other", "subject-other", out _, out _));
 
-        await Task.Delay(450, Ct);
+        await Task.Delay(PastInterval, Ct);
         Flood(throttle, 100); // the next interval's budget goes to the flood again
         Assert.True(throttle.TryRecord("target", "subject-target", out int suppressed, out bool overflow));
         Assert.False(overflow); // named
@@ -130,7 +135,7 @@ public sealed class RefusalThrottleTests
         Assert.True(otherShared);
 
         // A client that first fell to the shared record in this interval does not take the reserved budget at once.
-        await Task.Delay(450, Ct);
+        await Task.Delay(PastInterval, Ct);
         Flood(throttle, 200);
         Assert.True(throttle.TryRecord("new", "subject-new", out _, out bool newShared));
         Assert.True(newShared);

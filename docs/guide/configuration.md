@@ -478,7 +478,8 @@ handshakes in progress (8 per source address, an IPv6 /64 network counting as on
 ClientHello to arrive, a 10-second handshake timeout and a 30-second limit for reading one message. The 5 seconds
 cover the ClientHello in all the TLS records the client splits it into. A ClientHello larger than 16 KiB, or split into
 more than 32 KiB of records, is refused: the connection is closed at once and logged as a failed handshake (warning
-3003).
+3003). So is a connection whose first bytes are not a ClientHello in TLS handshake records (application data, an alert,
+an SSL 2.0 hello or any other data), with the reason `data that is not a TLS ClientHello`.
 
 Failed handshakes (warning 3003) and connections refused at a limit (warning 3007) are logged once per client address
 and 10 seconds. The number left out follows as warning 3130 or 3131, with the next refusal of that address or, once the
@@ -488,12 +489,16 @@ when it is refused again in a later 10 seconds: 10 more warnings per 10 seconds 
 from many addresses cannot hide one client for good.
 
 A quarter of the handshake slots (64) is reserved for known clients: source addresses (IPv6: /64 networks) from which
-a client whose certificate matched a client rule connected in the last 24 hours. Connections from any other address
+a client whose certificate matched a client rule connected in the last 24 hours and had a request processed. Connections from any other address
 share the other 192 slots. Anyone who can reach the port can fill those, for example from 24 addresses with 8 silent
 connections each, renewed every 5 seconds; clients that connected before keep connecting, but a client connecting for
 the first time from a new address, or any client right after a restart of the gateway, is refused while the flood
 lasts (event 3007, with the reason in event 3127 at `Trace`, and `keysgateway.tls.rejected` with `reason=limit`). The gateway remembers up to 4,096
-addresses and forgets the oldest first; only clients with a matching certificate add to the list. A reload that changes
+addresses; only clients with a matching certificate that send a request add to the list. An address seen again an hour
+or more after it was added is established (event 3136 at `Trace`): when the list is full, a new address replaces the
+recent address used longest ago (event 3137 at `Debug`), never an established one, so a flood of new addresses cannot
+push out the clients the gateway has served for a while. At most 3,072 addresses are established; beyond that, the one
+used longest ago becomes recent again (event 3138 at `Trace`). A reload that changes
 the client rules, the trusted client CAs or intermediates, or `RevocationMode` empties the list (event 3132 at `Debug`);
 so does a reload that turns KMIP off. A reload that changes only other settings, the server certificate included, keeps
 it. The reserve has limits: see [Security](security.md#accepted-risks). Allow port 5696 only from the database hosts.

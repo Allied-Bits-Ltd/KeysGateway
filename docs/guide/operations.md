@@ -206,9 +206,9 @@ The events logged today:
 | 3134 | Information | `{Count} more KMIP connections without a client certificate from {Address}` | the connections that 3002 only counted; `(many clients)` for the addresses beyond 100 in 10 seconds |
 | 3004 | Information | `KMIP connection from {Remote} timed out` | a client sent nothing, or too slowly; logged once per address and 10 seconds (the rest are counted in 3133), with the phase in Trace event 3124 |
 | 3133 | Information | `{Count} more KMIP connections from {Address} timed out` | the timeouts that 3004 only counted; `(many clients)` for the addresses beyond 100 in 10 seconds |
-| 3003 | Warning | `KMIP TLS handshake from {Remote} failed: {Reason}` | untrusted, expired or wrong-purpose client certificate; or `ClientHello larger than 16 KiB or spread over more than 32 KiB of records`: the connection is closed before the handshake. Logged once per address and 10 seconds; beyond 100 addresses in 10 seconds, once for all further addresses |
+| 3003 | Warning | `KMIP TLS handshake from {Remote} failed: {Reason}` | `authentication failed`: untrusted, expired or wrong-purpose client certificate; `ClientHello larger than 16 KiB or spread over more than 32 KiB of records` or `data that is not a TLS ClientHello`: the connection is closed before the handshake. Logged once per address, reason and 10 seconds; beyond 100 addresses in 10 seconds, once for all further addresses of that reason |
 | 3007 | Warning | `KMIP connection from {Remote} refused: connection limit reached` | raise `Kmip:MaxConnections` or find the client. Logged like 3003 |
-| 3130 | Warning | `{Count} more KMIP TLS handshakes from {Address} failed: {Reason}` | the failures that 3003 only counted; `(many clients)` for the addresses beyond 100 in 10 seconds |
+| 3130 | Warning | `{Count} more KMIP TLS handshakes from {Address} failed: {Reason}` | the failures that 3003 only counted, all for the reason shown; `(many clients)` for the addresses beyond 100 in 10 seconds |
 | 3131 | Warning | `{Count} more KMIP connections from {Address} were refused: connection limit reached` | the refusals that 3007 only counted |
 | 3006 | Warning | `KMIP framing error from {Remote}: {Error}; connection closed` | the client sent a message that is not valid TTLV; detail in Trace event 3125. A connection without a client certificate is logged once per address and 10 seconds, the rest counted in 3135 |
 | 3135 | Warning | `{Count} more KMIP framing errors from {Address}; connections closed` | the framing errors that 3006 only counted; `(many clients)` for the addresses beyond 100 in 10 seconds |
@@ -510,7 +510,7 @@ file of each project.
 | 3106 | Debug | `Client certificate {Thumbprint} matches none of the {Rules} client rules. Its CN is ...` | no rule matched: what a rule could match on |
 | 3107 | Trace | `Client rule {Rule} does not match certificate {Thumbprint}: {Criteria} differ` | per-rule mismatch |
 | 3108–3110 | Debug | `Client certificate {Thumbprint} ({Subject}) chains to a trusted client root ...` / `refused: {Status} ...` | chain validation result |
-| 3111 | Debug | `KMIP connection from {Remote} as {Principal} closed ({Cause}) after {Requests} requests and {DurationMs} ms` | Cause: client-closed, unknown-client, certificate-expired, timeout, framing-error, io-error, handshake-failed, client-hello-too-large, refused, error, shutdown |
+| 3111 | Debug | `KMIP connection from {Remote} as {Principal} closed ({Cause}) after {Requests} requests and {DurationMs} ms` | Cause: client-closed, unknown-client, certificate-expired, timeout, framing-error, io-error, handshake-failed, client-hello-too-large, not-client-hello, refused, error, shutdown |
 | 3112, 3113 | Debug | `KMIP header credential of {Principal} from {Remote} accepted`, `... carries a header credential, but its client rule expects none` | header credential outcome |
 | 3120, 3121 | Trace | `KMIP message {Request} of {Length} bytes read from {Remote}`, `KMIP response ... written ...` | framing and timing |
 | 3122, 3123 | Trace | `KMIP handshake slot refused for {Address} ...`, `... took a connection slot ...` | backpressure |
@@ -518,9 +518,12 @@ file of each project.
 | 3125 | Trace | `KMIP framing error from {Remote}: {ErrorCode} at offset {Offset}` | framing detail |
 | 3126 | Debug | `KMIP connection from {Remote} matches no client rule: it takes no connection slot ...` | a certificate from a trusted CA without a rule |
 | 3127 | Trace | `KMIP handshake slot refused for {Address}: the {Limit} slots for addresses without a recently authenticated client are in use ...` | backpressure: the share for unknown addresses is full; the reserved slots stay free for known clients |
-| 3128 | Trace | `KMIP client address {Address} remembered as authenticated ...` | a client with a matching certificate connected from a new address |
+| 3128 | Trace | `KMIP client address {Address} remembered as authenticated ...` | a client with a matching certificate had its first request processed from a new address |
 | 3129 | Debug | `KMIP listener: a pending connection failed before it was accepted ({Error}) ...` | a connection reset or aborted before accept; the listener accepts the next one at once |
 | 3132 | Debug | `KMIP client rules or trusted client CAs changed: {Count} known client addresses forgotten ...` | a reload changed what decides a match, or turned KMIP off; clients use the reserved handshake slots again after their next connection with a matching certificate |
+| 3136 | Trace | `KMIP client address {Address} is established ...` | the address authenticated again an hour or more after it was first added; new addresses no longer push it out of the known list |
+| 3137 | Debug | `KMIP client address {Address}, last used {IdleMinutes} minutes ago, dropped from the full known list to make room for {NewAddress} ...` | the known list is full: the recent (not established) address used longest ago makes room; many of these mean many new addresses with matching certificates |
+| 3138 | Trace | `KMIP client address {Address} is no longer established ...` | the established part of the known list (3,072 addresses) is full; the address stays known as a recent one |
 
 #### Vault API and server
 

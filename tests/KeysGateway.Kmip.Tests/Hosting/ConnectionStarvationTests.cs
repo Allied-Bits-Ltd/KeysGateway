@@ -200,6 +200,66 @@ public sealed class ConnectionStarvationTests : IDisposable
     }
 
     [Fact]
+    public async Task A_flood_of_new_matching_addresses_does_not_push_an_established_client_out_of_the_known_list()
+    {
+        // Any certificate that matched a client rule added its address to the known list and pushed out the oldest entry:
+        // a client with many addresses could flush the clients the gateway had served from the reserve.
+        using X509Certificate2 serverCert = pki.IssueServer(["localhost"], [IPAddress.Loopback]);
+        ManualClock clock = new();
+        using KmipTlsListener listener = new(Options(serverCert), host.Engine, logs.CreateLogger<KmipTlsListener>())
+        {
+            Time = clock,
+            KnownAddressCapacity = 4, // three of them may be established
+        };
+        await listener.StartAsync(Ct);
+        int port = (await listener.Started.WaitAsync(ClientTimeout, Ct)).Port;
+
+        using X509Certificate2 client = pki.IssueClient("pg-tde-1");
+        try
+        {
+            // A handshake alone does not make an address known: the client must send a request.
+            await using (SslStream silent = await ConnectAsync(client, port))
+            {
+                // closed without a request
+            }
+
+            await WaitForEventAsync(3111, 1);
+            Assert.False(listener.IsKnownAddressForTests("127.0.0.1"));
+            Assert.DoesNotContain(logs.Entries, e => e.EventId == 3128);
+
+            // The client works from 127.0.0.1, and again an hour later: its address is established.
+            await LocateAsync(client, port);
+            Assert.True(listener.IsKnownAddressForTests("127.0.0.1"));
+            clock.Advance(TimeSpan.FromHours(1));
+            await LocateAsync(client, port);
+            CollectingLoggerFactory.LogEntry established = Assert.Single(logs.Entries, e => e.EventId == 3136);
+            Assert.Contains("127.0.0.1", established.Message, StringComparison.Ordinal);
+
+            // Six new addresses with a matching certificate, each working twice, fill the list again and again.
+            for (int a = 2; a < 8; a++)
+            {
+                if (!await TryLocateAsync(client, port, Address(a)) || !await TryLocateAsync(client, port, Address(a)))
+                {
+                    Assert.Skip("This system cannot use other loopback addresses than 127.0.0.1.");
+                }
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+            }
+
+            Assert.True(listener.IsKnownAddressForTests("127.0.0.1"));
+            Assert.False(listener.IsKnownAddressForTests("127.0.0.2"));
+            Assert.True(listener.IsKnownAddressForTests("127.0.0.7"));
+            Assert.Equal(3, logs.Entries.Count(e => e.EventId == 3137));
+            Assert.DoesNotContain(logs.Entries, e => e.EventId == 3137 && e.Message.StartsWith("KMIP client address 127.0.0.1,", StringComparison.Ordinal));
+            Assert.DoesNotContain(logs.Entries, e => e.Level >= LogLevel.Error);
+        }
+        finally
+        {
+            await listener.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task Connections_reset_before_the_client_hello_are_no_errors()
     {
         // A connection reset before its ClientHello (a port scan, a load balancer's TCP check) was logged as an
@@ -306,6 +366,31 @@ public sealed class ConnectionStarvationTests : IDisposable
 
     private static IPAddress Address(int last) => new([127, 0, 0, (byte)last]);
 
+    /// <summary>Connects with the client certificate and sends one Locate, which must succeed.</summary>
+    private static async Task LocateAsync(X509Certificate2 client, int port, IPAddress? local = null)
+    {
+        await using SslStream ssl = await ConnectAsync(client, port, local);
+        Assert.Equal(KmipResultStatus.Success, Status(BatchItems(await SendAsync(ssl, Request(KmipVersion.V14, [PgTdeLocate("x")])))[0]));
+    }
+
+    /// <summary>Like <see cref="LocateAsync"/>, from a local address that the system may not offer.</summary>
+    /// <returns><see langword="false"/> if the local address cannot be used.</returns>
+    private static async Task<bool> TryLocateAsync(X509Certificate2 client, int port, IPAddress local)
+    {
+        try
+        {
+            using Socket probe = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            probe.Bind(new IPEndPoint(local, 0));
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+
+        await LocateAsync(client, port, local);
+        return true;
+    }
+
     private static async Task<bool> TryOpenSilentAsync(List<Socket> sockets, IPAddress local, int port, int count)
     {
         for (int i = 0; i < count; i++)
@@ -383,5 +468,17 @@ public sealed class ConnectionStarvationTests : IDisposable
             tcp.Dispose();
             throw;
         }
+    }
+
+    /// <summary>A clock that moves only when told to.</summary>
+    private sealed class ManualClock : TimeProvider
+    {
+        private long ticks = TimeSpan.TicksPerDay;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref ticks, by.Ticks);
     }
 }

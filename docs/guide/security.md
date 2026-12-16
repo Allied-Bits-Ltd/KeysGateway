@@ -44,7 +44,7 @@ For Azure keys with RSA-OAEP-256, the SDK wraps locally with the public key; unw
 | Threat | Mitigation | Status |
 |---|---|---|
 | Malformed or malicious TTLV (huge lengths, deep nesting, slow senders) | strict, bounded parser; size checked from the header before allocation (1 MiB); depth and item limits; 64 batch items; 30-second message timeout; whole-engine fuzz tests (1,000,000 inputs before release 1.0) | mitigated; parser bugs remain possible |
-| Handshake floods on the KMIP port | at most 256 handshakes in progress and 8 per source address (IPv6 per /64); a quarter of them reserved for addresses of clients that authenticated in the last 24 hours; connections whose ClientHello has not arrived in full are closed after 5 seconds; a connection slot is taken only after the handshake and only by a certificate that matches a client rule; failed handshakes and refused connections are logged once per address and 10 seconds, and beyond 100 addresses once for all | partly: an attacker with many source addresses can keep clients from new addresses out, and every client right after a restart or a change of the client rules; the reserve has further limits (see [Accepted risks](#accepted-risks)); allow port 5696 only from the database hosts |
+| Handshake floods on the KMIP port | at most 256 handshakes in progress and 8 per source address (IPv6 per /64); a quarter of them reserved for addresses of clients that authenticated in the last 24 hours, where new addresses cannot push out established ones; connections whose ClientHello has not arrived in full are closed after 5 seconds, and connections that send anything other than a ClientHello at once; a client that sent its ClientHello has 10 seconds to finish the handshake; a connection slot is taken only after the handshake and only by a certificate that matches a client rule; failed handshakes and refused connections are logged once per address and 10 seconds, and beyond 100 addresses once for all | partly: an attacker with many source addresses can keep clients from new addresses out, and every client right after a restart or a change of the client rules; the reserve has further limits (see [Accepted risks](#accepted-risks)); allow port 5696 only from the database hosts |
 | Connection floods on the Vault port | at most `Vault:MaxConnections` (default 1024) connections on the Vault URL and `Vault:MaxConnectionsPerAddress` (default 64) per client address (IPv6 per /64), refused at once before the TLS handshake and logged once per address and 10 seconds; the probe listener on `Health:Url` has limits of its own; at most `Vault:MaxConcurrentRequestsPerToken` (default 32) requests per token in progress; 10-second request-header timeout and 30-second keep-alive timeout | partly: an attacker with many source addresses can still fill the Vault listener; allow the Vault port only from its clients |
 | Malformed JSON, path traversal in Vault paths | raw request target parsed and decoded once; `.` and `..` refused with 400; body size limit 1 MiB; wrong-shape JSON gets 400; a token without the permission an endpoint needs gets 403 before its body is read | mitigated |
 | Access or enumeration across tenants | namespace-partitioned storage; default-deny permissions; Locate and LIST scoped to one namespace; `X-Vault-Namespace` selects only within a token's own mounts | mitigated; misconfigured rules remain an operator risk (validated at start-up) |
@@ -95,14 +95,20 @@ widens is the time during which a memory dump of the process, or of the host, ca
 `Cache:TransitKeyTtl` to `00:00:00` to turn it off; every request then unwraps the version with a KEK call.
 
 **Limits of the reserve for known KMIP clients.** A quarter of the KMIP handshake slots is kept for source addresses
-from which a client with a matching certificate connected in the last 24 hours. The reserve helps only within these
-limits:
+from which a client with a matching certificate connected in the last 24 hours and had a request processed. The list
+holds 4,096 addresses. An address seen again in a session an hour or more after it was first added is *established*;
+when the list is full, a new address replaces the recent address used longest ago, never an established one. At most
+three quarters of the list (3,072 addresses) are established; beyond that, the established address used longest ago
+becomes recent again. So a burst of new addresses replaces only other recent addresses, however large it is. The
+reserve helps only within these limits:
 
 - The list of known addresses is kept in memory. After a restart it is empty, so every client counts as unknown until
   it has connected once. A reload that changes the client rules, the trusted client CAs or intermediates, or the
   revocation mode empties it too.
-- Any certificate that matches any client rule, for any namespace, makes its source address known. The holder of one
-  valid client certificate can use the reserve from every address it connects from.
+- Any certificate that matches any client rule, for any namespace, makes its source address known once it has sent a
+  request. The holder of one valid client certificate can use the reserve from every address it connects from, and can
+  keep clients that are not yet established (in their first hour, or after a restart) out of the list. To push out
+  established clients it must keep more than 3,072 addresses working with the gateway for more than an hour.
 - The list is kept by address, an IPv6 /64 network counting as one. Unknown clients behind a known address, for example
   behind the same NAT gateway or in the same /64 network, use the reserve too.
 

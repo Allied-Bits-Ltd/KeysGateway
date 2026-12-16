@@ -35,9 +35,6 @@ namespace KeysGateway.Kmip.Hosting;
 /// </remarks>
 public sealed class KmipTlsListener : BackgroundService
 {
-    /// <summary>How many source addresses of authenticated clients the listener remembers (oldest dropped first).</summary>
-    internal const int KnownAddressCapacity = 4096;
-
     private const int TlsHandshakeRecord = 22;
     private const int TlsRecordHeaderLength = 5;
     private const int TlsMaxRecordLength = 16384;
@@ -56,10 +53,19 @@ public sealed class KmipTlsListener : BackgroundService
     /// </summary>
     internal const int ClientHelloTooLarge = -1;
 
+    /// <summary>
+    /// What <see cref="ClientHelloBytesNeeded"/> returns for data that is not a ClientHello in TLS handshake records: the
+    /// connection is refused.
+    /// </summary>
+    internal const int NotClientHello = -2;
+
     private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(500);
 
-    /// <summary>How long the source address of an authenticated client counts as known.</summary>
-    private static readonly TimeSpan KnownAddressRetention = TimeSpan.FromHours(24);
+    /// <summary>
+    /// How long a connection waits after it last recorded its address as known before it records it again, so that a
+    /// long-lived connection keeps its address known and can make it established.
+    /// </summary>
+    private static readonly TimeSpan KnownAddressRefresh = TimeSpan.FromMinutes(10);
 
     private readonly KmipServerOptions options;
     private readonly KmipEngine engine;
@@ -70,20 +76,25 @@ public sealed class KmipTlsListener : BackgroundService
     // with a matching certificate connected recently: anonymous connections (anyone who can reach the port) cannot take
     // those slots, so they cannot lock out the clients the gateway serves.
     private readonly Dictionary<string, int> pendingByAddress = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, long> knownAddresses = new(StringComparer.Ordinal);
     private readonly int anonymousHandshakeLimit;
     private readonly TaskCompletionSource<IPEndPoint> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int pendingHandshakes;
     private int pendingAnonymous;
 
+    // The addresses that may use the reserved slots, also guarded by pendingByAddress.
+    private KnownClientAddresses knownAddresses;
+    private TimeProvider time = TimeProvider.System;
+    private int knownAddressCapacity = KnownClientAddresses.DefaultCapacity;
+
     // Refused connections and failed handshakes are cheap for anyone who can reach the port: their warnings are logged
-    // once per address and interval, and the rest are counted (events 3130 and 3131); so are connections that time out
-    // (event 3004, counted in 3133). Without RequireClientCertificate, anyone can also complete the handshake: the
+    // once per address and interval, and the rest are counted (events 3130 and 3131). Failed handshakes have one throttle
+    // per reason, so that a count shared by many clients (event 3130) has one reason too. Connections that time out are
+    // logged the same way (event 3004, counted in 3133). Without RequireClientCertificate, anyone can also complete the handshake: the
     // connections without a client certificate (event 3002, counted in 3134) and their framing errors (event 3006,
     // counted in 3135) are logged the same way.
     private TimeSpan refusalInterval = TimeSpan.FromSeconds(10);
     private int refusalMaxAddresses = 100;
-    private RefusalThrottle handshakeFailures;
+    private RefusalThrottle[] handshakeFailures;
     private RefusalThrottle connectionRefusals;
     private RefusalThrottle timeouts;
     private RefusalThrottle anonymousConnections;
@@ -110,6 +121,7 @@ public sealed class KmipTlsListener : BackgroundService
         connections = new SemaphoreSlim(options.MaxConnections, options.MaxConnections);
         anonymousHandshakeLimit = options.MaxPendingHandshakes - ReservedHandshakes(options.MaxPendingHandshakes);
         NewRefusalThrottles();
+        knownAddresses = new KnownClientAddresses(knownAddressCapacity, time, logger);
         accessFingerprint = AccessFingerprint(options);
     }
 
@@ -146,6 +158,47 @@ public sealed class KmipTlsListener : BackgroundService
         {
             refusalMaxAddresses = value;
             NewRefusalThrottles();
+        }
+    }
+
+    /// <summary>Gets the clock of the known client addresses (the system clock); for tests.</summary>
+    internal TimeProvider Time
+    {
+        get
+        {
+            return time;
+        }
+
+        init
+        {
+            time = value;
+            knownAddresses = new KnownClientAddresses(knownAddressCapacity, time, logger);
+        }
+    }
+
+    /// <summary>Gets how many known client addresses the listener remembers (4,096); for tests.</summary>
+    internal int KnownAddressCapacity
+    {
+        get
+        {
+            return knownAddressCapacity;
+        }
+
+        init
+        {
+            knownAddressCapacity = value;
+            knownAddresses = new KnownClientAddresses(knownAddressCapacity, time, logger);
+        }
+    }
+
+    /// <summary>Gets whether the address counts as known and may use the reserved handshake slots; for tests.</summary>
+    /// <param name="address">The address key (see <see cref="AddressKey"/>).</param>
+    /// <returns><see langword="true"/> if the address is known.</returns>
+    internal bool IsKnownAddressForTests(string address)
+    {
+        lock (pendingByAddress)
+        {
+            return IsKnownAddress(address);
         }
     }
 
@@ -389,7 +442,17 @@ public sealed class KmipTlsListener : BackgroundService
                 {
                     // Not worth a handshake slot for the whole handshake timeout: close the connection now.
                     state.Cause = "client-hello-too-large";
-                    LogHandshakeFailed(address, remote, KmipMessages.HandshakeClientHelloTooLarge.CurrentValue);
+                    LogHandshakeFailed(address, remote, HandshakeRefusal.ClientHelloTooLarge);
+                    GatewayMetrics.TlsRejected("kmip", "handshake");
+                    return;
+                }
+
+                if (wait == ClientHelloWait.NotClientHello)
+                {
+                    // Application data, an alert, an SSL 2.0 hello or garbage: the handshake would wait for a complete
+                    // record that may never come, holding the slot for the handshake timeout. Close the connection now.
+                    state.Cause = "not-client-hello";
+                    LogHandshakeFailed(address, remote, HandshakeRefusal.NotClientHello);
                     GatewayMetrics.TlsRejected("kmip", "handshake");
                     return;
                 }
@@ -454,7 +517,6 @@ public sealed class KmipTlsListener : BackgroundService
             }
             else
             {
-                RememberAddress(address, auth);
                 LeaveHandshake(address, anonymous);
                 inHandshake = false;
                 if (!await connections.WaitAsync(0, stoppingToken).ConfigureAwait(false))
@@ -480,12 +542,12 @@ public sealed class KmipTlsListener : BackgroundService
                 logger.LogConnected(remote, state.Principal, ssl.SslProtocol);
             }
 
-            await ServeAsync(ssl, new Session(auth, context, clientCert, remote), state, firstRequest, stoppingToken).ConfigureAwait(false);
+            await ServeAsync(ssl, new Session(auth, context, clientCert, remote, address), state, firstRequest, stoppingToken).ConfigureAwait(false);
         }
         catch (AuthenticationException)
         {
             state.Cause = "handshake-failed";
-            LogHandshakeFailed(address, remote, KmipMessages.HandshakeAuthenticationFailed.CurrentValue);
+            LogHandshakeFailed(address, remote, HandshakeRefusal.AuthenticationFailed);
             GatewayMetrics.TlsRejected("kmip", "handshake");
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
@@ -620,6 +682,16 @@ public sealed class KmipTlsListener : BackgroundService
             try
             {
                 response = await engine.ProcessAsync(request, context, stoppingToken).ConfigureAwait(false);
+
+                // A client becomes known only once its authenticated session has had a request processed, not with the
+                // handshake alone; a long-lived connection records its address again from time to time.
+                if (context.Principal is not null && !state.OneRequestOnly
+                    && (number == 1 || time.GetElapsedTime(session.LastRemembered) >= KnownAddressRefresh))
+                {
+                    session.LastRemembered = time.GetTimestamp();
+                    RememberAddress(session.Address, session.Authenticator);
+                }
+
                 long processed = trace ? Stopwatch.GetTimestamp() : 0;
                 state.Phase = ConnectionState.WritePhase;
                 using CancellationTokenSource write = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -689,6 +761,11 @@ public sealed class KmipTlsListener : BackgroundService
                 return ClientHelloWait.TooLarge;
             }
 
+            if (needed == NotClientHello)
+            {
+                return ClientHelloWait.NotClientHello;
+            }
+
             // A full buffer may have more behind it: look again at once with a larger one. Otherwise a peek returns what
             // has arrived so far; poll until the message is complete, gently.
             bool full = received == buffer.Length;
@@ -717,10 +794,12 @@ public sealed class KmipTlsListener : BackgroundService
     /// </summary>
     /// <param name="data">The bytes that have arrived.</param>
     /// <returns>
-    /// More than <c>data.Length</c> while the ClientHello is incomplete; 0 once it is complete, and also for anything that
-    /// is not worth waiting for: no TLS handshake record, an invalid record or no ClientHello (the handshake refuses it at
-    /// once). <see cref="ClientHelloTooLarge"/> for a ClientHello that declares more than 16 KiB or is spread over more
-    /// than <see cref="ClientHelloPeekLimit"/> bytes of records.
+    /// More than <c>data.Length</c> while the ClientHello is incomplete; 0 once it is complete.
+    /// <see cref="ClientHelloTooLarge"/> for a ClientHello that declares more than 16 KiB or is spread over more than
+    /// <see cref="ClientHelloPeekLimit"/> bytes of records. <see cref="NotClientHello"/> for anything else: a record
+    /// that is not a handshake record before the ClientHello is complete, an invalid record length, or a handshake
+    /// message that is not a ClientHello. A real client sends nothing else first, and the handshake could wait for the
+    /// rest of such a record for the whole handshake timeout.
     /// </returns>
     internal static int ClientHelloBytesNeeded(ReadOnlySpan<byte> data)
     {
@@ -732,7 +811,7 @@ public sealed class KmipTlsListener : BackgroundService
         {
             if (data.Length > offset && data[offset] != TlsHandshakeRecord)
             {
-                return 0;
+                return NotClientHello;
             }
 
             if (offset + TlsRecordHeaderLength > ClientHelloPeekLimit)
@@ -749,7 +828,7 @@ public sealed class KmipTlsListener : BackgroundService
             int end = offset + TlsRecordHeaderLength + length;
             if (length == 0 || length > TlsMaxRecordLength)
             {
-                return 0;
+                return NotClientHello;
             }
 
             if (end > ClientHelloPeekLimit)
@@ -757,23 +836,21 @@ public sealed class KmipTlsListener : BackgroundService
                 return ClientHelloTooLarge;
             }
 
-            if (data.Length < end)
-            {
-                return end;
-            }
-
-            ReadOnlySpan<byte> fragment = data.Slice(offset + TlsRecordHeaderLength, length);
+            // The handshake header may be readable before the whole record has arrived: a message that is not a
+            // ClientHello, or one too large, is refused without waiting for the rest.
+            bool complete = data.Length >= end;
+            ReadOnlySpan<byte> fragment = data[(offset + TlsRecordHeaderLength)..Math.Min(end, data.Length)];
             for (int i = 0; i < fragment.Length && headerBytes < TlsHandshakeHeaderLength; i++)
             {
                 header[headerBytes++] = fragment[i];
             }
 
-            handshakeBytes += length;
+            handshakeBytes += fragment.Length;
             if (headerBytes == TlsHandshakeHeaderLength)
             {
                 if (header[0] != TlsClientHelloType)
                 {
-                    return 0;
+                    return NotClientHello;
                 }
 
                 int messageLength = (header[1] << 16) | (header[2] << 8) | header[3];
@@ -782,10 +859,15 @@ public sealed class KmipTlsListener : BackgroundService
                     return ClientHelloTooLarge;
                 }
 
-                if (handshakeBytes >= TlsHandshakeHeaderLength + messageLength)
+                if (complete && handshakeBytes >= TlsHandshakeHeaderLength + messageLength)
                 {
                     return 0;
                 }
+            }
+
+            if (!complete)
+            {
+                return end;
             }
 
             offset = end;
@@ -822,6 +904,13 @@ public sealed class KmipTlsListener : BackgroundService
 
         return text.Append('#').Append(settings.RevocationMode).ToString();
     }
+
+    private static string ReasonText(HandshakeRefusal reason) => reason switch
+    {
+        HandshakeRefusal.ClientHelloTooLarge => KmipMessages.HandshakeClientHelloTooLarge.CurrentValue,
+        HandshakeRefusal.NotClientHello => KmipMessages.HandshakeNotClientHello.CurrentValue,
+        _ => KmipMessages.HandshakeAuthenticationFailed.CurrentValue,
+    };
 
     private bool TryEnterHandshake(string address, out bool anonymous)
     {
@@ -875,14 +964,14 @@ public sealed class KmipTlsListener : BackgroundService
     }
 
     // Called under the lock.
-    private bool IsKnownAddress(string address)
-        => knownAddresses.TryGetValue(address, out long seen) && Stopwatch.GetElapsedTime(seen) < KnownAddressRetention;
+    private bool IsKnownAddress(string address) => knownAddresses.IsKnown(address);
 
     /// <summary>
-    /// Remembers the source address of a client whose certificate matched a client rule, so that its next connections
-    /// may use the reserved handshake slots. The table is bounded; only authenticated clients can add to it. A client
-    /// that matched with an authenticator that a reload has replaced adds nothing: the reload may have forgotten the
-    /// known addresses because its certificate no longer matches.
+    /// Remembers the source address of a client whose certificate matched a client rule and whose request was answered,
+    /// so that its next connections may use the reserved handshake slots. The list is bounded, and new addresses cannot
+    /// push out established ones (see <see cref="KnownClientAddresses"/>). A client that matched with an authenticator
+    /// that a reload has replaced adds nothing: the reload may have forgotten the known addresses because its
+    /// certificate no longer matches.
     /// </summary>
     private void RememberAddress(string address, ClientCertificateAuthenticator matchedWith)
     {
@@ -893,33 +982,20 @@ public sealed class KmipTlsListener : BackgroundService
                 return;
             }
 
-            bool added = !knownAddresses.ContainsKey(address);
-            if (added && knownAddresses.Count >= KnownAddressCapacity)
-            {
-                string oldest = knownAddresses.MinBy(e => e.Value).Key;
-                knownAddresses.Remove(oldest);
-            }
-
-            knownAddresses[address] = Stopwatch.GetTimestamp();
-            if (added)
-            {
-                logger.LogKnownAddressAdded(address, knownAddresses.Count);
-            }
+            knownAddresses.Remember(address);
         }
     }
 
     // Called under the lock.
     private void ForgetKnownAddresses()
     {
-        int count = knownAddresses.Count;
-        knownAddresses.Clear();
-        logger.LogKnownAddressesForgotten(count);
+        logger.LogKnownAddressesForgotten(knownAddresses.Clear());
     }
 
     [MemberNotNull(nameof(handshakeFailures), nameof(connectionRefusals), nameof(timeouts), nameof(anonymousConnections), nameof(framingErrors))]
     private void NewRefusalThrottles()
     {
-        handshakeFailures = New();
+        handshakeFailures = [.. Enum.GetValues<HandshakeRefusal>().Select(_ => New())];
         connectionRefusals = New();
         timeouts = New();
         anonymousConnections = New();
@@ -976,10 +1052,14 @@ public sealed class KmipTlsListener : BackgroundService
         }
     }
 
-    /// <summary>Logs a failed handshake (event 3003) once per address and interval, and counts the rest (event 3130).</summary>
-    private void LogHandshakeFailed(string address, string remote, string reason)
+    /// <summary>
+    /// Logs a failed handshake (event 3003) once per address, reason and interval, and counts the rest (event 3130). Each
+    /// reason has a throttle of its own, so a count shared by many clients belongs to one reason.
+    /// </summary>
+    private void LogHandshakeFailed(string address, string remote, HandshakeRefusal refusal)
     {
-        if (handshakeFailures.TryRecord(reason + "|" + address, new Refusal(address, reason), out int suppressed, out bool overflow))
+        string reason = ReasonText(refusal);
+        if (handshakeFailures[(int)refusal].TryRecord(address, new Refusal(address, reason), out int suppressed, out bool overflow))
         {
             if (suppressed > 0)
             {
@@ -1010,10 +1090,13 @@ public sealed class KmipTlsListener : BackgroundService
     /// </summary>
     private void ReportEndedRefusals()
     {
-        foreach ((object subject, int count, bool overflow) in handshakeFailures.TakeEnded())
+        foreach (RefusalThrottle throttle in handshakeFailures)
         {
-            Refusal refusal = (Refusal)subject;
-            logger.LogHandshakesFailedCount(count, overflow ? RefusalThrottle.ManyClients : refusal.Address, refusal.Reason);
+            foreach ((object subject, int count, bool overflow) in throttle.TakeEnded())
+            {
+                Refusal refusal = (Refusal)subject;
+                logger.LogHandshakesFailedCount(count, overflow ? RefusalThrottle.ManyClients : refusal.Address, refusal.Reason);
+            }
         }
 
         foreach ((object subject, int count, bool overflow) in connectionRefusals.TakeEnded())
@@ -1071,13 +1154,22 @@ public sealed class KmipTlsListener : BackgroundService
     /// closes the connection. Chain trust is checked at the handshake; removing a CA takes effect
     /// for new connections, while removing or pinning the rule takes effect at once.
     /// </summary>
-    private sealed class Session(ClientCertificateAuthenticator authenticator, KmipConnectionContext context, X509Certificate2? certificate, string remote)
+    private sealed class Session(ClientCertificateAuthenticator authenticator, KmipConnectionContext context, X509Certificate2? certificate, string remote, string address)
     {
         private ClientCertificateAuthenticator authenticator = authenticator;
 
         public KmipConnectionContext Context { get; private set; } = context;
 
         public string Remote => remote;
+
+        /// <summary>Gets the key of the client's source address (see <see cref="AddressKey"/>).</summary>
+        public string Address => address;
+
+        /// <summary>Gets the authenticator the client certificate was last matched with.</summary>
+        public ClientCertificateAuthenticator Authenticator => authenticator;
+
+        /// <summary>Gets or sets when the connection last recorded its address as known.</summary>
+        public long LastRemembered { get; set; }
 
         public bool Refresh(ClientCertificateAuthenticator current, KmipTlsListener owner)
         {
@@ -1114,6 +1206,22 @@ public sealed class KmipTlsListener : BackgroundService
 
         /// <summary>The ClientHello is too large: the connection is refused.</summary>
         TooLarge,
+
+        /// <summary>The client sent something other than a ClientHello: the connection is refused.</summary>
+        NotClientHello,
+    }
+
+    /// <summary>Why a handshake failed (event 3003): each reason has its own throttle and count (event 3130).</summary>
+    private enum HandshakeRefusal
+    {
+        /// <summary>The TLS handshake failed: an untrusted, expired or wrong-purpose client certificate, or a TLS error.</summary>
+        AuthenticationFailed,
+
+        /// <summary>The ClientHello is larger than 16 KiB or spread over more than 32 KiB of records.</summary>
+        ClientHelloTooLarge,
+
+        /// <summary>The client sent something other than a ClientHello in TLS handshake records.</summary>
+        NotClientHello,
     }
 
     /// <summary>What the count of refusals that the throttle left out is reported for.</summary>

@@ -372,3 +372,9 @@ Fixes from the security review before the first release.
 - The Linux package check requires exactly the three `.deb` members in order and allows only a known set of rpm header
   tags (which also blocks `%pretrans` and `%posttrans` programs). The NuGet packages attached to a GitHub release carry
   signed build provenance.
+- KMIP: a client address becomes known for the reserved handshake slots only after a request of its session was
+  processed, not with the handshake alone. An address seen again an hour or more after it was added is established, and
+  new addresses no longer push established ones out of the list of 4,096 (events 3136, 3137, 3138). A connection whose
+  first bytes are not a TLS ClientHello is refused at once (3003, reason `data that is not a TLS ClientHello`) instead
+  of after the 10-second handshake timeout. Handshake failures are counted per reason, so the count for many clients
+  (3130) names the reason of the failures it counts.
