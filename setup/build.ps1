@@ -33,7 +33,9 @@
       - nobody else can change the checkout, the artifacts folder or the NuGet packages folder (NUGET_PACKAGES, set to
         the default folder when it is not set, so that no NuGet.Config can move it), nor create files in a folder above
         the checkout or the artifacts folder, and no folder above the checkout holds a file that MSBuild, NuGet or the
-        dotnet host read; this is checked again right before each signing step;
+        dotnet host read; every file and folder in the checkout and the artifacts folder belongs to SYSTEM,
+        Administrators, TrustedInstaller or the current user and gives nobody else write access; this is checked
+        again right before each signing step;
       - the checkout is clean, has no files marked skip-worktree or assume-unchanged, holds no ignored files that the
         build could read (every bin and obj folder under src/ and tests/ is deleted first), HEAD carries the tag
         v<Version>, and the tag v<Version> on the remote origin points at HEAD too. -SkipPublish is refused, because
@@ -88,6 +90,9 @@ try {
         throw 'KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING is refused with -RequireSigning: a release build is made from a clean checkout of its published tag. Unset the variable, or leave out -RequireSigning for a test-signed build.'
     }
     Import-Module (Join-Path $PSScriptRoot 'Common' 'KgBuild.psm1') -Force
+    # The tool trees found safe (dotnet's folder, Git) are checked once per build, also across the module's re-imports
+    # by sign.ps1 and the packagers; a new build checks them again.
+    Start-KgToolTreeCache
     $repo = Get-KgRepoRoot
     if (-not $ArtifactsDir) { $ArtifactsDir = Join-Path $repo 'artifacts' }
     $ArtifactsDir = [System.IO.Path]::GetFullPath($ArtifactsDir)
@@ -163,13 +168,15 @@ try {
         # folder; it is the default folder in the build account's profile unless the variable is already set.
         if (-not $env:NUGET_PACKAGES) { $env:NUGET_PACKAGES = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.nuget' 'packages' }
         $buildFolders = @($repo, $ArtifactsDir, $env:NUGET_PACKAGES)
+        # Checked down to every file: an account that created an item there before the folders were locked still owns it.
+        $treeFolders = @($repo, $ArtifactsDir)
         $problems = [System.Collections.Generic.List[string]]::new()
         $checks = [System.Collections.Generic.List[scriptblock]]::new()
         $checks.Add({ Assert-KgSafePath })
         # Any account that can change the checkout or the artifacts folder could replace a staged file between staging
         # and signing, and it would be signed; one that can add a file to a folder above the checkout could add a
         # Directory.Build.targets or a NuGet.Config that the build reads. Checked again before each signing step.
-        $checks.Add({ Assert-KgSigningInputs -Folders $buildFolders })
+        $checks.Add({ Assert-KgSigningInputs -Folders $buildFolders -TreeFolders $treeFolders })
         $checks.Add({ [void] (Resolve-KgTool -Name 'dotnet') })
         $checks.Add({ [void] (Resolve-KgTool -Name 'git' -Optional) })
         if (@($rids | Where-Object { $_ -like 'win-*' }).Count -gt 0) {
@@ -178,6 +185,7 @@ try {
         if ($kinds.Contains('windows')) { $checks.Add({ [void] (Resolve-KgTool -Name 'pwsh') }) }
         if ($kinds.Contains('linux')) {
             $checks.Add({ [void] (Get-KgLinuxSigningCommand) })
+            if ($env:KEYSGATEWAY_BSDTAR) { $checks.Add({ [void] (Resolve-KgTool -Name $env:KEYSGATEWAY_BSDTAR -What 'bsdtar (KEYSGATEWAY_BSDTAR)') }) }
             if ($LinuxBuild -eq 'container') {
                 $checks.Add({ [void] (Resolve-KgTool -Name $(if ($env:KEYSGATEWAY_DOCKER) { [System.IO.Path]::GetFullPath($env:KEYSGATEWAY_DOCKER) } else { 'docker' }) -Optional) })
                 # Every docker command loads CLI plug-ins (docker build runs docker-buildx) from folders outside PATH.
@@ -260,7 +268,7 @@ try {
     $recheck = {
         param([string] $Step)
         if (-not $willSign) { return }
-        try { Assert-KgSigningInputs -Folders $buildFolders }
+        try { Assert-KgSigningInputs -Folders $buildFolders -TreeFolders $treeFolders }
         catch { throw "Before $Step`: $($_.Exception.Message)" }
     }
 
@@ -375,9 +383,11 @@ catch {
     if ($transcript) { Stop-Transcript | Out-Null }
     $env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
     $env:NUGET_PACKAGES = $savedNuGetPackages
+    if (Get-Command Stop-KgToolTreeCache -ErrorAction SilentlyContinue) { Stop-KgToolTreeCache }
     exit 1
 }
 if ($transcript) { Stop-Transcript | Out-Null }
+Stop-KgToolTreeCache
 $env:KEYSGATEWAY_SIGNING_BUILD = $savedSigningBuild
 $env:NUGET_PACKAGES = $savedNuGetPackages
 exit 0

@@ -8,8 +8,12 @@
       (KEYSGATEWAY_SIGN_LINUX_CMD) is refused the same way. A PATH folder that Everyone can write to, a missing PATH
       folder that any account could create and a relative PATH entry are refused. Which rights count (Get-KgBroadWriteAccess),
       with synthetic entries for Users on locked folders in the user's profile; programs behind junctions; the folders
-      below dotnet; the folders above the checkout and the check before signing; the Docker configuration and CLI
-      plug-in folders.
+      below dotnet and below the root of a Git for Windows or MSYS2 installation (a program in it loads libraries from
+      sibling folders); the cache of the tool trees found safe, which survives the module's re-import within a build
+      and not a change of the tree's root; the folders above the checkout (also a .globalconfig) and the check before
+      signing; every file and folder in the checkout and the artifacts folder (a file with an access entry for others,
+      a folder that passes such an entry on, an item of another owner); the Docker configuration and CLI plug-in
+      folders.
       Windows only (the folder rights are set with icacls on temporary folders that are deleted afterwards).
     - build.ps1 refuses KEYSGATEWAY_ALLOW_UNTAGGED_SIGNING together with -RequireSigning, and -VersionOverride in a
       build that signs, before it does anything. The manifest's SDK is resolved in the repository root.
@@ -217,6 +221,61 @@ try {
         $message = Get-Failure { Assert-KgTrustedTool -Path $dotnetExe2 -What 'dotnet' }
         Check 'tool tree: dotnet with a junction below it into a tree others can write to is refused' ($message -match [regex]::Escape($openTree)) $message
 
+        # --- Programs that load libraries from sibling folders: Git for Windows (cmd\git.exe runs mingw64\bin\git.exe,
+        # which loads mingw64\bin and usr\bin) and MSYS2 (usr\bin\bsdtar.exe; the runtime reads <root>\etc). The whole
+        # installation is checked.
+        $gitRoot = Join-Path $locked 'Git'
+        New-LockedFolder $gitRoot
+        New-Item -ItemType Directory -Path (Join-Path $gitRoot 'cmd'), (Join-Path $gitRoot 'mingw64' 'bin'), (Join-Path $gitRoot 'usr' 'bin'), (Join-Path $gitRoot 'etc') | Out-Null
+        $gitCmd = Join-Path $gitRoot 'cmd' 'git.exe'
+        Set-Content -LiteralPath $gitCmd -Value 'not a program'
+        Check 'sibling folders: the root of a Git installation is found for cmd\git.exe' ((Get-KgToolTreeRoot -Path $gitCmd) -eq $gitRoot)
+        Check 'sibling folders: and for mingw64\bin\git.exe' ((Get-KgToolTreeRoot -Path (Join-Path $gitRoot 'mingw64' 'bin' 'git.exe')) -eq $gitRoot)
+        Check 'sibling folders: a program in the system folder has no tree' ($null -eq (Get-KgToolTreeRoot -Path (Join-Path ([Environment]::SystemDirectory) 'tar.exe')))
+        # (Refused first: a tree found safe is not walked again while its root is unchanged, see the cache below.)
+        Grant (Join-Path $gitRoot 'mingw64' 'bin') '(OI)(CI)(WD,AD)'
+        $message = Get-Failure { Assert-KgTrustedTool -Path $gitCmd -What 'git' }
+        Check 'sibling folders: cmd\git.exe is refused when others can write to mingw64\bin' ($message -match 'Users' -and
+            $message -match [regex]::Escape((Join-Path $gitRoot 'mingw64' 'bin'))) $message
+        & icacls (Join-Path $gitRoot 'mingw64' 'bin') /remove:g $users /Q | Out-Null
+        $message = Get-Failure { Assert-KgTrustedTool -Path $gitCmd -What 'git' }
+        Check 'sibling folders: a locked Git installation passes' ($message -eq '') $message
+        $msysRoot = Join-Path $locked 'msys64'
+        New-LockedFolder $msysRoot
+        New-Item -ItemType Directory -Path (Join-Path $msysRoot 'usr' 'bin'), (Join-Path $msysRoot 'etc') | Out-Null
+        Set-Content -LiteralPath (Join-Path $msysRoot 'usr' 'bin' 'msys-2.0.dll') -Value 'not a library'
+        $bsdtar = Join-Path $msysRoot 'usr' 'bin' 'bsdtar.exe'
+        Set-Content -LiteralPath $bsdtar -Value 'not a program'
+        Check 'sibling folders: the root of an MSYS2 installation is found for usr\bin\bsdtar.exe' ((Get-KgToolTreeRoot -Path $bsdtar) -eq $msysRoot)
+        Grant (Join-Path $msysRoot 'etc') '(OI)(CI)M'
+        $message = Get-Failure { Assert-KgTrustedTool -Path $bsdtar -What 'bsdtar' }
+        Check 'sibling folders: MSYS2''s bsdtar is refused when others can change its etc folder' ($message -match [regex]::Escape((Join-Path $msysRoot 'etc'))) $message
+
+        # --- The cache of the tool trees found safe: kept across the module's re-import with -Force (as sign.ps1 and the
+        # packagers do) within a build, dropped at its end, and not used once the tree's root has changed.
+        $cachedRoot = Join-Path $locked 'dotnet-cached'
+        New-LockedFolder $cachedRoot
+        New-Item -ItemType Directory -Path (Join-Path $cachedRoot 'host' 'fxr') | Out-Null
+        $cachedExe = Join-Path $cachedRoot 'dotnet.exe'
+        Set-Content -LiteralPath $cachedExe -Value 'not a program'
+        $cachedFinal = Get-KgFinalPath $cachedRoot
+        Start-KgToolTreeCache
+        try {
+            Check 'tool tree cache: a locked dotnet passes' ((Get-Failure { Assert-KgTrustedTool -Path $cachedExe -What 'dotnet' }) -eq '')
+            Check 'tool tree cache: the tree is recorded' ((Get-KgToolTreeCache).ContainsKey($cachedFinal))
+            Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1') -Force
+            Check 'tool tree cache: it survives the module''s re-import with -Force' ((Get-KgToolTreeCache).ContainsKey($cachedFinal))
+            # A folder added to the tree changes its root: the cached result is not used.
+            $added = Join-Path $cachedRoot 'added'
+            New-Item -ItemType Directory -Path $added | Out-Null
+            Grant $added '(OI)(CI)M'
+            $message = Get-Failure { Assert-KgTrustedTool -Path $cachedExe -What 'dotnet' }
+            Check 'tool tree cache: a folder added to the tree afterwards is found' ($message -match [regex]::Escape($added)) $message
+            Check 'tool tree cache: a refused tree is not recorded' (-not (Get-KgToolTreeCache).ContainsKey($cachedFinal))
+        }
+        finally { Stop-KgToolTreeCache }
+        Check 'tool tree cache: the end of the build drops it' (-not (Get-KgToolTreeCache).ContainsKey($cachedFinal))
+
         # --- The checkout and the artifacts folder of a signing build.
         $checkout = Join-Path $locked 'checkout'
         New-LockedFolder $checkout
@@ -258,16 +317,59 @@ try {
         $plantArtifacts = Join-Path $plantCheckout 'artifacts'
         $message = Get-Failure { Assert-KgSigningInputs -Folders @($plantCheckout, $plantArtifacts) -RepoRoot $plantCheckout }
         Check 'signing inputs: a locked checkout without build files above it passes' ($message -eq '') $message
-        foreach ($name in 'Directory.Build.targets', 'NuGet.Config') {
+        foreach ($name in 'Directory.Build.targets', 'NuGet.Config', '.globalconfig') {
             $planted = Join-Path $plantParent $name
             Set-Content -LiteralPath $planted -Value '<Project />'
             $message = Get-Failure { Assert-KgSigningInputs -Folders @($plantCheckout, $plantArtifacts) -RepoRoot $plantCheckout }
             Check "signing inputs: a $name planted above the checkout is refused" ($message -match [regex]::Escape($planted)) $message
             Remove-Item -LiteralPath $planted
         }
+        # Everything in the checkout and the artifacts folder: an item that another account owns, or that has an access
+        # entry for one, could be changed after the folders were locked (it keeps its owner and explicit entries).
+        $treeCheckout = Join-Path $locked 'tree-checkout'
+        New-LockedFolder $treeCheckout
+        $treeArtifacts = Join-Path $treeCheckout 'artifacts'
+        New-Item -ItemType Directory -Path (Join-Path $treeCheckout '.git' 'hooks'), (Join-Path $treeArtifacts 'stage' 'win-x64') -Force | Out-Null
+        $gitConfig = Join-Path $treeCheckout '.git' 'config'
+        $stagedDll = Join-Path $treeArtifacts 'stage' 'win-x64' 'KeysGateway.Server.dll'
+        Set-Content -LiteralPath $gitConfig -Value '[core]'
+        Set-Content -LiteralPath $stagedDll -Value 'not a library'
+        $treeCheck = { Assert-KgSigningInputs -Folders @($treeCheckout, $treeArtifacts) -TreeFolders @($treeCheckout, $treeArtifacts) -RepoRoot $treeCheckout }
+        $message = Get-Failure $treeCheck
+        Check 'build trees: a locked checkout whose items are all the build account''s passes' ($message -eq '') $message
+        Grant $gitConfig '(W)'
+        $message = Get-Failure $treeCheck
+        Check 'build trees: a .git\config with an access entry that lets others write to it is refused' ($message -match [regex]::Escape($gitConfig) -and
+            $message -match 'Users' -and $message -match 'the files and folders in it') $message
+        Check 'build trees: the artifacts folder inside the checkout is walked once' (@($message -split "`n" | Where-Object { $_ -match 'the files and folders in it' }).Count -eq 1) $message
+        & icacls $gitConfig /remove:g $users /Q | Out-Null
+        Check 'build trees: with the entry removed it passes again' ((Get-Failure $treeCheck) -eq '')
+        Grant (Join-Path $treeArtifacts 'stage') '(OI)(CI)M'
+        $message = Get-Failure { Assert-KgSafeBuildFolders -Folders @($treeArtifacts) -TreeFolders @($treeArtifacts) }
+        Check 'build trees: a staged file that inherits write access for others from artifacts\stage is refused' ($message -match 'Users' -and
+            $message -match [regex]::Escape((Join-Path $treeArtifacts 'stage'))) $message
+        & icacls (Join-Path $treeArtifacts 'stage') /remove:g $users /T /Q | Out-Null
+        Check 'build trees: with the entries removed it passes again' ((Get-Failure $treeCheck) -eq '')
+        # Another owner. The checks name an owner outside SYSTEM, Administrators, TrustedInstaller and the build account
+        # (checked on a security descriptor here; a real item of another owner needs an elevated test, below).
+        $foreign = [System.Security.AccessControl.FileSecurity]::new()
+        $foreign.SetSecurityDescriptorSddlForm("O:BUD:(A;;FA;;;SY)(A;;FA;;;BA)")
+        $problems = & (Get-Module KgBuild) { param($Security) @(Get-KgSecurityProblems -Security $Security -Mask 0x2 -Trusted (Get-KgTrustedSids) -Where 'X') } $foreign
+        Check 'build trees: an item owned by another account is reported with its owner' (@($problems | Where-Object { $_ -match '^owner BUILTIN\\Users of X$' }).Count -eq 1) ($problems -join '; ')
+        $elevated = ([System.Security.Principal.WindowsPrincipal] [System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($elevated) {
+            $hook = Join-Path $treeCheckout '.git' 'hooks' 'pre-commit'
+            Set-Content -LiteralPath $hook -Value '#!/bin/sh'
+            & icacls $hook /setowner $users /Q | Out-Null
+            $message = Get-Failure $treeCheck
+            Check 'build trees: a file owned by another account (.git\hooks\pre-commit) is refused' ($message -match "owner BUILTIN\\Users of $([regex]::Escape($hook))") $message
+            Remove-Item -LiteralPath $hook -Force
+        }
+        else { Write-Host '  skip a real item of another owner (needs an elevated console)' }
+
         Check 'build.ps1 checks the signing inputs again before each signing step' (
             @(Select-String -LiteralPath $buildScript -Pattern '& \$recheck ').Count -eq 4 -and
-            @(Select-String -LiteralPath $buildScript -Pattern 'Assert-KgSigningInputs -Folders \$buildFolders').Count -eq 2)
+            @(Select-String -LiteralPath $buildScript -Pattern 'Assert-KgSigningInputs -Folders \$buildFolders -TreeFolders \$treeFolders').Count -eq 2)
 
         # --- Docker CLI plug-in folders (synthetic locations): <config>\cli-plugins, <ProgramData>\Docker\cli-plugins,
         # <ProgramFiles>\Docker\cli-plugins and the folders of cliPluginsExtraDirs in <config>\config.json.

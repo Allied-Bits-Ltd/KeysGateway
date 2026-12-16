@@ -6,9 +6,10 @@
     Builds a small stage, then a .deb and an .rpm of it the way pack.sh lays them out (tar entries written with .NET's
     TarWriter, compressed and wrapped with bsdtar; the rpm lead and headers written here), and checks that the
     unchanged packages pass and that each kind of change a builder could make is refused: a changed or added file, a
-    changed mode, owner or set-user-ID bit, a link, a changed maintainer script or scriptlet, an extra rpm trigger
-    script, and an rpm header that does not describe its payload. Needs bsdtar (tar.exe on Windows, libarchive-tools
-    elsewhere). The real packages are checked by every -Packages linux build.
+    changed mode, owner or set-user-ID bit, a link, a changed maintainer script or scriptlet, an owner other than root
+    in the .deb's control archive, an extra rpm trigger script, and an rpm header that does not describe its payload.
+    Needs bsdtar (tar.exe on Windows, libarchive-tools elsewhere, or the one KEYSGATEWAY_BSDTAR names). The real
+    packages are checked by every -Packages linux build.
 #>
 [CmdletBinding()]
 param()
@@ -98,7 +99,7 @@ function Write-Ar([string] $Path, $Members) {
     finally { $out.Dispose() }
 }
 
-function New-Deb([string] $Path, $Entries, [hashtable] $ControlOverride = @{}, [scriptblock] $Members) {
+function New-Deb([string] $Path, $Entries, [hashtable] $ControlOverride = @{}, [scriptblock] $Members, [scriptblock] $ControlChange) {
     $dir = Join-Path $work ('deb-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $dir | Out-Null
     $control = [System.IO.File]::ReadAllText((Join-Path $packRoot 'deb' 'control.in')).Replace('@VERSION@', "$version-1").Replace('@ARCH@', 'amd64').
@@ -111,6 +112,7 @@ function New-Deb([string] $Path, $Entries, [hashtable] $ControlOverride = @{}, [
         $data = if ($ControlOverride.ContainsKey($s)) { [System.Text.Encoding]::UTF8.GetBytes($ControlOverride[$s]) } else { [System.IO.File]::ReadAllBytes((Join-Path $packRoot 'deb' $s)) }
         $controlEntries.Add([pscustomobject]@{ Path = $s; Type = 'File'; Mode = 0x1ED; Uid = 0; Data = $data; Target = $null })
     }
+    if ($ControlChange) { & $ControlChange $controlEntries }
     Write-Tar (Join-Path $dir 'control.tar') $controlEntries './'
     Write-Tar (Join-Path $dir 'data.tar') $Entries './'
     foreach ($name in 'control', 'data') {
@@ -291,6 +293,22 @@ try {
     $result = Test-Package $path
     Check 'deb: a changed maintainer script is refused' ($result -match 'maintainer script postinst differs') $result
 
+    # The owners in control.tar, as in data.tar: uid and gid 0 and the names root/root (dpkg may keep them for the
+    # maintainer scripts it installs, and a prerm owned by the service account could be rewritten before root runs it).
+    $controlCases = [ordered]@{
+        'a maintainer script of another owner' = @('prerm', { param($c) ($c | Where-Object Path -eq 'prerm').Uid = 1000 })
+        'a maintainer script with uid 0 named after the service account' = @('prerm', { param($c) $c | Where-Object Path -eq 'prerm' | Add-Member -NotePropertyName UserName -NotePropertyValue 'keysgateway' })
+        'a maintainer script with gid 0 named after the service group' = @('postinst', { param($c) $c | Where-Object Path -eq 'postinst' | Add-Member -NotePropertyName GroupName -NotePropertyValue 'keysgateway' })
+        'the control file of another owner' = @('control', { param($c) ($c | Where-Object Path -eq 'control').Uid = 1000 })
+        'the control archive''s root directory of another owner' = @('./', { param($c) ($c | Where-Object Path -eq '').Uid = 1000 })
+    }
+    foreach ($case in $controlCases.Keys) {
+        $path = Join-Path $work ('control-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '_amd64.deb')
+        New-Deb $path $good -ControlChange $controlCases[$case][1]
+        $result = Test-Package $path
+        Check "deb: $case is refused" ($result -match "control entry $([regex]::Escape($controlCases[$case][0])) is owned by [^;]*not root:root") $result
+    }
+
     $goodRpm = Get-PackageEntries $stage $messages
     $rpm = Join-Path $work 'keysgateway-1.2.3-1.x86_64.rpm'
     New-Rpm $rpm $goodRpm
@@ -354,6 +372,26 @@ try {
     Check 'a tar that is not bsdtar is refused as such' ($message -match 'not bsdtar') $message
     Check 'the refusal says where to get bsdtar with xz support' ($message -match 'MSYS2' -and $message -match 'libarchive-tools') $message
     Check 'bsdtar with liblzma is accepted' ((Get-KgBsdTar -Candidates @($fakes['old'], $tar)) -eq $tar)
+
+    # KEYSGATEWAY_BSDTAR names bsdtar by its full path (so that a folder such as MSYS2's usr\bin, with gpg, ssh and scp
+    # in it, need not be on PATH); then no other bsdtar is tried.
+    $savedBsdTar = $env:KEYSGATEWAY_BSDTAR
+    try {
+        $env:KEYSGATEWAY_BSDTAR = $tar
+        Check 'KEYSGATEWAY_BSDTAR: the named bsdtar is used' ((Get-KgBsdTar) -eq $tar)
+        $env:KEYSGATEWAY_BSDTAR = $fakes['old']
+        $message = try { Get-KgBsdTar | Out-Null; '' } catch { $_.Exception.Message }
+        Check 'KEYSGATEWAY_BSDTAR: a named bsdtar without xz support is refused, not replaced by another' ($message -match 'without xz support' -and
+            $message -match [regex]::Escape($fakes['old']) -and $message -notmatch [regex]::Escape($tar)) $message
+        $env:KEYSGATEWAY_BSDTAR = Join-Path $fakeDir 'missing-bsdtar'
+        $message = try { Get-KgBsdTar | Out-Null; '' } catch { $_.Exception.Message }
+        Check 'KEYSGATEWAY_BSDTAR: a missing file is an error' ($message -match 'KEYSGATEWAY_BSDTAR names' -and $message -match 'does not exist') $message
+        $env:KEYSGATEWAY_BSDTAR = 'bsdtar'
+        $message = try { Get-KgBsdTar | Out-Null; '' } catch { $_.Exception.Message }
+        Check 'KEYSGATEWAY_BSDTAR: a name without a path is refused' ($message -match 'full path') $message
+        Check 'the refusal recommends KEYSGATEWAY_BSDTAR' ($(try { Get-KgBsdTar -Candidates @($fakes['old']) | Out-Null; '' } catch { $_.Exception.Message }) -match 'KEYSGATEWAY_BSDTAR')
+    }
+    finally { $env:KEYSGATEWAY_BSDTAR = $savedBsdTar }
 }
 finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

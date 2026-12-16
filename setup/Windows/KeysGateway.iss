@@ -363,6 +363,23 @@ begin
   end;
 end;
 
+{ The translated texts of every helper message with this Id, each followed by a line break, or '' }
+function HelperMessageTexts(const Id: String): String;
+var
+  I: Integer;
+  Line: String;
+begin
+  Result := '';
+  for I := 0 to GetArrayLength(HelperMessages) - 1 do
+  begin
+    Line := HelperMessages[I];
+    if (Length(Line) > 0) and (Ord(Line[1]) = $FEFF) then
+      Delete(Line, 1, 1);
+    if (Line = Id) or (Copy(Line, 1, Length(Id) + 1) = Id + '|') then
+      Result := Result + HelperText(Line) + #13#10;
+  end;
+end;
+
 function HelperSummary: String;
 var
   I: Integer;
@@ -1252,7 +1269,14 @@ begin
     if not Purge and not UninstallSilent then
       Purge := MsgBox(Msg('WinUninstallPurgeQuestion', [ConfigDir, LogDir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     if Purge and (Helper <> '') then
-      RunHelper(Helper, 'Purge', ' -DataDir ' + Q(UninstallDataDir))
+    begin
+      RunHelper(Helper, 'Purge', ' -DataDir ' + Q(UninstallDataDir));
+      // A folder that was kept (a process of the service account could not be ended, or the folder holds a link) or
+      // a failure: the user has to delete the folders. A silent uninstallation has only its log (RunHelper wrote it).
+      Text := HelperMessageTexts('PurgeBusy') + HelperMessageTexts('PurgeRefused') + HelperMessageTexts('Failed');
+      if (Text <> '') and not UninstallSilent then
+        MsgBox(Trim(Text), mbError, MB_OK);
+    end
     else
       Log('The configuration and the logs are kept.');
   end

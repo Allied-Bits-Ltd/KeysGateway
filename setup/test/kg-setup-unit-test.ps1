@@ -388,6 +388,11 @@ try {
     $child = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\ping.exe') -ArgumentList '-n', '60', '127.0.0.1' -WindowStyle Hidden -PassThru
     $listChild = { param([string] $AccountSid) if ($AccountSid -eq $selfSid -and (Get-Process -Id $child.Id -ErrorAction SilentlyContinue)) { $child.Id } }
     Check 'processes of an account: the test process is listed' (@(Get-KgAccountProcessIds $selfSid) -contains $child.Id)
+    # An ID listed for the account whose process, opened, does not run as it (as after the listed process ended and
+    # its ID was reused): the account's processes are listed again while the handle is open, and it is not ended.
+    $otherSid = Get-KgServiceSidFor 'KgNoSuchService'
+    $ended = Stop-KgAccountProcesses $otherSid -Rounds 2 -List { param([string] $AccountSid) $child.Id }
+    Check 'processes of an account: a listed ID whose process runs as another account is not ended' ((-not $ended) -and -not $child.HasExited) "returned $ended"
     $ended = Stop-KgAccountProcesses $selfSid -List $listChild
     Check 'processes of an account: they are ended' ($ended -and $child.WaitForExit(5000)) "returned $ended"
     $ended = Stop-KgAccountProcesses $selfSid -Rounds 2 -List { param([string] $AccountSid) 4 }

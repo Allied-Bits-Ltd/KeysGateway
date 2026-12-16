@@ -16,9 +16,12 @@ build them.
 - For `-Packages linux`: bsdtar (libarchive) with xz support, to check the packages the builder returns (both packages
   are compressed with xz). On Windows that is `tar.exe` of current Windows 11 versions. Older Windows versions ship
   bsdtar 3.5.2 without xz support (`tar --version` does not list `liblzma`), and the build then stops with a message
-  that says so. There, install a bsdtar with xz support, for example from MSYS2 (`pacman -S libarchive`), and put its
-  folder on `PATH` (for a signing build, a folder that only administrators can change). Elsewhere: `libarchive-tools`
-  (Debian, Ubuntu) or `bsdtar` (Fedora, RHEL).
+  that says so. There, install a bsdtar with xz support, for example from MSYS2 (`pacman -S libarchive`), and name it
+  with the environment variable `KEYSGATEWAY_BSDTAR` (its full path, such as `C:\msys64\usr\bin\bsdtar.exe`; then no
+  other bsdtar is tried). Do not put MSYS2's `usr\bin` on `PATH`: it also holds `gpg`, `ssh`, `scp` and `tar`, which
+  the signing commands and the build would then find first. For a signing build, the MSYS2 installation must be one
+  that only administrators can change (the whole installation is checked). Elsewhere: `libarchive-tools` (Debian,
+  Ubuntu) or `bsdtar` (Fedora, RHEL), found on `PATH`, or named with `KEYSGATEWAY_BSDTAR`.
 
 ## Running the build
 
@@ -99,8 +102,11 @@ token pepper `config\secrets\token-pepper` and the configuration (never overwrit
 configuration and starts the service only when it is valid. Each step is logged to
 `C:\ProgramData\KeysGateway\logs\setup.log`, which the helper opens once (after checking that it is not a link and
 belongs to an administrator) and holds open, so it is never reopened by path. Removing the configuration and logs
-(`/PURGECONFIG`) first ends every process that still runs as the service account `NT SERVICE\KeysGateway`, so that only
-administrators can change the folders while they are deleted (if one cannot be ended, nothing is deleted), and deletes
+(`/PURGECONFIG`) first ends every process that still runs as the service account `NT SERVICE\KeysGateway` (each
+through a handle opened before the process's account is checked again, so that a process ID reused in the meantime
+never ends another process), so that only
+administrators can change the folders while they are deleted (if one cannot be ended, nothing is deleted, and the
+uninstaller shows which folders it kept; a silent one writes it to its log), and deletes
 links inside them as links, never what they point to. The configuration it writes sends the service's log to
 `...\logs\keysgateway.log` (`Logging:File`) and its warnings to the Event Log source `KeysGateway` (`Logging:EventLog`);
 both are described in [configuration.md](../docs/guide/configuration.md#loggingfile). An upgrade or repair (same `AppId` installed) skips the configuration
@@ -312,7 +318,9 @@ into a `.tar.gz` and unpacked on a builder, where `pack/pack.sh` makes both pack
 signed: before signing, `setup/Linux/PayloadCheck.psm1` reads every returned package on the build machine (bsdtar and
 .NET) and compares it with SHA-256 hashes computed from the local stage, `pack/` and the installer messages before the
 bundle was sent: exactly the expected files with the same contents, owned by root, with the modes `pack.sh` sets and no
-links or set-user-ID bits; the `.deb`'s members (exactly `debian-binary`, `control.tar.*` and `data.tar.*`, in this
+links or set-user-ID bits; the entries of the `.deb`'s control archive owned by root as well (uid and gid 0 and the
+names `root`), because dpkg may keep those owners for the maintainer scripts it installs; the `.deb`'s members
+(exactly `debian-binary`, `control.tar.*` and `data.tar.*`, in this
 order, read by the check itself, because dpkg uses the first member of a name and bsdtar the last), its maintainer
 scripts byte for byte and its control file; the `.rpm` scriptlets (from `pack/rpm/keysgateway.spec`), its header tags
 (only an allowed set: no other scripts, triggers, relocation, file capabilities or package relations; a builder with
@@ -386,9 +394,16 @@ replace `sign_pe.cmd` or `ISCC.exe`. Before a signed build, on the machine that 
   the folder's rights with `icacls <dir>\* /reset /T /C`.
   Prefer `C:\Program Files` for build tools, which ordinary users cannot change. The build looks for Inno Setup only
   in the registered installation and in Program Files, never in a folder such as `C:\Libs` that any user could create.
+- `icacls /inheritance:r` and `/reset /T` do not change owners: a file or folder that another account created in the
+  checkout or the artifacts folder while they were open (for example `artifacts\stage`, or a changed `.git\config`,
+  which can make `git status` run a program through `core.fsmonitor`) still belongs to that account, which can change
+  it at any time. The build refuses such items and names them. Delete them (and the artifacts folder) and let the build
+  create them again, or take ownership from an elevated prompt with `takeown /F <dir> /R /D Y` followed by
+  `icacls <dir> /setowner "<release user>" /T /C`, or sign from a fresh clone in a newly created, locked folder.
 - Put the checkout and the artifacts folder below folders in which other accounts cannot create files, up to the drive
   root. MSBuild reads `Directory.Build.props`, `Directory.Build.targets` and `Directory.Build.rsp`, NuGet every
-  `NuGet.Config`, and `dotnet` `global.json` from the folders above a project. `C:\ProgramData` lets Users create files,
+  `NuGet.Config`, the compiler every `.globalconfig`, and `dotnet` `global.json` from the folders above a project.
+  `C:\ProgramData` lets Users create files,
   and on a data drive such as `D:\` Authenticated Users may create files in the root itself. A folder in your profile,
   or one you locked as above directly under `C:\`, is fine.
 - Use only `nuget.org` for packages. The repository's `nuget.config` clears every other source (machine and user
@@ -424,16 +439,24 @@ configured and `-SkipSigning` is not given); it lists every problem and stops be
   account either. With Linux packages built in a container, the Docker configuration folder, its `config.json` and the
   Docker CLI plug-in folders listed above are checked the same way as `PATH` folders. So are the checkout, the
   artifacts folder (`-ArtifactsDir`, by default `artifacts` in the checkout) and the NuGet packages folder: another
-  account that could write to them could replace a staged file before it is signed. No file that MSBuild, NuGet or
-  `dotnet` read (`Directory.Build.*`, `Directory.Packages.props`, `Directory.Solution.*`, `nuget.config`,
-  `global.json`) may be in a folder above the checkout.
+  account that could write to them could replace a staged file before it is signed. In the checkout and the artifacts
+  folder every file and folder is checked as well: each must belong to SYSTEM, Administrators, TrustedInstaller or the
+  current user, and no access entry on it (its own or an inherited one) may give another account a right that changes
+  it. No file that MSBuild, NuGet, the compiler or `dotnet` read (`Directory.Build.*`, `Directory.Packages.props`,
+  `Directory.Solution.*`, `nuget.config`, `global.json`, `.globalconfig`) may be in a folder above the checkout.
 - Which rights count depends on how the build uses the item:
   - on a program: write, append, delete, change permissions and take ownership;
   - on a searched folder (a `PATH` or plug-in folder, the checkout, the artifacts folder, or the nearest existing
     folder of a missing one): also create files or folders and delete children;
   - on the folder that holds a program: the same as on a searched folder. A program loads libraries from its own
     folder and its subfolders (a `<program>.local` folder redirects them). `dotnet` loads `host\fxr`, the SDK and the
-    runtime from the folders below its own, so every folder below the `dotnet` folder is checked as well;
+    runtime from the folders below its own, so every folder below the `dotnet` folder is checked as well. A program
+    from a Git for Windows or MSYS2 installation (its folder, or one or two folders above it, holds
+    `usr\bin\msys-2.0.dll` or a `mingw64`, `mingw32`, `clangarm64`, `clang64` or `ucrt64` folder) loads libraries
+    from sibling folders (`Git\cmd\git.exe` runs `Git\mingw64\bin\git.exe`, which loads `mingw64\bin` and `usr\bin`)
+    and the MSYS runtime reads `<root>\etc`, so every folder below the installation's root is checked. A tree found
+    safe is not walked again in the same build (also not after `sign.ps1` and the packagers import the build module
+    again) while its root folder is unchanged; a new build walks it again;
   - on the folders above a program: delete children, delete, change permissions and take ownership. A program reads
     nothing from these folders, so creating files or folders there (as Windows lets Users do below some drive roots)
     changes nothing it runs. This keeps tools in folders such as `C:\Libs\Inno Setup 6`, locked below an open
@@ -447,8 +470,9 @@ configured and `-SkipSigning` is not given); it lists every problem and stops be
   checked and run by those paths, also by `setup/sign.ps1` and the packagers. `setup/sign.ps1` and the Linux packager
   check their signing command and `PATH` themselves as well.
 - Right before each signing step (the Windows binaries of each runtime, the Windows installers, the Linux packages,
-  `SHA256SUMS`) the build checks the checkout, the artifacts folder, the NuGet packages folder and the folders above
-  the checkout again, so that a file added there while the build ran is found before anything is signed.
+  `SHA256SUMS`) the build checks the checkout and the artifacts folder (with every file and folder in them), the NuGet
+  packages folder and the folders above the checkout again, so that a file added or changed there while the build ran
+  is found before anything is signed.
 - The checkout: every `bin` and `obj` folder under `src/` and `tests/` is deleted first (MSBuild imports
   `obj/*.props` and `obj/*.targets`). Then the build refuses a checkout with changed or untracked files; with files
   marked skip-worktree or assume-unchanged (`git ls-files -v` shows them with `S` or a lower-case letter), whose local
@@ -523,10 +547,15 @@ program's folder pass; create files or folders in the program's folder, delete c
 on an ancestor, write or append on the program, create folders in a searched folder are refused); links (a program
 behind a junction into a tree that others can write to, or behind a junction that others can replace, is refused; one
 into a locked tree passes); a `dotnet` folder (a subfolder that others can write to, or a junction below it into such
-a tree, is refused); the checkout (a locked checkout below a folder in which others can create files is refused, one
-below a folder in which they can only create folders passes, and a `Directory.Build.targets` or `NuGet.Config` placed
-above it after the first check is found by the check before signing, which `build.ps1` makes before each signing
-step); the Docker configuration (a `config.json` or a configuration folder that others can change, or a missing
+a tree, is refused); a Git for Windows and an MSYS2 installation (`cmd\git.exe` is refused when others can write to
+`mingw64\bin`, MSYS2's `bsdtar.exe` when they can change its `etc`); the cache of the tool trees (kept across the
+module's re-import within a build, dropped at its end, not used once a folder was added to the tree); the checkout (a
+locked checkout below a folder in which others can create files is refused, one below a folder in which they can only
+create folders passes, and a `Directory.Build.targets`, `NuGet.Config` or `.globalconfig` placed above it after the
+first check is found by the check before signing, which `build.ps1` makes before each signing step); the items in the
+checkout and the artifacts folder (a `.git\config` with an access entry for Users and a staged file that inherits one
+from `artifacts\stage` are refused, an owner outside the trusted accounts is reported, and, run elevated, a file in
+`.git\hooks` owned by Users is refused); the Docker configuration (a `config.json` or a configuration folder that others can change, or a missing
 configuration folder that they can create, is refused) and the Docker CLI plug-in folders (the list, a missing one
 under a locked folder passes, a missing one that others can create or an existing one that others can write to is
 refused) (Windows; the rights are set with `icacls` and the folders are deleted afterwards). Also, with a small MSBuild
@@ -544,10 +573,11 @@ pwsh setup/test/linux-payload-test.ps1
 
 Tests the package check (`setup/Linux/PayloadCheck.psm1`) without a Linux builder: synthetic `.deb` and `.rpm`
 packages laid out like `pack.sh`'s must pass, and each change a builder could make (a changed, added or missing file, a
-mode, owner (in a `.deb`, the numeric owner and the owner names must both be root), set-user-ID bit or link, a changed maintainer script or scriptlet, a duplicate, missing, extra or reordered `.deb` member, an extra rpm script
+mode, owner (in a `.deb`, the numeric owner and the owner names must both be root, in the data and in the control archive), set-user-ID bit or link, a changed maintainer script or scriptlet, a duplicate, missing, extra or reordered `.deb` member, an extra rpm script
 or program (`%pretrans`, `%posttrans`), another rpm header tag, a header tag that appears twice, scriptlet flags, an
-rpm header that does not describe its payload) must be refused; and a bsdtar without xz support is refused with a
-message that says what is missing. Needs bsdtar; CI runs it in the packaging-scripts job.
+rpm header that does not describe its payload) must be refused; a bsdtar without xz support is refused with a
+message that says what is missing; and `KEYSGATEWAY_BSDTAR` is used when set (a missing file, a name without a path
+or a bsdtar without xz support is refused, and no other is tried). Needs bsdtar; CI runs it in the packaging-scripts job.
 
 ```powershell
 pwsh setup/test/xcopy-test.ps1 [-DockerContext <name>] [-SkipUpgrade]

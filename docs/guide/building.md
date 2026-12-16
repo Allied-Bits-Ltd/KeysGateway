@@ -86,8 +86,11 @@ given) checks the machine and the checkout first and stops before building anyth
 
 - No other local account (anyone but SYSTEM, Administrators, TrustedInstaller and the release user) can write to a
   folder on `PATH` (the signing command calls `signtool` by name), or change the signing commands or the programs the
-  build runs (`dotnet`, `git`, `docker`, `ssh`, `scp`, `pwsh`, bsdtar, Inno Setup); the build runs those programs by
+  build runs (`dotnet`, `git`, `docker`, `ssh`, `scp`, `pwsh`, bsdtar, Inno Setup, and the whole folder of `dotnet` and
+  of a Git for Windows or MSYS2 installation they come from); the build runs those programs by
   their full paths.
+- Every file and folder in the checkout and the artifacts folder belongs to SYSTEM, Administrators, TrustedInstaller or
+  the release user and gives nobody else write access (checked again before each signing step).
 - The checkout is clean, holds no ignored files that the build could read (the `bin` and `obj` folders under `src/`
   and `tests/` are deleted first), HEAD carries the tag `v<version>`, and the tag `v<version>` on the remote `origin`
   points at HEAD too. `-SkipPublish` is refused.

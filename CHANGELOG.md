@@ -248,6 +248,18 @@ Fixes from the security review before the first release.
   ever deleted, and copies of purged and destroyed keys stayed in them.
 - Linux packaging on Windows names a `tar.exe` without xz support and says where to get one; the rpm check refuses a
   header tag that appears twice.
+- Signing builds check every file and folder in the checkout and the artifacts folder, not only the folders
+  themselves: each must belong to SYSTEM, Administrators, TrustedInstaller or the build account and give no other
+  account write access, before the build and again before each signing step. A program from a Git for Windows or MSYS2
+  installation (git, ssh, bsdtar) gets its whole installation checked, as `dotnet` does, and a `.globalconfig` in a
+  folder above the checkout is refused. A checked tool folder is not walked again within one build (it was walked
+  again after each re-import of the build module), unless its root changes.
+- The `.deb` check requires the entries of the control archive (the maintainer scripts) to be owned by root, as those
+  of the data archive. `KEYSGATEWAY_BSDTAR` names the bsdtar that checks the Linux packages, so that MSYS2's `usr\bin`
+  (with its gpg, ssh and scp) need not be on `PATH`.
+- Windows uninstaller: a process of the service account is ended through a handle opened before its account is checked
+  again, so a reused process ID never ends another process; a configuration or log folder that purging keeps (a
+  process could not be ended, or a link) is now shown in a message, not only written to the log.
 - Windows uninstaller: runs the installed helper instead of a copy in the temporary folder, and purging the
   configuration and logs never follows a folder replaced by a link while it is deleted.
 - The user guide and the XCOPY README now set protected permissions on the Windows configuration, data and package

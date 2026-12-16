@@ -1167,7 +1167,9 @@ function Invoke-KgRemove {
 }
 
 # Lists the processes of one account: WTSEnumerateProcesses returns the user of every process as the system recorded
-# it, so no process or token has to be opened (a process can deny that to administrators).
+# it, so no process or token has to be opened (a process can deny that to administrators). A process is ended through
+# a handle opened before it is listed again: while the handle is open its ID cannot be given to another process, so
+# the second listing says whether the opened process runs as the account.
 $script:ProcessListSource = @"
 using System;
 using System.Collections.Generic;
@@ -1184,6 +1186,42 @@ public static class KgSetupProcesses
     private static extern bool WTSEnumerateProcesses(IntPtr server, int reserved, int version, out IntPtr info, out int count);
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr memory);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(int access, bool inherit, int processId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr process, int exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int WaitForSingleObject(IntPtr handle, int milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private const int ProcessTerminate = 0x0001;
+    private const int ProcessQueryLimitedInformation = 0x1000;
+    private const int Synchronize = 0x00100000;
+    private const int ErrorInvalidParameter = 87;
+
+    // A handle to the process with this ID that can end it, or IntPtr.Zero when no process has the ID (any more).
+    // Throws when the process exists but cannot be opened.
+    public static IntPtr Open(int processId)
+    {
+        IntPtr handle = OpenProcess(ProcessTerminate | ProcessQueryLimitedInformation | Synchronize, false, processId);
+        if (handle != IntPtr.Zero) return handle;
+        int error = Marshal.GetLastWin32Error();
+        if (error == ErrorInvalidParameter) return IntPtr.Zero;
+        throw new Win32Exception(error);
+    }
+
+    // Ends the process of the handle and waits up to Milliseconds for it; true when it has ended.
+    public static bool Terminate(IntPtr handle, int milliseconds)
+    {
+        if (!TerminateProcess(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return WaitForSingleObject(handle, milliseconds) == 0;
+    }
+
+    public static void Close(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero) CloseHandle(handle);
+    }
 
     public static int[] GetProcessIds(string sid)
     {
@@ -1216,22 +1254,32 @@ function Get-KgAccountProcessIds([string] $Sid) {
 function Stop-KgAccountProcesses {
     <# Ends every process that runs as Sid, and lists them again until none is left (a process can start another while
        the others are ended), at most Rounds times. Returns $true when none is left. List (tests only) replaces
-       Get-KgAccountProcessIds. #>
+       Get-KgAccountProcessIds for finding the processes. Each process is opened first and ended through that handle,
+       and only when the account's processes, listed again while the handle is open (Get-KgAccountProcessIds), still
+       include its ID: the handle keeps the ID from being given to another process, so a process that ended after the
+       first listing and whose ID was reused is never ended. #>
     param([string] $Sid, [int] $Rounds = 20, [scriptblock] $List)
     if (-not $List) { $List = { param([string] $AccountSid) Get-KgAccountProcessIds $AccountSid } }
     # Administrators may end any process with the debug privilege, also one that denies them access.
     try { [System.Diagnostics.Process]::EnterDebugMode() } catch { Write-KgLog "The debug privilege is not available: $($_.Exception.Message)" }
+    if (-not ('KgSetupProcesses' -as [type])) { Add-Type -TypeDefinition $script:ProcessListSource }
     for ($round = 0; $round -lt $Rounds; $round++) {
         $ids = @(& $List $Sid)
         if ($ids.Count -eq 0) { return $true }
         foreach ($id in $ids) {
-            Write-KgLog "Ending process $id, which runs as the service account."
+            $handle = [IntPtr]::Zero
             try {
-                $process = [System.Diagnostics.Process]::GetProcessById([int] $id)
-                $process.Kill()
-                [void] $process.WaitForExit(5000)
+                $handle = [KgSetupProcesses]::Open([int] $id)
+                if ($handle -eq [IntPtr]::Zero) { Write-KgLog "Process $id has ended."; continue }
+                if (@(Get-KgAccountProcessIds $Sid) -notcontains [int] $id) {
+                    Write-KgLog "Process $id does not run as the service account (any more); it is not ended."
+                    continue
+                }
+                Write-KgLog "Ending process $id, which runs as the service account."
+                if (-not [KgSetupProcesses]::Terminate($handle, 5000)) { Write-KgLog "Process $id has not ended yet." }
             }
             catch { Write-KgLog "Process $id could not be ended: $($_.Exception.Message)" }
+            finally { [KgSetupProcesses]::Close($handle) }
         }
     }
     return (@(& $List $Sid).Count -eq 0)

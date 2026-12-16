@@ -16,8 +16,10 @@
                                list, modes, owners and SHA-256 digests in the header, and only the allowed header tags); the .deb must
                                hold exactly debian-binary, control.tar.* and data.tar.*, in this order
     Generated documentation (usr/share/doc/keysgateway/copyright, and changelog.Debian.gz in the .deb) is allowed
-    without a hash; it is never executed. bsdtar (with xz support) is System32\tar.exe on Windows, or bsdtar from PATH
-    when that tar.exe has no xz support, and bsdtar (libarchive-tools) elsewhere. An rpm header with a tag twice is refused.
+    without a hash; it is never executed. bsdtar (with xz support) is the program KEYSGATEWAY_BSDTAR names (a full path),
+    else System32\tar.exe on Windows, or bsdtar from PATH when that tar.exe has no xz support, and bsdtar
+    (libarchive-tools) elsewhere. An rpm header with a tag twice is refused. The entries of the .deb's control.tar must
+    be owned by root (uid and gid 0, and the names root/root), as those of its data.tar.
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -75,12 +77,20 @@ function Get-KgStreamSha256([System.IO.Stream] $Stream) {
 function Get-KgBsdTar {
     <#
     .SYNOPSIS
-        The bsdtar that reads the packages: tar.exe of Windows (libarchive), else bsdtar from PATH. It must be bsdtar
-        built with liblzma ('--version' lists it): both packages are compressed with xz. tar.exe of older Windows
-        versions (bsdtar 3.5.2) has no xz support.
+        The bsdtar that reads the packages: the program KEYSGATEWAY_BSDTAR names (a full path; then no other is
+        tried), else tar.exe of Windows (libarchive), else bsdtar from PATH. It must be bsdtar built with liblzma
+        ('--version' lists it): both packages are compressed with xz. tar.exe of older Windows versions (bsdtar 3.5.2)
+        has no xz support. KEYSGATEWAY_BSDTAR names a bsdtar (for example MSYS2's usr\bin\bsdtar.exe) without putting
+        its folder, and the other programs in it (gpg, ssh, scp, tar), on PATH.
     #>
     param([string[]] $Candidates)
-    if (-not $PSBoundParameters.ContainsKey('Candidates')) {
+    if (-not $PSBoundParameters.ContainsKey('Candidates') -and -not [string]::IsNullOrWhiteSpace($env:KEYSGATEWAY_BSDTAR)) {
+        $named = $env:KEYSGATEWAY_BSDTAR.Trim().Trim('"')
+        if (-not [System.IO.Path]::IsPathFullyQualified($named)) { throw "KEYSGATEWAY_BSDTAR must name bsdtar by its full path; it is '$named'." }
+        if (-not (Test-Path -LiteralPath $named -PathType Leaf)) { throw "KEYSGATEWAY_BSDTAR names '$named', which does not exist." }
+        $Candidates = @($named)
+    }
+    if (-not $PSBoundParameters.ContainsKey('Candidates') -and $null -eq $Candidates) {
         $Candidates = @()
         if ($IsWindows) { $Candidates += Join-Path ([Environment]::SystemDirectory) 'tar.exe' }
         $command = Get-Command bsdtar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -100,8 +110,9 @@ function Get-KgBsdTar {
     throw ('Checking the Linux packages needs bsdtar (libarchive) with xz support: the packages are compressed with xz.' + $seen +
         ' On Windows, tar.exe of current Windows 11 versions has it (its --version lists liblzma; older ones, such as' +
         ' bsdtar 3.5.2, do not); otherwise install bsdtar with xz support, for example from MSYS2 (pacman -S libarchive),' +
-        ' and put its folder on PATH (in a signing build, a folder that only administrators can change). On Linux,' +
-        ' install libarchive-tools (Debian, Ubuntu) or bsdtar (Fedora, RHEL).')
+        ' and name it with KEYSGATEWAY_BSDTAR (its full path, such as C:\msys64\usr\bin\bsdtar.exe; in a signing build,' +
+        ' in a folder that only administrators can change). On Linux, install libarchive-tools (Debian, Ubuntu) or' +
+        ' bsdtar (Fedora, RHEL), or name it with KEYSGATEWAY_BSDTAR.')
 }
 
 function Invoke-KgBsdTar([string] $Tar, [string[]] $Arguments) {
@@ -297,6 +308,12 @@ function Test-KgDebControl {
         if ($names -notcontains $name) { $problems.Add("the control archive lacks $name") }
     }
     foreach ($entry in $entries) {
+        # Owned by root as the files of data.tar: dpkg may keep these owners for the maintainer scripts it installs
+        # (/var/lib/dpkg/info), and a prerm owned by the service account could be rewritten before root runs it.
+        if (-not ($entry.Uid -eq 0 -and $entry.Gid -eq 0 -and $entry.UserName -ceq 'root' -and $entry.GroupName -ceq 'root')) {
+            $shown = if ($entry.Path) { $entry.Path } else { './' }
+            $problems.Add("control entry $shown is owned by $($entry.Uid):$($entry.Gid) ($($entry.UserName):$($entry.GroupName)), not root:root")
+        }
         if ($entry.Type -eq 'Directory') { if ($entry.Path -ne '') { $problems.Add("unexpected control directory $($entry.Path)") }; continue }
         if ($entry.Type -notmatch '^(V7)?RegularFile$') { $problems.Add("control entry $($entry.Path) is a $($entry.Type)"); continue }
         if ($script:DebScripts -contains $entry.Path) {
