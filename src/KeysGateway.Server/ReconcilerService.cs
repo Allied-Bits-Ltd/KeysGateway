@@ -49,6 +49,8 @@ internal sealed class ReconcilerService : BackgroundService
     /// </summary>
     internal static TimeSpan SweepRetryInterval { get; } = TimeSpan.FromHours(1);
 
+    private static string Format(TimeSpan span) => span.ToString("c", System.Globalization.CultureInfo.InvariantCulture);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using PeriodicTimer timer = new(config.ReconcileInterval);
@@ -165,6 +167,4 @@ internal sealed class ReconcilerService : BackgroundService
         nextSweep[ns] = Stopwatch.GetTimestamp() + (long)(delay.TotalSeconds * Stopwatch.Frequency);
         logger.LogReconcileSweepScheduled(id, Format(delay), outcome);
     }
-
-    private static string Format(TimeSpan span) => span.ToString("c", System.Globalization.CultureInfo.InvariantCulture);
 }
