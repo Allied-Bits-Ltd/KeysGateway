@@ -46,7 +46,9 @@ namespace KeysGateway.Backends.Aws;
 /// <see cref="StorageUnavailableException"/> with a message that names only the operation and the AWS error code.
 /// Every call is bounded by <see cref="AwsSecretsManagerStoreOptions.OperationTimeout"/>.</para>
 /// <para><b>Consistency.</b> Secrets Manager is eventually consistent and <c>ListSecrets</c> may lag by up to five
-/// minutes; <see cref="ListAsync"/> is used only by the offline metadata-rebuild tool.</para>
+/// minutes. <see cref="ListAsync"/> is used by the admin commands (<c>check</c>, <c>rebuild-metadata</c>) and by the
+/// reconciler's leftover sweep, once after the start and then daily per namespace; a record that the listing has not
+/// caught up with yet is only found by a later sweep, and a check error from the lag makes the sweep retry within an hour.</para>
 /// </remarks>
 public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHealthCheck, IDisposable
 {

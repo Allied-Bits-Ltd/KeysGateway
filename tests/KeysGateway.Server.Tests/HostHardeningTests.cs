@@ -228,7 +228,57 @@ public sealed class HostHardeningTests : IDisposable
 
             Assert.Contains(logs.Entries, e => e.EventId == 5015 && e.Message.Contains("step sweep-leftovers in namespace pg-a", StringComparison.Ordinal));
             Assert.Contains(logs.Entries, e => e.EventId == 1616 && e.Message.Contains("Leftover sweep of pg-a", StringComparison.Ordinal));
+            Assert.Contains(logs.Entries, e => e.EventId == 5016 && e.Message.Contains("namespace pg-a in 1.00:00:00 (completed)", StringComparison.Ordinal));
             Assert.Equal(TimeSpan.FromDays(1), ReconcilerService.SweepInterval);
+        }
+        finally
+        {
+            foreach (IDisposable d in runtime.Disposables)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_failing_leftover_sweep_does_not_hold_up_the_retirement_of_Transit_key_versions()
+    {
+        // The sweep lists the material store; a listing that keeps failing must not stop the steps before it from running
+        // in every cycle, and it is retried after the retry interval, not in every cycle.
+        GatewayConfiguration config = Config();
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct, checkHealth: false);
+        config.ReconcileInterval = TimeSpan.FromMilliseconds(50);
+        using KeysGateway.TestUtilities.CollectingLoggerFactory logs = new();
+        try
+        {
+            Assert.True(KeysGateway.NamespaceId.TryParse("pg-a", out KeysGateway.NamespaceId id));
+            KeysGateway.Core.Objects.GatewayNamespace original = runtime.Registry.GetNamespace(id);
+            KeysGateway.Core.Objects.NamespaceRegistry registry = new([original with { Material = new UnlistableMaterialStore(original.Material) }]);
+            using KeysGateway.Core.Objects.ManagedObjectService objects = new(registry, TimeProvider.System, NullLogger<KeysGateway.Core.Objects.ManagedObjectService>.Instance);
+            using KeysGateway.Core.Kv.KvService kv = new(registry, TimeProvider.System, NullLogger<KeysGateway.Core.Kv.KvService>.Instance);
+            using KeysGateway.Core.Transit.TransitService transit = new(registry, TimeProvider.System, NullLogger<KeysGateway.Core.Transit.TransitService>.Instance);
+            using ReconcilerService reconciler = new(objects, kv, transit, registry, config, logs.CreateLogger<ReconcilerService>());
+            await reconciler.StartAsync(Ct);
+            for (int i = 0; i < 400 && logs.Entries.Count(e => e.EventId == 5014) < 4; i++)
+            {
+                await Task.Delay(25, Ct);
+            }
+
+            await reconciler.StopAsync(CancellationToken.None);
+
+            int cycles = logs.Entries.Count(e => e.EventId == 5014);
+            Assert.True(cycles >= 4, $"only {cycles} cycles ran");
+            Assert.True(logs.Entries.Count(e => e.EventId == 5015 && e.Message.Contains("step retire-transit in namespace pg-a", StringComparison.Ordinal)) >= cycles);
+            Assert.DoesNotContain(logs.Entries, e => e.EventId is 5002 or 5012);
+            KeysGateway.TestUtilities.CollectingLoggerFactory.LogEntry failed = Assert.Single(logs.Entries, e => e.EventId == 5006);
+            Assert.Equal(LogLevel.Warning, failed.Level);
+            Assert.Contains("namespace pg-a", failed.Message, StringComparison.Ordinal);
+            Assert.Contains("StorageUnavailableException", failed.Message, StringComparison.Ordinal);
+            Assert.Contains("01:00:00", failed.Message, StringComparison.Ordinal);
+            KeysGateway.TestUtilities.CollectingLoggerFactory.LogEntry scheduled = Assert.Single(logs.Entries, e => e.EventId == 5016);
+            Assert.Equal(LogLevel.Debug, scheduled.Level);
+            Assert.Contains("(failed)", scheduled.Message, StringComparison.Ordinal);
+            Assert.Equal(TimeSpan.FromHours(1), ReconcilerService.SweepRetryInterval);
         }
         finally
         {
@@ -417,5 +467,29 @@ public sealed class HostHardeningTests : IDisposable
         config.Kmip.Enabled = false;
         config.Vault.Enabled = false;
         return config;
+    }
+
+    // A material store whose listing always fails, as with a revoked list permission or a listing that times out.
+    private sealed class UnlistableMaterialStore(KeysGateway.Storage.IMaterialStore inner) : KeysGateway.Storage.IMaterialStore
+    {
+        public KeysGateway.Storage.MaterialStoreCapabilities Capabilities => inner.Capabilities;
+
+        public Task PutAsync(KeysGateway.Storage.MaterialPartition partition, KeysGateway.MaterialRecordId id, KeysGateway.Storage.ProtectedRecord record, CancellationToken cancellationToken)
+            => inner.PutAsync(partition, id, record, cancellationToken);
+
+        public Task<KeysGateway.Storage.ProtectedRecord?> GetAsync(KeysGateway.Storage.MaterialPartition partition, KeysGateway.MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.GetAsync(partition, id, cancellationToken);
+
+        public Task<DateTimeOffset?> ScheduleDeletionAsync(KeysGateway.Storage.MaterialPartition partition, KeysGateway.MaterialRecordId id, KeysGateway.Storage.DeletionMode mode, CancellationToken cancellationToken)
+            => inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+
+        public Task<bool> CancelDeletionAsync(KeysGateway.Storage.MaterialPartition partition, KeysGateway.MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.CancelDeletionAsync(partition, id, cancellationToken);
+
+        public Task MarkDestroyedAsync(KeysGateway.Storage.MaterialPartition partition, KeysGateway.MaterialRecordId id, CancellationToken cancellationToken)
+            => inner.MarkDestroyedAsync(partition, id, cancellationToken);
+
+        public IAsyncEnumerable<KeysGateway.Storage.MaterialRecordInfo> ListAsync(KeysGateway.Storage.MaterialPartition partition, CancellationToken cancellationToken)
+            => throw new KeysGateway.Storage.StorageUnavailableException("listing failed in the test store");
     }
 }

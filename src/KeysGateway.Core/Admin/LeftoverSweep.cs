@@ -40,8 +40,11 @@ public static class LeftoverSweep
     /// <param name="minimumAge">The age a record must have reached; records without a creation time are left alone.</param>
     /// <param name="logger">The logger.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>The number of records whose deletion was requested.</returns>
-    public static async Task<int> SweepAsync(GatewayNamespace ns, TimeProvider time, TimeSpan minimumAge, ILogger logger, CancellationToken cancellationToken)
+    /// <returns>
+    /// The number of records whose deletion was requested, and whether the sweep ran to the end: a namespace whose
+    /// consistency check finds errors is skipped, and a caller should try again sooner than after a completed sweep.
+    /// </returns>
+    public static async Task<LeftoverSweepResult> SweepAsync(GatewayNamespace ns, TimeProvider time, TimeSpan minimumAge, ILogger logger, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(ns);
         ArgumentNullException.ThrowIfNull(time);
@@ -66,7 +69,7 @@ public static class LeftoverSweep
             if (errors > 0)
             {
                 logger.LogLeftoverSweepSkipped(ns.Id.Value, errors);
-                return 0;
+                return new LeftoverSweepResult(0, Completed: false);
             }
 
             DestroyPolicy policy = ns.Options.DestroyPolicy;
@@ -93,6 +96,14 @@ public static class LeftoverSweep
         }
 
         logger.LogLeftoverSweepRun(ns.Id.Value, candidates.Count, (int)minimumAge.TotalMinutes, deleted, Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2));
-        return deleted;
+        return new LeftoverSweepResult(deleted, Completed: true);
     }
 }
+
+/// <summary>The result of <see cref="LeftoverSweep.SweepAsync"/>.</summary>
+/// <param name="Deleted">The number of records whose deletion was requested.</param>
+/// <param name="Completed">
+/// <see langword="true"/> if the sweep ran to the end; <see langword="false"/> if it was skipped because the consistency
+/// check found errors, which may be temporary (an eventually consistent listing, a destroy during the check).
+/// </param>
+public readonly record struct LeftoverSweepResult(int Deleted, bool Completed);

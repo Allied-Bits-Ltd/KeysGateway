@@ -113,7 +113,7 @@ deleted, every key it protects is lost.
 | `secretsmanager:DeleteSecret` | the secrets under the prefix | the destroy policy; removing orphaned records of interrupted writes (force delete) |
 | `secretsmanager:RestoreSecret` | the secrets under the prefix | cancelling a scheduled deletion |
 | `secretsmanager:DescribeSecret` | the secrets under the prefix | checking whether a record whose deletion or destroyed mark Secrets Manager refused is already scheduled for deletion |
-| `secretsmanager:ListSecrets` | `*` | start-up and readiness checks; `admin check` and `admin rebuild-metadata` |
+| `secretsmanager:ListSecrets` | `*` | start-up and readiness checks; `admin check` and `admin rebuild-metadata`; the reconciler's leftover sweep (once after the start, then daily). Without it the sweep fails (event 5006) and retries hourly; the other reconciler steps are not affected |
 
 An IAM policy for one backend with the default prefix `keysgateway`:
 
@@ -197,7 +197,7 @@ deleted record stays recoverable. The secrets can live in the same vault as the 
 | Backend | Operations | Access policy permissions | Azure RBAC |
 |---|---|---|---|
 | `AzureKeyVaultKey` | get key (health check; public key for local RSA wrap), wrap key, unwrap key | keys: `get`, `wrapKey`, `unwrapKey` | built-in role Key Vault Crypto Service Encryption User (`keys/read`, `keys/wrap/action`, `keys/unwrap/action`) on the KEK vault or key |
-| `AzureKeyVaultSecrets` | get secret, set secret, update secret properties (the destroyed tag), list secret properties (health check, `admin check`, rebuild), delete secret, get and list deleted secrets, recover deleted secret, purge deleted secret | secrets: `get`, `list`, `set`, `delete`, `recover`, `purge` | built-in role Key Vault Secrets Officer on the secrets vault |
+| `AzureKeyVaultSecrets` | get secret, set secret, update secret properties (the destroyed tag), list secret properties (health check, `admin check`, rebuild, the reconciler's daily leftover sweep), delete secret, get and list deleted secrets, recover deleted secret, purge deleted secret | secrets: `get`, `list`, `set`, `delete`, `recover`, `purge` | built-in role Key Vault Secrets Officer on the secrets vault |
 
 The gateway purges records in two cases: orphaned records left by interrupted writes, and the `Purge` destroy mode. If
 the identity lacks the purge permission, or the vault has purge protection, these records stay soft-deleted until the

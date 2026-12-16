@@ -184,7 +184,7 @@ The events logged today:
 | 1611 | Warning | `{Engine} {Mount}: material record {RecordId} could be neither purged nor tagged as destroyed ({Error}) ...` | the material store failed. The reconciler retries while the gateway runs. If the gateway stops first, the record stays untagged: `admin check` reports it as `MATERIAL_ORPHANED`, and a metadata rebuild could restore it; delete it in the material store |
 | 1613 | Warning | `{Engine} {Mount}: {Capacity} material records already wait for the reconciler; record {RecordId} is not tracked ...` | many writes failed while the stores were unavailable. The record is tagged as destroyed when possible (event 1610), and the daily sweep deletes it (event 1617); otherwise delete it in the material store once `admin check` reports it as `MATERIAL_ORPHANED` |
 | 1617 | Information | `Material record {RecordId} in namespace {Namespace} was left by a failed write, is tagged as destroyed and is referenced by nothing; its deletion was requested ({Mode})` | none; the daily leftover sweep of the reconciler handed the record to the destroy policy (`purge` or `window-<days>`) |
-| 1618 | Warning | `Leftover sweep of {Namespace} skipped: the consistency check of the namespace found {Errors} errors ...` | run `admin check` and fix the errors; the sweep deletes nothing while a document could not be read |
+| 1618 | Warning | `Leftover sweep of {Namespace} skipped: the consistency check of the namespace found {Errors} errors ...` | run `admin check` and fix the errors; the sweep deletes nothing while a document could not be read. It is tried again after an hour, so an error that was only temporary (a listing that lagged, a destroy during the check) clears by itself |
 | 1619 | Warning | `Deletion of the leftover material record {RecordId} in namespace {Namespace} failed ({Error}) ...` | the material store failed; the next sweep (a day later, or after a restart) retries |
 | 1605 | Warning | `Rebuild of {Namespace}: Transit key {Mount}/{Key} has {Versions} versions, and its {Setting} is back at 1 ...` | written by `admin rebuild-metadata`; set `min_decryption_version` of the key again if it was raised (see [Metadata rebuild](#metadata-rebuild)) |
 | 1590 | Information | `Transit key {Key} deleted in {Mount} by {Principal}: ...` | expected only for deliberate deletions; ciphertext under the key can no longer be decrypted |
@@ -223,6 +223,7 @@ The events logged today:
 | 4129 | Warning | `Vault request of {Principal} from {Remote} refused: the token already has {Limit} requests in progress ...` | the client sends more requests at once than `Vault:MaxConcurrentRequestsPerToken`; raise it or slow the client. Logged once per token and 10 seconds |
 | 4012 | Error | `Vault request failed unexpectedly: {ExceptionType}` | report it |
 | 5001–5005 | Information, Warning | `Reconciler ...` | see the reconciler |
+| 5006 | Warning | `Reconciler could not sweep namespace {Namespace} for leftover material records ({Error}); ... the next attempt is in {Retry}` | the leftover sweep failed, usually because listing the material store failed (a missing list permission such as `secretsmanager:ListSecrets`, throttling, a timeout); the other reconciler steps still run, and the sweep retries after an hour. Check the store's permissions and health |
 | 5101 | Information | `Material database backed up to {File}` | none |
 | 5102 | Error | `Backup of the material database {Database} FAILED ({Error}); it holds the only copy of the keys` | fix at once |
 | 5201, 5202 | Information, Error | `Readiness check {Check} ({Component}) ...` | see readiness |
@@ -560,7 +561,8 @@ file of each project.
 | 5012 | Debug | `Reconciling namespace {Namespace} failed at step {Step} ...` | which step failed |
 | 5013 | Debug | `Namespace {Namespace} skipped by the reconciler ...` | skipped namespace |
 | 5014 | Debug | `Reconciliation cycle completed in {ElapsedMs} ms ...` | cycle end |
-| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration; the steps are `lookup`, `abandon-registrations`, `retire-objects`, `retire-kv`, `sweep-leftovers` (once after the start, then daily) and `retire-transit` |
+| 5015 | Trace | `Reconciler step {Step} in namespace {Namespace}: {Count} items in {ElapsedMs} ms` | per-step count and duration; the steps are `lookup`, `abandon-registrations`, `retire-objects`, `retire-kv`, `retire-transit` and `sweep-leftovers` (last; once after the start, then daily, or after an hour when it failed or was skipped) |
+| 5016 | Debug | `Next leftover sweep of namespace {Namespace} in {Delay} ({Outcome})` | when the leftover sweep runs next: `completed` (a day), `skipped` because of check errors or `failed` (an hour) |
 | 5110 | Debug | `Material store backup of backend {Backend} scheduled ...` | backup schedule |
 | 5111 | Debug | `Material store backup of backend {Backend} written to {File} in {ElapsedMs} ms` | backup succeeded |
 | 5112 | Debug | `Material store backup of backend {Backend} failed at step {Step} ...` | which step failed |
@@ -930,7 +932,9 @@ in memory. After a restart, a record whose outcome was unknown is reported by `a
 `sweep-leftovers`, once after the start and then once a day per namespace, requests the deletion of every
 `MATERIAL_LEFTOVER` record older than an hour, by the namespace's destroy policy (a purge with `Purge`, else the
 backend's recovery window; events 1616 and 1617). It lists the material store and reads every document, and it does
-nothing in a namespace where the consistency check finds errors (event 1618). Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
+nothing in a namespace where the consistency check finds errors (event 1618). It runs after the other steps and on its
+own: if it fails (event 5006, for example when listing the material store fails) or is skipped, the other steps still run
+in every cycle, and the sweep is tried again after an hour instead of a day (event 5016 at Debug). Logs: 5001 (`Reconciler abandoned ...`), 5003, 5004 and 5005 (`Reconciler advanced
 the material retirement ...` of objects, of KV versions and of Transit key versions), 5002 (`Reconciler failed in
 namespace ...`).
 

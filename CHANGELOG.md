@@ -240,7 +240,10 @@ Fixes from the security review before the first release.
   at the first error.
 - A material record left by a failed write that was tagged as destroyed because its purge failed is no longer lost
   after a restart: `admin check` reports it as `MATERIAL_LEFTOVER`, and the reconciler requests its deletion by the
-  destroy policy once after the start and then daily (step `sweep-leftovers`, events 1616-1619).
+  destroy policy once after the start and then daily (step `sweep-leftovers`, events 1616-1619). The sweep runs after
+  the other reconciler steps and on its own, so a failing sweep (for example a material store whose listing fails)
+  never holds up the retirement of destroyed objects, KV versions or Transit key versions (event 5006); a sweep that
+  failed or was skipped because of check errors is tried again after an hour (event 5016).
 - Scheduled SQLite backups are pruned also when `BackupDirectory` ends with a path separator; before, no backup was
   ever deleted, and copies of purged and destroyed keys stayed in them.
 - Linux packaging on Windows names a `tar.exe` without xz support and says where to get one; the rpm check refuses a

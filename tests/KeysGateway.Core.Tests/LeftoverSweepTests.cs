@@ -41,9 +41,9 @@ public sealed class LeftoverSweepTests
         Assert.DoesNotContain(report.Findings, f => f.Severity == FindingSeverity.Error);
 
         env.Material.FailDeletion = false;
-        int deleted = await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct);
+        LeftoverSweepResult result = await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct);
 
-        Assert.Equal(1, deleted);
+        Assert.Equal(new LeftoverSweepResult(1, Completed: true), result);
         MaterialRecordInfo record = Assert.Single(await env.RecordsAsync(), r => r.Id == leftover);
         Assert.True(record.IsPendingDeletion);
         CollectingLoggerFactory.LogEntry logged = Assert.Single(env.Logs.Entries, e => e.EventId == 1617);
@@ -68,7 +68,7 @@ public sealed class LeftoverSweepTests
         MaterialRecordId leftover = await env.LeaveTaggedLeftoverAsync();
         env.Material.FailDeletion = false;
 
-        Assert.Equal(1, await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
+        Assert.Equal(new LeftoverSweepResult(1, Completed: true), await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
 
         Assert.DoesNotContain(await env.RecordsAsync(), r => r.Id == leftover);
         Assert.Contains("; its deletion was requested (purge)", Assert.Single(env.Logs.Entries, e => e.EventId == 1617).Message, StringComparison.Ordinal);
@@ -81,7 +81,7 @@ public sealed class LeftoverSweepTests
         MaterialRecordId leftover = await env.LeaveTaggedLeftoverAsync();
         env.Material.FailDeletion = false;
 
-        Assert.Equal(0, await LeftoverSweep.SweepAsync(env.Namespace, TimeProvider.System, MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
+        Assert.Equal(new LeftoverSweepResult(0, Completed: true), await LeftoverSweep.SweepAsync(env.Namespace, TimeProvider.System, MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
 
         Assert.False(Assert.Single(await env.RecordsAsync(), r => r.Id == leftover).IsPendingDeletion);
         Assert.Contains("0 destroyed records", Assert.Single(env.Logs.Entries, e => e.EventId == 1616).Message, StringComparison.Ordinal);
@@ -96,7 +96,7 @@ public sealed class LeftoverSweepTests
         await env.Kv.DestroyAsync(env.Client, env.Mount, "app/db", [1], Ct);
         Assert.Contains(await env.RecordsAsync(), r => r.IsDestroyed && !r.IsPendingDeletion);
 
-        Assert.Equal(0, await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
+        Assert.Equal(new LeftoverSweepResult(0, Completed: true), await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
 
         Assert.DoesNotContain(await env.RecordsAsync(), r => r.IsPendingDeletion);
         Assert.DoesNotContain(env.Logs.Entries, e => e.EventId == 1617);
@@ -115,7 +115,7 @@ public sealed class LeftoverSweepTests
         body[10] ^= 1;
         Assert.NotNull(await env.Fixture.Metadata.TryReplaceAsync(entry.Key, entry.Document with { Body = body }, entry.ETag, Ct));
 
-        Assert.Equal(0, await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
+        Assert.Equal(new LeftoverSweepResult(0, Completed: false), await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
 
         CollectingLoggerFactory.LogEntry skipped = Assert.Single(env.Logs.Entries, e => e.EventId == 1618);
         Assert.Equal(LogLevel.Warning, skipped.Level);
@@ -128,7 +128,7 @@ public sealed class LeftoverSweepTests
         using Env env = new();
         MaterialRecordId leftover = await env.LeaveTaggedLeftoverAsync(); // deletion keeps failing
 
-        Assert.Equal(0, await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
+        Assert.Equal(new LeftoverSweepResult(0, Completed: true), await LeftoverSweep.SweepAsync(env.Namespace, Later(), MinimumAge, env.Logs.CreateLogger("sweep"), Ct));
 
         CollectingLoggerFactory.LogEntry failed = Assert.Single(env.Logs.Entries, e => e.EventId == 1619);
         Assert.Equal(LogLevel.Warning, failed.Level);

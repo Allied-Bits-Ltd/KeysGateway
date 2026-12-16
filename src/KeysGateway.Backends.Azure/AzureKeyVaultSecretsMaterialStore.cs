@@ -31,7 +31,7 @@ namespace KeysGateway.Backends.Azure;
 /// <para><b>Deletion:</b> Key Vault soft delete applies the vault's fixed retention period (7 to 90 days, set at vault
 /// creation). The requested window cannot change it; the returned date is the vault's scheduled purge date.</para>
 /// <para><b>Deadlines:</b> each operation runs under <see cref="AzureKeyVaultSecretsStoreOptions.OperationTimeout"/>,
-/// which bounds the SDK's own retries. <see cref="ListAsync"/> (offline rebuild only) enumerates the whole vault and is
+/// which bounds the SDK's own retries. <see cref="ListAsync"/> (admin commands, and the reconciler's leftover sweep once after the start and then daily) enumerates the whole vault and is
 /// bounded per request by the SDK network timeout instead.</para>
 /// </remarks>
 public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackendHealthCheck
