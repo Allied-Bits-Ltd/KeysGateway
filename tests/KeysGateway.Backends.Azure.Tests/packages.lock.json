@@ -290,8 +290,15 @@
       "keysgateway.testutilities": {
         "type": "Project",
         "dependencies": {
+          "AlliedBits.LicenseKeyLib": "[1.0.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.16, )"
         }
+      },
+      "AlliedBits.LicenseKeyLib": {
+        "type": "CentralTransitive",
+        "requested": "[1.0.0, )",
+        "resolved": "1.0.0",
+        "contentHash": "bIcwXKqq/kNN1ZYwJRoabrk1C8QoUIoxGm6Jie2jV5GbibgVsio4bbnPYO0ePyYQJlsFKgwQDKRrRT/8ZdUD8A=="
       },
       "AlliedBits.Tlumach": {
         "type": "CentralTransitive",

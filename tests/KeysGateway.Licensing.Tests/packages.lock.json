@@ -182,6 +182,7 @@
       "keysgateway.testutilities": {
         "type": "Project",
         "dependencies": {
+          "AlliedBits.LicenseKeyLib": "[1.0.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.16, )"
         }
       },
