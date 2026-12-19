@@ -7,6 +7,7 @@
     <Project Path="src/KeysGateway.Storage.Sql/KeysGateway.Storage.Sql.csproj" />
     <Project Path="src/KeysGateway.Storage.Sqlite/KeysGateway.Storage.Sqlite.csproj" />
     <Project Path="src/KeysGateway.Licensing/KeysGateway.Licensing.csproj" />
+    <Project Path="src/KeysGateway.LicenseCheck/KeysGateway.LicenseCheck.csproj" />
     <Project Path="src/KeysGateway.Kmip/KeysGateway.Kmip.csproj" />
     <Project Path="src/KeysGateway.Vault/KeysGateway.Vault.csproj" />
     <Project Path="src/KeysGateway.Server/KeysGateway.Server.csproj" />

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>KeysGateway.LicenseCheck</AssemblyName>
+    <RootNamespace>KeysGateway.LicenseCheck</RootNamespace>
+    <Description>The pre-install licence key check run by the KeysGateway installers.</Description>
+    <IsPackable>false</IsPackable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\KeysGateway.Licensing\KeysGateway.Licensing.csproj" />
+  </ItemGroup>
+</Project>
