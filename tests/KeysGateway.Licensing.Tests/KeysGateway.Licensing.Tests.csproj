@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\KeysGateway.Licensing\KeysGateway.Licensing.csproj" />
+    <ProjectReference Include="..\KeysGateway.TestUtilities\KeysGateway.TestUtilities.csproj" />
+  </ItemGroup>
+</Project>
