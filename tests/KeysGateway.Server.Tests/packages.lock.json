@@ -323,6 +323,13 @@
           "KeysGateway.Core": "[1.0.0, )"
         }
       },
+      "keysgateway.licensing": {
+        "type": "Project",
+        "dependencies": {
+          "AlliedBits.LicenseKeyLib": "[1.0.0, )",
+          "AlliedBits.Tlumach": "[2.2.0, )"
+        }
+      },
       "keysgateway.server": {
         "type": "Project",
         "dependencies": {
@@ -331,6 +338,7 @@
           "KeysGateway.Backends.Azure": "[1.0.0, )",
           "KeysGateway.Core": "[1.0.0, )",
           "KeysGateway.Kmip": "[1.0.0, )",
+          "KeysGateway.Licensing": "[1.0.0, )",
           "KeysGateway.Storage.Sqlite": "[1.0.0, )",
           "KeysGateway.Vault": "[1.0.0, )",
           "Microsoft.Extensions.Hosting.Systemd": "[10.0.16, )",

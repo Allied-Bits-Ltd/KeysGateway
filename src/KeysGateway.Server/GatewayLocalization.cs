@@ -41,6 +41,7 @@ internal static class GatewayLocalization
         global::KeysGateway.Storage.Sqlite.Translations.SqliteStorageMessages.TranslationManager,
         global::KeysGateway.Backends.Aws.Translations.AwsMessages.TranslationManager,
         global::KeysGateway.Backends.Azure.Translations.AzureMessages.TranslationManager,
+        global::KeysGateway.Licensing.Translations.LicensingMessages.TranslationManager,
         ServerMessages.TranslationManager,
     ];
 

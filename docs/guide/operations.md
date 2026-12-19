@@ -605,6 +605,8 @@ file of each project.
 | 6022 | Trace | `{Released} replaced certificates released ...` | certificate retirement |
 | 6023 | Debug | `Watching the configuration for changes ...` | reloader started |
 | 6024 | Debug | `Reloadable settings applied in {ElapsedMs} ms` | reload duration |
+| 6070 | Debug | `Watching the configuration and the license key file for changes ...` | license monitor started; the key is checked again (events 7300–7305) after each configuration reload and each change of the key file |
+| 6071 | Debug | `A license check failed unexpectedly ({Error}) ...` | exception type of a failed license re-check; the monitor keeps watching |
 
 #### Storage, licensing and cloud backends
 

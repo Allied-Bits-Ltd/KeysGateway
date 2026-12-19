@@ -16,6 +16,7 @@
     <ProjectReference Include="..\KeysGateway.Storage.Sqlite\KeysGateway.Storage.Sqlite.csproj" />
     <ProjectReference Include="..\KeysGateway.Backends.Aws\KeysGateway.Backends.Aws.csproj" />
     <ProjectReference Include="..\KeysGateway.Backends.Azure\KeysGateway.Backends.Azure.csproj" />
+    <ProjectReference Include="..\KeysGateway.Licensing\KeysGateway.Licensing.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="AlliedBits.Tlumach" />

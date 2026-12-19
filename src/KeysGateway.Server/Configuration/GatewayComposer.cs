@@ -446,6 +446,7 @@ internal static class GatewayComposer
             node["Vault"]?.AsObject().Remove(reloadable);
         }
 
+        node.Remove(nameof(GatewayConfiguration.License)); // the licence monitor follows every change
         return node.ToJsonString();
     }
 

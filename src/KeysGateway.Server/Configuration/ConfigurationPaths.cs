@@ -1,3 +1,5 @@
+using KeysGateway.Licensing;
+
 namespace KeysGateway.Server.Configuration;
 
 /// <summary>
@@ -34,6 +36,13 @@ internal static class ConfigurationPaths
         config.Vault.CertificateKeyPath = Resolve(config.Vault.CertificateKeyPath, baseDirectory);
         config.Vault.TokenPepperFile = Resolve(config.Vault.TokenPepperFile, baseDirectory);
         config.Kmip.CredentialPepperFile = Resolve(config.Kmip.CredentialPepperFile, baseDirectory);
+
+        // A licence setting never stops the gateway: a value that is not a valid path stays as it is, and the licence
+        // check reports it.
+        if (!string.IsNullOrWhiteSpace(config.License.KeyFile) && LicenseKeyFile.TryResolvePath(baseDirectory, config.License.KeyFile, out string? keyFile, out _))
+        {
+            config.License.KeyFile = keyFile;
+        }
     }
 
     private static string? Resolve(string? path, string baseDirectory) =>

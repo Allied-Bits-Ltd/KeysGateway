@@ -69,6 +69,54 @@ public sealed class LicenseKeyFileTests : IDisposable
     }
 
     [Fact]
+    public void TryResolvePath_resolves_a_valid_setting_like_ResolvePath()
+    {
+        Assert.True(LicenseKeyFile.TryResolvePath(_dir, "my.key", out string? path, out string? errorType));
+        Assert.Equal(Path.Combine(_dir, "my.key"), path);
+        Assert.Null(errorType);
+    }
+
+    [Fact]
+    public void TryResolvePath_reports_an_invalid_setting_by_exception_type()
+    {
+        Assert.False(LicenseKeyFile.TryResolvePath(_dir, "bad\0name.key", out string? path, out string? errorType));
+        Assert.Null(path);
+        Assert.Equal(nameof(ArgumentException), errorType);
+    }
+
+    [Fact]
+    public void ReadConfigured_reads_the_resolved_file()
+    {
+        string path = WriteFile(Encoding.UTF8.GetBytes(KeyText), "configured.key");
+
+        LicenseKeyFileContent result = LicenseKeyFile.ReadConfigured(_dir, "configured.key");
+
+        Assert.Equal(LicenseFileStatus.Read, result.Status);
+        Assert.Equal(path, result.Source);
+        Assert.Equal(KeyText, result.Text);
+    }
+
+    [Fact]
+    public void ReadConfigured_with_an_invalid_path_is_unreadable_and_never_throws()
+    {
+        LicenseKeyFileContent result = LicenseKeyFile.ReadConfigured(_dir, "bad\0name\nnext.key");
+
+        Assert.Equal(LicenseFileStatus.Unreadable, result.Status);
+        Assert.Equal(nameof(ArgumentException), result.ErrorType);
+        Assert.Equal("bad?name?next.key", result.Source); // control characters are not put into the log
+        Assert.Null(result.Text);
+    }
+
+    [Fact]
+    public void Read_an_invalid_path_is_unreadable()
+    {
+        LicenseKeyFileContent result = LicenseKeyFile.Read(Path.Combine(_dir, "bad\0name.key"));
+
+        Assert.Equal(LicenseFileStatus.Unreadable, result.Status);
+        Assert.Equal(nameof(ArgumentException), result.ErrorType);
+    }
+
+    [Fact]
     public void Read_missing_file()
     {
         string path = Path.Combine(_dir, "nothing.key");

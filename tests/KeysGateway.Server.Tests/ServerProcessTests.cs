@@ -71,6 +71,43 @@ public sealed partial class ServerProcessTests : IDisposable
     }
 
     [Fact]
+    public async Task Startup_result_never_changes_exit_code()
+    {
+        // A refused licence key is reported (event 7302), and the gateway starts and serves as without one.
+        const string KeyText = "KGTEST-NOT-A-LICENSE-KEY-7f3a9c";
+        await File.WriteAllTextAsync(Path.Combine(dir, "license.key"), KeyText, Ct);
+        await File.WriteAllTextAsync(Path.Combine(dir, "appsettings.json"), Settings(material: null).ToJsonString(), Ct);
+
+        using (Process server = Start([], new Dictionary<string, string>(), out Output output))
+        {
+            try
+            {
+                string started = await output.WaitForAsync("Application started", server, TimeSpan.FromSeconds(60));
+                Assert.Matches(@"warn: KeysGateway\.Server\.LicenseMonitor\[7302\]", started);
+                Assert.Contains("(corrupted, detail", started, StringComparison.Ordinal);
+                Assert.DoesNotContain(KeyText, started, StringComparison.Ordinal);
+                Uri url = new(Assert.Single(ListeningOn().Matches(started)).Groups["url"].Value);
+                using HttpClient http = new();
+                HttpResponseMessage live = await http.GetAsync(new Uri(url, "/health/live"), Ct);
+                Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+            }
+            finally
+            {
+                Stop(server);
+            }
+        }
+
+        // A start-up that fails later still reports the licence, and exits with the code of its own failure.
+        JsonObject invalid = Settings(material: null);
+        invalid["KeysGateway"]!["Namespaces"]!["pg-a"]!["Backend"] = "missing";
+        await File.WriteAllTextAsync(Path.Combine(dir, "appsettings.json"), invalid.ToJsonString(), Ct);
+        (int code, string all) = await RunToEndAsync();
+        Assert.True(code == HostExit.InvalidConfiguration, all);
+        Assert.Contains("[7302]", all, StringComparison.Ordinal);
+        Assert.DoesNotContain(KeyText, all, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_corrupt_database_exits_with_1_and_a_locked_one_with_75_without_a_stack_trace()
     {
         string material = Path.Combine(dir, "material.db");

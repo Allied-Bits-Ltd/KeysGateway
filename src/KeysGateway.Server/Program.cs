@@ -8,6 +8,7 @@ using KeysGateway.Core.Transit;
 using KeysGateway.Kmip.Hosting;
 using KeysGateway.Kmip.Server;
 using KeysGateway.Kmip.Ttlv;
+using KeysGateway.Licensing;
 using KeysGateway.Server;
 using KeysGateway.Server.Configuration;
 using KeysGateway.Server.Health;
@@ -160,6 +161,10 @@ builder.Services.ConfigureEventLogSource(builder.Configuration);
 
 // The components built here log before the host exists: their events are held and replayed once it does.
 using DeferredLoggerFactory startupLoggers = new();
+
+// The licence is reported before the gateway is composed, so its events are replayed even when the start-up fails later.
+// The result never changes the start-up, the request handling or the exit code.
+LicenseMonitor.CheckOnce(builder.Configuration, builder.Environment.ContentRootPath, LicenseChecker.Default, startupLoggers.CreateLogger<LicenseMonitor>(), LicenseLog.StartupTrigger);
 GatewayRuntime runtime;
 try
 {
@@ -336,6 +341,8 @@ if (runtime.Vault is not null)
 // unusable KEK and pick up a rotated one.
 ReadinessHosting.AddReadinessChecks(builder.Services, runtime.Registry, config.Health.Interval);
 
+// How often the files that a configuration reload does not see (certificates, CAs, peppers, the licence key) are checked.
+TimeSpan filePollInterval = TimeSpan.FromSeconds(30);
 builder.Services.AddHostedService(sp => new ConfigurationReloader(
     builder.Configuration,
     config,
@@ -345,8 +352,15 @@ builder.Services.AddHostedService(sp => new ConfigurationReloader(
     sp.GetService<KmipTlsListener>(),
     sp.GetService<VaultTokenAuthenticator>(),
     vaultCertificate,
-    TimeSpan.FromSeconds(30),
+    filePollInterval,
     sp.GetRequiredService<ILogger<ConfigurationReloader>>()));
+builder.Services.AddHostedService(sp => new LicenseMonitor(
+    builder.Configuration,
+    builder.Environment.ContentRootPath,
+    LicenseChecker.Default,
+    TimeProvider.System,
+    filePollInterval,
+    sp.GetRequiredService<ILogger<LicenseMonitor>>()));
 
 WebApplication app = builder.Build();
 startupLoggers.Attach(app.Services.GetRequiredService<ILoggerFactory>());

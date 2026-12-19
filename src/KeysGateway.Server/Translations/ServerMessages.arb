@@ -543,5 +543,9 @@
   "LogReloadRestartSettingsInvalid": "Configuration reload: settings that need a restart are invalid and would stop the next start; the reloadable settings are applied anyway: {Problems}",
   "@LogReloadRestartSettingsInvalid": { "x-log-level": "Warning", "x-log-event-id": 6031, "x-log-event-name": "LogReloadRestartSettingsInvalid", "placeholders": { "Problems": { "type": "String" } } },
   "LogBackupUnrecordedIgnored": "Backup directory {Directory} holds {Count} files named like scheduled backups of backend {Backend} that the gateway did not record; retention neither counts nor deletes them",
-  "@LogBackupUnrecordedIgnored": { "description": "Files copied or planted there, or backups made before the gateway recorded its backups; remove them by hand if they are not needed.", "x-log-level": "Debug", "x-log-event-id": 6050, "x-log-event-name": "LogBackupUnrecordedIgnored", "placeholders": { "Directory": { "type": "String" }, "Backend": { "type": "String" }, "Count": { "type": "int" } } }
+  "@LogBackupUnrecordedIgnored": { "description": "Files copied or planted there, or backups made before the gateway recorded its backups; remove them by hand if they are not needed.", "x-log-level": "Debug", "x-log-event-id": 6050, "x-log-event-name": "LogBackupUnrecordedIgnored", "placeholders": { "Directory": { "type": "String" }, "Backend": { "type": "String" }, "Count": { "type": "int" } } },
+  "LogLicenseMonitorWatching": "Watching the configuration and the license key file for changes; the file is checked every {Interval}",
+  "@LogLicenseMonitorWatching": { "x-log-level": "Debug", "x-log-event-id": 6070, "x-log-event-name": "LogLicenseMonitorWatching", "placeholders": { "Interval": { "type": "String" } } },
+  "LogLicenseMonitorCheckFailed": "A license check failed unexpectedly ({Error}); the license monitor keeps watching",
+  "@LogLicenseMonitorCheckFailed": { "description": "Error is an exception type name.", "x-log-level": "Debug", "x-log-event-id": 6071, "x-log-event-name": "LogLicenseMonitorCheckFailed", "placeholders": { "Error": { "type": "String" } } }
 }
