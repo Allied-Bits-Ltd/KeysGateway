@@ -243,6 +243,8 @@
   "ConfigRunHelp": "Führen Sie '{Command}' aus, um die Verwendung anzuzeigen.",
   "ConfigTokenPepperFileNotBase64": "{Setting}: Der Token-Pepper in der Datei '{File}' ist kein gültiges Base64.",
   "ConfigTokenPepperFileTooShort": "{Setting}: Der Token-Pepper in der Datei '{File}' muss mindestens {MinBytes} Byte lang sein.",
+  "LicenseHelp": "Lizenzbefehle (offline):\n\n  license check [--contentRoot <dir>] [--KeysGateway:License:KeyFile <file>]\n      Prüft die Lizenzschlüsseldatei wie der Server beim Start und gibt aus, was sie gewährt: Lizenznehmer, Lizenzart,\n      Plätze, Versionen und Laufzeit. Der Schlüssel selbst wird nie ausgegeben.\n\nExit-Codes: 0 der Schlüssel ist gültig; 1 es gibt keinen Schlüssel; 2 Aufruffehler; 3 der Schlüssel wird abgelehnt oder die Datei ist nicht verwendbar.",
+  "LicenseCommandUnknown": "Unbekannter License-Befehl '{Command}'.",
   "ConfigValidateUnexpectedArgument": "{Command} akzeptiert kein Argument '{Argument}'.",
   "CredentialOptionNeedsValue": "Die Option {Option} braucht einen Wert.",
   "CredentialPepperFileNotBase64": "Der Pepper in der Datei '{File}' ist kein gültiges Base64; erzeugen Sie einen Pepper mit '{Command}'.",

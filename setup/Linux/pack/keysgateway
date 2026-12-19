@@ -1,7 +1,7 @@
 #!/bin/sh
 # keysgateway: runs the KeysGateway command line (/opt/keysgateway/KeysGateway.Server) with the configuration of the
 # installed service (/etc/keysgateway). The service itself is started by systemd (systemctl start keysgateway).
-#   keysgateway config validate | admin ... | token create | kmip-credential create ... | pepper create --out <file> | config init ...
+#   keysgateway config validate | license check | admin ... | token create | kmip-credential create ... | pepper create --out <file> | config init ...
 #
 # The server itself, admin (both open the data) and config validate (offline, but it must check that the service user
 # can read the configuration, certificates and pepper), run by root, run as the service user keysgateway through
@@ -9,6 +9,7 @@
 # the service; without systemd they are refused for root (run them as the keysgateway user).
 # They also get the development keys of an evaluation configuration (EnvironmentFile=, as the service gets them
 # through the drop-in that install.sh writes), but no other Environment= of the service's drop-ins.
+# license check reads only the license key file (/etc/keysgateway/license.key by default) and runs as the calling user.
 # Run by another user they run as that user, without the pepper. token create and kmip-credential create <user> get
 # the pepper file when root runs them and names no pepper; pepper create, config init and help are passed through.
 # A configuration that root writes with config init into /etc/keysgateway gets the owner and mode that install.sh
@@ -143,6 +144,10 @@ case "${1-}" in
         ;;
     pepper)
         exec "$server" "$@"
+        ;;
+    license)
+        # Offline, reads the key file only; the host options go after the user's arguments, as in run_data_command.
+        exec "$server" "$@" --contentRoot "$config"
         ;;
     *)
         # The server itself (normally started by systemd), with any host options given.

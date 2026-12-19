@@ -29,6 +29,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 //   KeysGateway.Server admin <backup|check|rebuild-metadata> ...   offline administration (admin help)
 //   KeysGateway.Server config validate   check the configuration offline, as the server does at start-up
 //   KeysGateway.Server config init --out <file> ...   write a starter configuration (config help)
+//   KeysGateway.Server license check   check the license key file and show what it grants (license help)
 // The language of the messages is set first, so that every message, including configuration errors, uses it.
 LocalizationConfiguration language = GatewayLocalization.ReadSettings(args);
 string? localizationWarning = GatewayLocalization.Warning(GatewayLocalization.Apply(language.Culture, language.LocalizeProtocolMessages), language.Culture);
@@ -88,6 +89,29 @@ if (args.Length >= 1 && args[0] == "config")
     }
 
     return ConfigCommands.Validate(validateConfig!, Environment.GetEnvironmentVariable, Console.Out, Console.Error, validateHost.Configuration, validateHost.Environment.ContentRootPath);
+}
+
+if (args.Length >= 1 && args[0] == "license")
+{
+    if (localizationWarning is not null)
+    {
+        Console.Error.WriteLine(localizationWarning);
+    }
+
+    (List<string> licenseHostArgs, List<string> licenseArgs) = SplitHostOptions(args, 2);
+    if (args.Length < 2 || args[1] != "check")
+    {
+        return LicenseCommands.Other(args[1..], Console.Out, Console.Error);
+    }
+
+    if (licenseArgs.Count > 0)
+    {
+        return LicenseCommands.UnexpectedArgument(licenseArgs[0], Console.Error);
+    }
+
+    // Only the configuration is needed: the command opens no database and starts no host.
+    HostApplicationBuilder licenseHost = Host.CreateApplicationBuilder(licenseHostArgs.ToArray());
+    return LicenseCommands.Check(licenseHost.Configuration, licenseHost.Environment.ContentRootPath, LicenseChecker.Default, Console.Out, Console.Error, TimeProvider.System);
 }
 
 if (args.Length >= 1 && args[0] == "admin")

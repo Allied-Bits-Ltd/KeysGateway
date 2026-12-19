@@ -113,10 +113,18 @@ internal sealed class LicenseMonitor : BackgroundService
         }
     }
 
+    /// <summary>Reads the key file at the configured path and checks it, without logging: the check that start-up, the monitor and <c>license check</c> share.</summary>
+    /// <param name="configuration">The configuration that holds <c>KeysGateway:License:KeyFile</c>.</param>
+    /// <param name="contentRoot">The content root that a relative path is resolved against.</param>
+    /// <param name="checker">The checker.</param>
+    /// <param name="clock">The clock.</param>
+    /// <returns>The result.</returns>
+    internal static LicenseCheckResult Evaluate(IConfiguration configuration, string contentRoot, LicenseChecker checker, TimeProvider clock) =>
+        checker.Check(LicenseKeyFile.ReadConfigured(contentRoot, configuration[LicenseKeyFile.KeyFileSetting]), null, clock);
+
     private static LicenseCheckResult Check(IConfiguration configuration, string contentRoot, LicenseChecker checker, TimeProvider clock, ILogger logger, string trigger)
     {
-        LicenseKeyFileContent content = LicenseKeyFile.ReadConfigured(contentRoot, configuration[LicenseKeyFile.KeyFileSetting]);
-        LicenseCheckResult result = checker.Check(content, null, clock);
+        LicenseCheckResult result = Evaluate(configuration, contentRoot, checker, clock);
         LicenseLog.Write(logger, result, trigger);
         return result;
     }

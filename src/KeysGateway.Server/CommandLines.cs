@@ -9,6 +9,8 @@ internal static class CommandLines
     public const string ConfigHelp = "config help"; // fixed text: a command line
     public const string ConfigValidate = "config validate"; // fixed text: a command line
     public const string KmipCredentialCreate = "kmip-credential create <username> [<pepper-variable>] [--pepper-file <file>]"; // fixed text: a command line
+    public const string LicenseCheck = "license check"; // fixed text: a command line
+    public const string LicenseHelp = "license help"; // fixed text: a command line
     public const string PepperCreate = "pepper create"; // fixed text: a command line
     public const string PepperCreateUsage = "pepper create [--out <file>]"; // fixed text: a command line
     public const string TokenCreate = "token create"; // fixed text: a command line

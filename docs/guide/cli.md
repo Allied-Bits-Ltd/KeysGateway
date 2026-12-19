@@ -12,6 +12,7 @@ entry point is `dotnet /app/KeysGateway.Server.dll`, so the same arguments follo
 | `KeysGateway.Server kmip-credential create <username>` | create a password and hash for a KMIP header credential |
 | `KeysGateway.Server config init --out <file> ...` | write a starter configuration from non-secret inputs |
 | `KeysGateway.Server config validate` | check the configuration offline, as the server does at start-up |
+| `KeysGateway.Server license check` | check the license key file and show what it grants |
 | `KeysGateway.Server admin <command>` | offline administration: `backup`, `check`, `rebuild-metadata`, `help` |
 
 All examples use placeholders. Never paste real tokens, peppers or keys into shell history or tickets.
@@ -252,6 +253,24 @@ bytes) when the gateway starts; the command says so, and `config validate` repor
 |---|---|
 | 0 | the file was written |
 | 2 | usage error: an unknown option, a missing or repeated option or value, a missing backend option, a development backend in Production mode, a missing `--acknowledge-single-copy`, or an existing file without `--force`; nothing is written |
+
+## license check
+
+```text
+KeysGateway.Server license check [--contentRoot <dir>] [--KeysGateway:License:KeyFile <file>]
+```
+
+Checks the license key file as the server does at start-up (the file at `KeysGateway:License:KeyFile`, by default
+`license.key` in the content root) and prints what it grants: the licensee, the license type, the seats, the major
+versions, the updates and the term. The key itself is never printed. The command opens no database, starts no host and
+writes no log events.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the key is valid; the description is printed |
+| 1 | there is no key file |
+| 2 | usage error: an unknown command or argument |
+| 3 | the key is refused, or the file cannot be used (unreadable, empty, too large); the reason is printed on standard error |
 
 ## config validate
 
