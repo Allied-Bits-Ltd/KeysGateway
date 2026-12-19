@@ -13,7 +13,7 @@ public static class LicenseKeyFile
     public const string DefaultFileName = "license.key";
 
     /// <summary>The configuration setting that names the key file.</summary>
-    public const string KeyFileSetting = "KeysGateway:License:KeyFile";
+    public const string KeyFileSetting = "KeysGateway:License:KeyFile"; // fixed text: the configuration path of the setting
 
     // The largest legal text is MaxTextLength characters; a character takes at most 4 bytes in UTF-8 and UTF-16 pairs, plus a 4-byte BOM.
     private const long ByteCap = (4L * LicenseKeyText.MaxTextLength) + 4;

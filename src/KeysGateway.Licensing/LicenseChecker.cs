@@ -46,6 +46,7 @@ public sealed class LicenseChecker
             {
                 Outcome = failed,
                 Source = content.Source,
+                FileLength = content.Length,
                 FileErrorType = content.ErrorType,
                 BuildMajorVersion = majorVersion,
                 BuildReleaseDate = releaseDate,
@@ -61,6 +62,7 @@ public sealed class LicenseChecker
             {
                 Outcome = OutcomeOf(status),
                 Source = content.Source,
+                FileLength = content.Length,
                 Detail = validation.Detail,
                 TrustedLicenseId = status is LicenseValidationStatus.Revoked or LicenseValidationStatus.SignerDistrusted ? validation.LicenseId : null,
                 SignerThumbprint = validation.SignerThumbprint,
@@ -129,11 +131,15 @@ public sealed class LicenseChecker
         {
             Outcome = outcome,
             Source = content.Source,
+            FileLength = content.Length,
+            ExpectedType = expectedType,
             TrustedLicenseId = data.LicenseId,
             SignerThumbprint = license.SignerThumbprint,
             RootThumbprint = license.RootThumbprint,
             LicenseTypeId = data.LicenseTypeId,
             ExpirationDate = data.ExpirationDate,
+            Term = evaluation.Term,
+            IsUpdateEligible = evaluation.IsUpdateEligible,
             VersionFailures = evaluation.VersionFailures,
             MinimumMajorVersion = data.MinimumMajorVersion,
             MajorVersionLimit = data.MajorVersionLimit,

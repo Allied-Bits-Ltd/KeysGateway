@@ -1,3 +1,4 @@
+// fixed-text file: a certificate (PEM) and an OID, not messages
 using AlliedBits.LicenseKeyLib;
 
 namespace KeysGateway.Licensing;

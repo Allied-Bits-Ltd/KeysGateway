@@ -156,6 +156,7 @@ and that no two messages share an ID:
 | 7000–7099 | `KeysGateway.Abstractions` | none yet |
 | 7100–7199 | `KeysGateway.Storage.Sql` | schema, SQL operations |
 | 7200–7299 | `KeysGateway.Storage.Sqlite` | database open, backup, material store |
+| 7300–7399 | `KeysGateway.Licensing` | license key check |
 | 8000–8099 | `KeysGateway.Backends.Aws` | Secrets Manager and KMS calls |
 | 8100–8199 | `KeysGateway.Backends.Azure` | Key Vault calls, credential |
 | 9000–9099 | `KeysGateway.Core` | audit (9001) |
@@ -250,6 +251,12 @@ The events logged today:
 | 6061 | Warning | `Stopping the services that started before the failed start failed too ({ExceptionType}) ...` | follows 6060; the exit code stays as reported |
 | 6062 | Error | `The background service {Service} ended by cancellation while the gateway was running ...` | a stray cancellation ended a background service; the gateway stops with exit code 70 and the service manager restarts it. Report it with the log |
 | 6063 | Information | `KeysGateway stopped while it was starting ({Reason}); the process ends with exit code {ExitCode}.` | `background-service-failed`: a background service, such as the KMIP listener whose port is in use, failed during start-up (exit code 70; the error before it names the service; the service manager restarts the gateway). `stop-requested`: a stop signal arrived during start-up (exit code 0) |
+| 7300 | Information | `License key {Path} accepted: licensee {Licensee}, license type {Type}, seats: {Seats}, latest major version: {LatestMajor}, updates until: {UpdatesUntil}, term: {Term}` | the license key in effect, at start-up and after each change of the configuration or the key file; an evaluation license adds `, evaluation license` after the type. The key itself is never logged |
+| 7301 | Information | `No license key found. The product may be used only for evaluation or under a non-commercial license` | there is no license key file; expected for a non-commercial or trial installation. The path that was looked at is in the Debug event 7310. With a commercial license, put `license.key` next to `appsettings.json` (or set `KeysGateway:License:KeyFile`) |
+| 7302 | Warning | `License key {Path} refused ({Outcome}, detail {Detail}): {Reason}` | the key was read but cannot be used. Outcome `corrupted` (copy error), `unsupported`, `not-genuine`, `withdrawn`, `other-product`, `unknown-type`, `expired` (names the date) or `version-not-covered` (names the restriction, its value and the value of this build); get a new key from Allied Bits. The detail is the code of the validation library. The gateway keeps running |
+| 7303 | Warning | `License key file {Path} cannot be used ({Outcome}, exception type {ExceptionType}): {Reason}` | outcome `unreadable` (permissions, a directory instead of a file, a locked file), `empty` or `too-large`; fix the file |
+| 7304 | Warning | `The license has expired and is in its grace period, which ends on {LastDay}` | follows 7300; renew the license before that day |
+| 7305 | Warning | `The clock ({LocalDate}) is behind the license issue date or the release date of this build; the license is evaluated as of {EffectiveDate}` | follows 7300; the system clock looks set back: correct it |
 | 8120 | Warning | `Key Vault refused to purge the deleted secret {Secret} (purge protection or no purge permission); it stays recoverable until {RecoverableUntil}` | expected with purge protection: the `Purge` destroy policy then leaves the secret recoverable until that date, and the object records it |
 | 8160 | Warning | `The current version of key {Key} changed from {OldVersion} to {NewVersion} ...` | only for a versionless Azure `KeyId`: someone created, imported or rotated a key version, and new data keys are wrapped under it. Expected after a planned rotation; otherwise investigate who can create key versions, and pin a version in `KeyId` |
 | 8161 | Warning | `Wrap with the pinned key {Key} refused: Key Vault answered with version {Version}` | the vault or the SDK used another version than the one pinned in `KeyId`; the wrap failed and nothing was stored |
@@ -599,7 +606,7 @@ file of each project.
 | 6023 | Debug | `Watching the configuration for changes ...` | reloader started |
 | 6024 | Debug | `Reloadable settings applied in {ElapsedMs} ms` | reload duration |
 
-#### Storage and cloud backends
+#### Storage, licensing and cloud backends
 
 | Event | Level | Message (start) | Meaning |
 |---|---|---|---|
@@ -618,6 +625,10 @@ file of each project.
 | 7228 | Debug | `SQLite material database {Path}: the backup records now carry a sequence number ...` | once, when a material database made by an earlier version is opened; retention then orders backups by sequence, not by time |
 | 7226, 7227 | Trace | `SQL {Statement} backup record {Path} ...`, `SQL list backup records ...` | the scheduled backups recorded in the material database (record, forget, list) |
 | 7220–7223 | Trace | `SQL insert material ...`, `SQL select material ...`, `SQL {Statement} material ...`, `SQL list material ...` | material SQL operations; payload length only |
+| 7310 | Debug | `Checking the license key ({Trigger}): {Path}` | start of a license check; trigger `startup`, `configuration-reload`, `key-file-changed` or `command`; the path that is read |
+| 7311 | Trace | `License key file {Path}: {Status}, {Length} bytes` | what reading the file found: `read`, `missing`, `unreadable`, `empty` or `too-large` |
+| 7312 | Debug | `License key validation: {Outcome}, detail {Detail}, license ID {LicenseId}, signer {Signer}, root {Root}` | the validation result; the license ID only when it can be trusted (an authentic or withdrawn key), the signer and root certificate thumbprints when known; `-` when not |
+| 7313 | Debug | `License evaluation: term {Term}, version coverage failures {VersionFailures}, update eligibility {UpdateEligibility}, check took {ElapsedMs} ms` | for an authentic key: term (`perpetual`, `active`, `grace-period`, `expired`), the version restrictions this build fails, and whether the local date is within update eligibility (never a reason to refuse) |
 | 8000 | Debug | `{Service} {Operation} on {Target} succeeded (HTTP {Status}, {ElapsedMs} ms, request {RequestId})` | AWS call succeeded |
 | 8001 | Debug | `{Service} {Operation} on {Target} failed with {ErrorCode} (HTTP {Status}, ...); handled as {Handling}` | AWS error and how the gateway handles it |
 | 8002, 8003 | Debug | `... did not reach the service ...`, `... did not complete within the operation timeout ...` | network failure or deadline |
