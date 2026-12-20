@@ -162,6 +162,34 @@ public sealed class LifecycleTests
     }
 
     [Fact]
+    public async Task A_refused_deletion_is_not_recorded_as_done_and_does_not_stop_the_others()
+    {
+        // A deletion refused while the material still exists was recorded as
+        // "already gone", and a conflict stopped the retirement pass for the whole namespace.
+        FlakyMaterialStore flaky = new() { RefuseDeletion = true };
+        using KeysGateway.TestUtilities.CollectingLoggerFactory logs = new();
+        using ServiceFixture f = new(new NamespaceOptions { AllowDestroy = true, DestroyPolicy = DestroyPolicy.Immediate }, material: flaky);
+        using ManagedObjectService service = new(f.Registry, f.Clock, Microsoft.Extensions.Logging.LoggerFactoryExtensions.CreateLogger<ManagedObjectService>(logs));
+        ManagedObject a = await service.RegisterAsync(Admin(f), ServiceFixture.AesKey("a"), Ct);
+        ManagedObject b = await service.RegisterAsync(Admin(f), ServiceFixture.AesKey("b"), Ct);
+
+        ManagedObject destroyed = await service.DestroyAsync(Admin(f), a.Uid, Ct); // succeeds although the store refuses
+        Assert.Equal(ObjectState.Destroyed, destroyed.State);
+        Assert.False(destroyed.MaterialDeletionRequested);
+        await service.DestroyAsync(Admin(f), b.Uid, Ct);
+
+        Assert.Equal(0, await service.RetireDestroyedMaterialAsync(f.Namespace, Ct));
+        // Both objects were tried in the pass: a warning for each at Destroy, then Debug (event 1372) in the pass.
+        Assert.Equal(2, logs.Entries.Count(e => e.EventId == 1008));
+        Assert.Equal(2, logs.Entries.Count(e => e is { EventId: 1372, Level: Microsoft.Extensions.Logging.LogLevel.Debug }));
+        Assert.False((await service.GetMetadataAsync(Admin(f), a.Uid, Ct)).MaterialDeletionRequested);
+
+        flaky.RefuseDeletion = false;
+        Assert.Equal(2, await service.RetireDestroyedMaterialAsync(f.Namespace, Ct));
+        Assert.True((await service.GetMetadataAsync(Admin(f), a.Uid, Ct)).MaterialDeletionRequested);
+    }
+
+    [Fact]
     public async Task Name_is_reusable_after_destroy_and_locate_skips_the_tombstone()
     {
         using ServiceFixture f = new(new NamespaceOptions { AllowDestroy = true });
@@ -292,6 +320,9 @@ public sealed class LifecycleTests
 
         public bool Fail { get; set; }
 
+        /// <summary>Gets or sets a value indicating whether deletions are refused while the record stays (purge protection).</summary>
+        public bool RefuseDeletion { get; set; }
+
         public MaterialStoreCapabilities Capabilities => inner.Capabilities;
 
         public Task PutAsync(MaterialPartition partition, MaterialRecordId id, ProtectedRecord record, CancellationToken cancellationToken)
@@ -301,7 +332,19 @@ public sealed class LifecycleTests
             => inner.GetAsync(partition, id, cancellationToken);
 
         public Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
-            => Fail ? throw new StorageUnavailableException("down") : inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+        {
+            if (Fail)
+            {
+                throw new StorageUnavailableException("down");
+            }
+
+            if (RefuseDeletion)
+            {
+                throw new StorageConflictException("refused", StorageConflictReason.Refused);
+            }
+
+            return inner.ScheduleDeletionAsync(partition, id, mode, cancellationToken);
+        }
 
         public Task<bool> CancelDeletionAsync(MaterialPartition partition, MaterialRecordId id, CancellationToken cancellationToken)
             => inner.CancelDeletionAsync(partition, id, cancellationToken);

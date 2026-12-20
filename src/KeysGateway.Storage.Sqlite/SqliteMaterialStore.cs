@@ -23,6 +23,10 @@ namespace KeysGateway.Storage.Sqlite;
 /// in Production mode. Records are encrypted envelopes (the store never sees plaintext).</para>
 /// <para>Deletion windows are recorded and enforced on read: a record scheduled for deletion is invisible and is removed
 /// once its window has passed. Records are created once and never overwritten.</para>
+/// <para>Removed records are overwritten in the database (<c>secure_delete</c>). After every removal the write-ahead log
+/// is checkpointed and truncated, so that earlier versions of the removed pages do not stay in the <c>-wal</c> file while
+/// the store is open. A checkpoint that another connection blocks is retried at the next removal or
+/// <see cref="PurgeExpiredAsync"/>.</para>
 /// </remarks>
 public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, IDisposable
 {
@@ -38,7 +42,17 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
             delete_after INTEGER NULL,
             PRIMARY KEY (ns, id)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS kg_backup (
+            path TEXT NOT NULL COLLATE BINARY PRIMARY KEY,
+            created INTEGER NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
         """;
+
+    // A database created before backups had a sequence number gets the column; its earlier records keep 0 and so stay
+    // older than every backup recorded since.
+    private const string BackupSequenceColumnCheck = "SELECT count(*) FROM pragma_table_info('kg_backup') WHERE name = 'seq';"; // fixed text: SQL
+    private const string BackupSequenceColumnAdd = "ALTER TABLE kg_backup ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;"; // fixed text: SQL
 
     private const string StoreKind = "material";
 
@@ -46,6 +60,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
     private readonly string connectionPragmas;
     private readonly TimeProvider time;
     private readonly int busyTimeoutMilliseconds;
+    private volatile bool checkpointPending;
 
     private SqliteMaterialStore(string fullPath, int busyTimeoutMilliseconds, TimeProvider time, Microsoft.Extensions.Logging.ILogger logger)
     {
@@ -55,7 +70,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         this.busyTimeoutMilliseconds = busyTimeoutMilliseconds;
         connectionPragmas = string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"PRAGMA synchronous=FULL; PRAGMA busy_timeout={busyTimeoutMilliseconds};"); // fixed text: SQL
+            $"PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout={busyTimeoutMilliseconds};"); // fixed text: SQL; secure_delete overwrites purged records
         connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = fullPath,
@@ -98,6 +113,7 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         SqliteMaterialStore store = new(fullPath, options.BusyTimeoutMilliseconds, time ?? TimeProvider.System, options.Logger);
         long start = Stopwatch.GetTimestamp();
         store.Logger.LogSqliteOpening(StoreKind, fullPath, options.BusyTimeoutMilliseconds);
+        OwnerOnlyFiles.CreateIfMissing(fullPath); // owner-only from the first byte; SQLite gives its -wal and -shm files the same mode
         await using SqliteConnection connection = await store.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using SqliteCommand wal = connection.CreateCommand();
         wal.CommandText = "PRAGMA journal_mode=WAL;"; // fixed text: SQL
@@ -105,9 +121,49 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         await using SqliteCommand create = connection.CreateCommand();
         create.CommandText = Schema;
         await create.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await UpgradeBackupRecordsAsync(store, connection, cancellationToken).ConfigureAwait(false);
         OwnerOnlyFiles.Restrict(fullPath);
         store.Logger.LogSqliteOpened(StoreKind, fullPath, ElapsedMs(start));
         return store;
+    }
+
+    // Adds the sequence number to the backup records of a database created before it existed. Another process may open
+    // the same database at the same moment, so the check is repeated under the write lock (BEGIN IMMEDIATE) and only
+    // one of them adds the column.
+    private static async Task UpgradeBackupRecordsAsync(SqliteMaterialStore store, SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        if (await HasBackupSequenceAsync(connection, null, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        // Microsoft.Data.Sqlite has no asynchronous BEGIN that takes the deferred flag (its async overloads run synchronously).
+#pragma warning disable CA1849
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+#pragma warning restore CA1849
+        if (await HasBackupSequenceAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        await using SqliteCommand add = connection.CreateCommand();
+        add.Transaction = transaction;
+        add.CommandText = BackupSequenceColumnAdd;
+        await add.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await using SqliteCommand count = connection.CreateCommand();
+        count.Transaction = transaction;
+        count.CommandText = "SELECT count(*) FROM kg_backup;"; // fixed text: SQL
+        long records = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        store.Logger.LogSqliteBackupRecordsUpgraded(store.DatabasePath, records);
+    }
+
+    private static async Task<bool> HasBackupSequenceAsync(SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand check = connection.CreateCommand();
+        check.Transaction = transaction;
+        check.CommandText = BackupSequenceColumnCheck;
+        return Convert.ToInt64(await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) > 0;
     }
 
     /// <inheritdoc/>
@@ -192,6 +248,11 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
             int deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             Logger.LogSqliteMaterialStatement("delete", ns, id.Value, deleted, ElapsedMs(start));
             Logger.LogSqliteMaterialPurged(ns, id.Value, mode.Kind.ToString(), deleted);
+            if (deleted > 0 || checkpointPending)
+            {
+                await CheckpointAsync(connection, "purge").ConfigureAwait(false);
+            }
+
             return now;
         }
 
@@ -278,6 +339,11 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         command.Parameters.AddWithValue("$now", time.GetUtcNow().ToUnixTimeSeconds());
         int removed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         Logger.LogSqliteMaterialExpiredRemoved(removed, ElapsedMs(start));
+        if (removed > 0 || checkpointPending)
+        {
+            await CheckpointAsync(connection, "expired").ConfigureAwait(false);
+        }
+
         return removed;
     }
 
@@ -300,6 +366,69 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         }
 
         Logger.LogSqliteBackupFinished(StoreKind, DatabasePath, destinationPath, ElapsedMs(start), new FileInfo(destinationPath).Length);
+    }
+
+    /// <summary>
+    /// Records a backup file that the caller wrote with <see cref="BackupToAsync"/>, so that retention later deletes only
+    /// files it can find here, never a file someone else put in the backup directory. Each record gets the next sequence
+    /// number, which orders the backups: unlike <paramref name="created"/> it does not depend on the clock.
+    /// </summary>
+    /// <param name="path">The backup file's full path.</param>
+    /// <param name="created">When the backup was made.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public async Task RecordBackupAsync(string path, DateTimeOffset created, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        long start = Stopwatch.GetTimestamp();
+        await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = "INSERT OR REPLACE INTO kg_backup (path, created, seq) VALUES ($path, $created, (SELECT coalesce(max(seq), 0) + 1 FROM kg_backup));"; // fixed text: SQL
+        command.Parameters.AddWithValue("$path", path);
+        command.Parameters.AddWithValue("$created", created.ToUnixTimeSeconds());
+        int rows = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        Logger.LogSqliteBackupRecordStatement("record", path, rows, ElapsedMs(start));
+    }
+
+    /// <summary>
+    /// Lists the backups recorded with <see cref="RecordBackupAsync"/>, the last recorded first. The order is the order in
+    /// which they were recorded, not their time: a clock that once ran ahead cannot make a new backup look older.
+    /// </summary>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The recorded backups.</returns>
+    public async Task<IReadOnlyList<SqliteBackupRecord>> ListBackupsAsync(CancellationToken cancellationToken)
+    {
+        long start = Stopwatch.GetTimestamp();
+        List<SqliteBackupRecord> result = [];
+        await using (SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
+        {
+            await using SqliteCommand select = connection.CreateCommand();
+            select.CommandText = "SELECT path, created, seq FROM kg_backup ORDER BY seq DESC, created DESC, path DESC;"; // fixed text: SQL
+            await using SqliteDataReader reader = await select.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                result.Add(new SqliteBackupRecord(reader.GetString(0), DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(1))) { Sequence = reader.GetInt64(2) });
+            }
+        }
+
+        Logger.LogSqliteBackupRecordList(result.Count, ElapsedMs(start));
+        return result;
+    }
+
+    /// <summary>Removes a backup from the records, after its file was deleted.</summary>
+    /// <param name="path">The path as recorded.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task.</returns>
+    public async Task ForgetBackupAsync(string path, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        long start = Stopwatch.GetTimestamp();
+        await using SqliteConnection connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM kg_backup WHERE path = $path;"; // fixed text: SQL
+        command.Parameters.AddWithValue("$path", path);
+        int rows = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        Logger.LogSqliteBackupRecordStatement("forget", path, rows, ElapsedMs(start));
     }
 
     /// <inheritdoc/>
@@ -339,6 +468,39 @@ public sealed class SqliteMaterialStore : IMaterialStore, IBackendHealthCheck, I
         select.Parameters.AddWithValue("$id", id.Value);
         await using SqliteDataReader reader = await select.ExecuteReaderAsync(ct).ConfigureAwait(false);
         return await reader.ReadAsync(ct).ConfigureAwait(false) ? new ProtectedRecord(reader.GetInt32(0), (byte[])reader[1]) : null;
+    }
+
+    /// <summary>
+    /// Copies the write-ahead log into the database and truncates it, so that the log keeps no earlier version of the
+    /// pages of removed records. Runs after the removal is committed, without the caller's cancellation token: a
+    /// cancelled request must not leave the removed records in the log.
+    /// </summary>
+    private async Task CheckpointAsync(SqliteConnection connection, string reason)
+    {
+        long start = Stopwatch.GetTimestamp();
+        try
+        {
+            await using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);"; // fixed text: SQL
+            await using SqliteDataReader reader = await command.ExecuteReaderAsync(CancellationToken.None).ConfigureAwait(false);
+            bool busy = !await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false) || reader.GetInt64(0) != 0;
+            long frames = busy ? 0 : reader.GetInt64(1);
+            checkpointPending = busy;
+            if (busy)
+            {
+                Logger.LogSqliteMaterialCheckpointBusy(DatabasePath, reason, 0, ElapsedMs(start));
+            }
+            else
+            {
+                Logger.LogSqliteMaterialCheckpointed(DatabasePath, reason, frames, ElapsedMs(start));
+            }
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+        {
+            // SQLITE_BUSY or SQLITE_LOCKED: the removal is committed; the log is truncated at the next opportunity.
+            checkpointPending = true;
+            Logger.LogSqliteMaterialCheckpointBusy(DatabasePath, reason, ex.SqliteErrorCode, ElapsedMs(start));
+        }
     }
 
     private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken ct)

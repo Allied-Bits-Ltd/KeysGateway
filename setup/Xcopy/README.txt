@@ -30,9 +30,39 @@ Get started
    every setting.
 
    The token pepper protects every token and KMIP credential. On Linux and other Unix systems, pepper create writes
-   it readable by its owner only. On Windows the file inherits the permissions of its folder: restrict config\secrets
-   to the account that runs the server and the administrators, for example (in cmd.exe):
-     icacls config\secrets /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+   it readable by its owner only.
+
+   On Windows every file inherits the permissions of its folder, and the defaults are not safe: a folder unpacked
+   under C:\ProgramData lets every local user read it and create files in it, and one unpacked directly under a drive
+   root (such as D:\KeysGateway) lets every signed-in user change it. Any local user could then read the private keys
+   and the data, replace the program, or add config\appsettings.Production.json, which the server loads as
+   configuration (and reloads while it runs). A folder that you create first and lock afterwards is not safe either:
+   in the moment between, another user can open it, keep it open, and later replace it with their own. So create the
+   folder already locked to you and the administrators before you unpack into it. Paste this whole block into
+   PowerShell (Windows PowerShell 5.1 or PowerShell 7); it stops at the first error:
+
+     & {
+     $ErrorActionPreference = 'Stop'
+     $path = 'D:\KeysGateway'
+     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+     if (Test-Path -LiteralPath $path) { throw "$path already exists: choose a new folder." }
+     # You, SYSTEM (SY) and the Administrators (BA) get full control (FA), nobody else any access, nothing is inherited (P).
+     $security = New-Object System.Security.AccessControl.DirectorySecurity
+     $security.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$me)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+     $folder = New-Object System.IO.DirectoryInfo $path
+     if ($PSVersionTable.PSVersion.Major -ge 6) { [System.IO.FileSystemAclExtensions]::Create($folder, $security) } else { $folder.Create($security) }
+     # Create does nothing to a folder or link that someone else created a moment before.
+     $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+     $isLink = (Get-Item -LiteralPath $path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint
+     if ($isLink -or @($me, 'S-1-5-32-544') -notcontains $owner -or (Get-ChildItem -LiteralPath $path -Force)) { throw "$path was created by someone else: delete it and choose a new folder." }
+     Write-Host "$path created and locked."
+     }
+
+   If the block stops because the folder exists, choose a new one. Then unpack the package into the folder; if you
+   have already unpacked it elsewhere, copy it in only now. Every file then inherits the folder's permissions.
+   When a service account runs the server instead, grant that account read and execute on the package folder and
+   modify on data and logs (icacls with full paths). Check with "icacls D:\KeysGateway\config": no BUILTIN\Users,
+   Authenticated Users or Everyone entry may remain.
 
 2. Check it:    run config validate with the configuration folder as the content root:
                   KeysGateway.Server config validate --contentRoot config
@@ -51,6 +81,13 @@ On Linux, make sure KeysGateway.Server and run.sh are executable (the .tar.gz ke
 The user guide is in the docs folder; start with docs/README.md (Installation, Configuration, Operations,
 Troubleshooting and more). The same guide for this version is online at
 @GUIDE_URL@
+
+License key: with a purchased Internal Server or Public Server license, put the key you received from Allied Bits
+into config/license.key (next to appsettings.json; a text file, the key may be pasted as it is). The server then logs
+which license it runs under at start-up and whenever the file changes; without the file it logs that no license key was
+found. Nothing is enforced and the server always starts. Check the file with:
+  KeysGateway.Server license check --contentRoot config
+Noncommercial use and the free trial need no key.
 
 The license terms depend on how you use KeysGateway:
   LICENSE.md                             PolyForm Noncommercial License (noncommercial use) and PolyForm Free

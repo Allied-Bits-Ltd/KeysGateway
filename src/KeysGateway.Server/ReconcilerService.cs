@@ -1,5 +1,6 @@
 using System.Diagnostics;
 
+using KeysGateway.Core.Admin;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Transit;
@@ -11,7 +12,10 @@ namespace KeysGateway.Server;
 /// <summary>
 /// Periodically abandons interrupted registrations and purges their orphaned material, and retires the material of
 /// destroyed objects, destroyed KV versions and destroyed Transit key versions according to the destroy policy, in every
-/// namespace. Safe to run on several instances; the work is idempotent.
+/// namespace. Once after the start and then once a day per namespace it also deletes the material records that failed
+/// writes left behind and that no running instance tracks any more (<see cref="LeftoverSweep"/>). The sweep runs last and
+/// on its own: when it fails or is skipped, the other steps still run in every cycle, and the sweep is tried again after
+/// <see cref="SweepRetryInterval"/>. Safe to run on several instances; the work is idempotent.
 /// </summary>
 internal sealed class ReconcilerService : BackgroundService
 {
@@ -21,6 +25,9 @@ internal sealed class ReconcilerService : BackgroundService
     private readonly NamespaceRegistry registry;
     private readonly GatewayConfiguration config;
     private readonly ILogger<ReconcilerService> logger;
+
+    // When each namespace is next due for a leftover sweep (Stopwatch timestamps); absent means at once (first cycle).
+    private readonly Dictionary<NamespaceId, long> nextSweep = [];
 
     public ReconcilerService(
         ManagedObjectService service, KvService kv, TransitService transit, NamespaceRegistry registry, GatewayConfiguration config, ILogger<ReconcilerService> logger)
@@ -32,6 +39,17 @@ internal sealed class ReconcilerService : BackgroundService
         this.config = config;
         this.logger = logger;
     }
+
+    /// <summary>Gets how often each namespace is swept for leftover records (a day): the sweep reads every document.</summary>
+    internal static TimeSpan SweepInterval { get; } = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// Gets how soon a sweep that failed, or that was skipped because the consistency check found errors, is tried again
+    /// (an hour): such errors are often temporary, such as an eventually consistent listing or a destroy during the check.
+    /// </summary>
+    internal static TimeSpan SweepRetryInterval { get; } = TimeSpan.FromHours(1);
+
+    private static string Format(TimeSpan span) => span.ToString("c", System.Globalization.CultureInfo.InvariantCulture);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -109,7 +127,6 @@ internal sealed class ReconcilerService : BackgroundService
             }
 
             logger.LogReconcileNamespaceDone(id, Stopwatch.GetElapsedTime(started).TotalMilliseconds, abandoned, retired, retiredKv, retiredTransit);
-            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -117,5 +134,37 @@ internal sealed class ReconcilerService : BackgroundService
             logger.LogReconcileNamespaceFailed(id, step, Stopwatch.GetElapsedTime(started).TotalMilliseconds, ex.GetType().Name);
             return false;
         }
+
+        // Last and on its own, so that a sweep that keeps failing (a listing that fails or times out) never holds up the
+        // retirement steps above.
+        await SweepIfDueAsync(id, ns, stoppingToken).ConfigureAwait(false);
+        return true;
+    }
+
+    // The leftover sweep of one namespace, once after the start and then daily; after a failure or a skip, sooner.
+    private async Task SweepIfDueAsync(string id, NamespaceId ns, CancellationToken stoppingToken)
+    {
+        if (nextSweep.TryGetValue(ns, out long due) && Stopwatch.GetTimestamp() < due)
+        {
+            return;
+        }
+
+        long started = Stopwatch.GetTimestamp();
+        TimeSpan delay;
+        string outcome;
+        try
+        {
+            LeftoverSweepResult result = await LeftoverSweep.SweepAsync(registry.GetNamespace(ns), TimeProvider.System, LeftoverSweep.DefaultMinimumAge, logger, stoppingToken).ConfigureAwait(false);
+            logger.LogReconcileStep("sweep-leftovers", id, result.Deleted, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            (delay, outcome) = result.Completed ? (SweepInterval, "completed") : (SweepRetryInterval, "skipped"); // fixed text: machine-readable codes
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            (delay, outcome) = (SweepRetryInterval, "failed"); // fixed text: machine-readable code
+            logger.LogReconcilerSweepFailed(Namespace: id, Error: ex.GetType().Name, Retry: Format(delay));
+        }
+
+        nextSweep[ns] = Stopwatch.GetTimestamp() + (long)(delay.TotalSeconds * Stopwatch.Frequency);
+        logger.LogReconcileSweepScheduled(id, Format(delay), outcome);
     }
 }

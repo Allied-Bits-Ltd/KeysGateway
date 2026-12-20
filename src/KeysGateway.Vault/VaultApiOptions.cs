@@ -31,4 +31,10 @@ public sealed class VaultApiOptions
 
     /// <summary>Gets or sets the maximum request body size in bytes (default 1 MiB).</summary>
     public int MaxRequestBodySize { get; set; } = 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets how many requests of one token may be in progress at once (default 32). Each request holds a body
+    /// buffer and a backend call; further requests of the token get 429 until one finishes.
+    /// </summary>
+    public int MaxConcurrentRequestsPerToken { get; set; } = 32;
 }

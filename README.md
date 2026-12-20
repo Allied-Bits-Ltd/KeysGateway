@@ -18,7 +18,7 @@ leave the gateway (encrypt, decrypt, rewrap, data keys, batches). See
 [Transit keys](docs/guide/concepts.md#transit-keys-vault).
 
 KeysGateway is written in C# for .NET 10. It uses the official AWS and Azure SDKs, Microsoft's .NET and ASP.NET Core
-libraries (including `Microsoft.Data.Sqlite` with SQLite), and the Allied Bits Tlumach library for message
+libraries (including `Microsoft.Data.Sqlite` with SQLite), and the Allied Bits [Tlumach](https://github.com/Allied-Bits-Ltd/tlumach-net) library for message
 translations. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists every component.
 
 ## How it works

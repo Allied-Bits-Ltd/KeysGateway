@@ -61,6 +61,7 @@ public sealed class TransitApiTests : IAsyncLifetime
         AddToken(options, ns, "read", GatewayPermissions.ReadMetadata);
         AddToken(options, ns, "database", GatewayPermissions.DatabaseClient);
         AddToken(options, ns, "kv-only", FullPermissions, "secret");
+        AddToken(options, ns, "no-mounts", FullPermissions | GatewayPermissions.DatabaseClient, string.Empty);
         AddToken(options, ns, "create", GatewayPermissions.Create);
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
@@ -377,6 +378,68 @@ public sealed class TransitApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Batch_AssociatedDataInAnItem_IsRefusedAndNothingIsEncrypted()
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(
+            HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"batch_input\":[{{\"plaintext\":\"{SecretBase64}\",\"associated_data\":\"YWFk\"}}]}}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.DoesNotContain("vault:v1:", response.Text, StringComparison.Ordinal);
+        Assert.Contains(logs.Entries, e => e.EventId == 4203 && e.Message.Contains("associated_data", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(429, 429)]
+    [InlineData(403, 403)]
+    [InlineData(150, 400)]
+    [InlineData(600, 400)]
+    [InlineData(204, 400)] // these three cannot carry the batch results
+    [InlineData(205, 400)]
+    [InlineData(304, 400)]
+    public async Task Batch_PartialFailureCode_IsTheStatusButNotTheAuditOutcome(int requested, int answered)
+    {
+        await CreateAsync("k");
+        string good = await EncryptAsync("k", SecretBase64);
+        string body = $"{{\"batch_input\":[{{\"ciphertext\":\"{good}\"}},{{\"ciphertext\":\"garbage\"}}],\"partial_failure_response_code\":{requested}}}";
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, body);
+        Response allFailed = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"batch_input\":[{{\"ciphertext\":\"garbage\"}}],\"partial_failure_response_code\":{requested}}}");
+
+        Assert.Equal((HttpStatusCode)answered, response.Status);
+        Assert.Equal(SecretBase64, response.Json.GetProperty("data").GetProperty("batch_results")[0].GetProperty("plaintext").GetString());
+        string[] audit = [.. logs.For(RequestAudit.Category).Select(e => e.Message).Where(m => m.Contains("operation=transit-decrypt", StringComparison.Ordinal))];
+        Assert.Equal(2, audit.Length);
+        Assert.StartsWith($"audit outcome=success detail=\"{answered} items=2 failed=1\" ", audit[0], StringComparison.Ordinal);
+        Assert.StartsWith("audit outcome=rejected detail=\"400 items=1 failed=1\" ", audit[1], StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.BadRequest, allFailed.Status);
+    }
+
+    [Theory]
+    [InlineData("/v1/transit/datakey/plaintext/k", "{}")]
+    [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
+    public async Task ResponseWrapping_IsRefusedOnTransitRoutes(string path, string body)
+    {
+        await CreateAsync("k");
+        foreach (string header in (string[])["X-Vault-Wrap-TTL", "X-Vault-Wrap-Format"])
+        {
+            using HttpRequestMessage request = new(HttpMethod.Post, path);
+            request.Headers.Add("X-Vault-Token", Full);
+            request.Headers.Add(header, header == "X-Vault-Wrap-TTL" ? "5m" : "jwt");
+            request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            using HttpResponseMessage response = await http.SendAsync(request, Ct);
+            string text = await response.Content.ReadAsStringAsync(Ct);
+
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("response wrapping is not supported", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("plaintext", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("vault:v1:", text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task Batch_FailedDecryptItem_HasEmptyPlaintext()
     {
         await CreateAsync("k");
@@ -571,6 +634,11 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData("/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\",\"padding_scheme\":\"oaep\"}", "padding_scheme")]
     [InlineData("/v1/transit/decrypt/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\",\"padding_scheme\":\"pkcs1v15\"}]}", "padding_scheme")]
     [InlineData("/v1/transit/datakey/plaintext/k", "{\"padding_scheme\":\"oaep\"}", "padding_scheme")]
+    [InlineData("/v1/transit/datakey/plaintext/k", "{\"associated_data\":\"AAAA\"}", "associated_data")]
+    [InlineData("/v1/transit/datakey/wrapped/k", "{\"associated_data\":\"AAAA\"}", "associated_data")]
+    [InlineData("/v1/transit/encrypt/k", "{\"batch_input\":[{\"plaintext\":\"AAAA\",\"associated_data\":\"AAAA\"}]}", "associated_data")]
+    [InlineData("/v1/transit/decrypt/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\"},{\"ciphertext\":\"vault:v1:AAAA\",\"associated_data\":\"AAAA\"}]}", "associated_data")]
+    [InlineData("/v1/transit/rewrap/k", "{\"batch_input\":[{\"ciphertext\":\"vault:v1:AAAA\",\"associated_data\":\"AAAA\"}]}", "associated_data")]
     public async Task UnsupportedFields_400(string path, string body, string named)
     {
         await CreateAsync("k");
@@ -798,6 +866,12 @@ public sealed class TransitApiTests : IAsyncLifetime
     [InlineData("database", "POST", "/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
     [InlineData("kv-only", "GET", "/v1/transit/keys/k", null)]
     [InlineData("kv-only", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("no-mounts", "GET", "/v1/transit/keys/k", null)]
+    [InlineData("no-mounts", "LIST", "/v1/transit/keys", null)]
+    [InlineData("no-mounts", "POST", "/v1/transit/keys/other", "{}")]
+    [InlineData("no-mounts", "POST", "/v1/transit/encrypt/k", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("no-mounts", "POST", "/v1/transit/encrypt/new", "{\"plaintext\":\"AAAA\"}")]
+    [InlineData("no-mounts", "POST", "/v1/transit/decrypt/k", "{\"ciphertext\":\"vault:v1:AAAA\"}")]
     public async Task Permissions_403(string token, string method, string path, string? body)
     {
         await CreateAsync("k");
@@ -806,6 +880,18 @@ public sealed class TransitApiTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.Forbidden, response.Status);
         Assert.Equal("permission denied", Error(response));
+    }
+
+    [Fact]
+    public async Task Permissions_ATokenWithAnEmptyMountsListReachesTheKvMountsOnly()
+    {
+        // An empty Mounts list covers the namespace's KV mounts; a Transit mount must be named (see Permissions_403).
+        await CreateAsync("k");
+
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/secret/data/app", tokens["no-mounts"], "{\"data\":{\"a\":\"b\"}}")).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", tokens["no-mounts"], $"{{\"plaintext\":\"{SecretBase64}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/created", tokens["no-mounts"], $"{{\"plaintext\":\"{SecretBase64}\"}}")).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(HttpMethod.Get, "/v1/transit/keys/created", Full)).Status); // nothing was auto-created
     }
 
     [Fact]
@@ -855,7 +941,7 @@ public sealed class TransitApiTests : IAsyncLifetime
         Assert.Equal(expected.Length, audit.Length);
         for (int i = 0; i < expected.Length; i++)
         {
-            Assert.Contains($"operation={expected[i].Operation} target={expected[i].Target} ", audit[i], StringComparison.Ordinal);
+            Assert.EndsWith($" operation={expected[i].Operation} target={expected[i].Target}", audit[i], StringComparison.Ordinal);
             Assert.Contains("principal=full", audit[i], StringComparison.Ordinal);
         }
     }
@@ -986,15 +1072,267 @@ public sealed class TransitApiTests : IAsyncLifetime
         Assert.Equal("kv", read.Json.GetProperty("mount_type").GetString());
     }
 
+    [Fact]
+    public async Task Encrypt_EscapedAndNonAsciiBase64_ReadFromTheJsonText()
+    {
+        await CreateAsync("k");
+
+        // JSON escapes are read as the characters they stand for; "\n" is a line break, which Vault skips.
+        Response escaped = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"\\u0064GVz\\ndA==\",\"context\":\"\\u0059WJj\"}");
+        Assert.Equal(HttpStatusCode.OK, escaped.Status);
+        string ciphertext = escaped.Json.GetProperty("data").GetProperty("ciphertext").GetString()!;
+        Response decrypted = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/k", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+        Assert.Equal("dGVzdA==", decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+
+        // The offset of a character that is not Base64 is its byte offset, written plainly or escaped.
+        Assert.Equal("illegal base64 data at input byte 2", Error(await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"aGé=\"}")));
+        Assert.Equal("illegal base64 data at input byte 2", Error(await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, "{\"plaintext\":\"aG\\u00e9=\"}")));
+
+        // The Trace body summary counts the characters of the unescaped text.
+        Assert.Contains(logs.Entries, e => e.EventId == 4201 && e.Message.Contains("plaintext 9, ciphertext 0, context 4", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Batch_WithoutThePermission_RefusedBeforeAnyItemIsRead()
+    {
+        await CreateAsync("k");
+
+        // About 1 MiB of tiny items that are each refused (bad Base64): read item by item, each would log an event.
+        string items = string.Join(",", Enumerable.Repeat("{\"plaintext\":\"!\"}", 55_000));
+        int before = logs.Entries.Count;
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", tokens["decrypt"], "{\"batch_input\":[" + items + "]}");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.Status);
+        Assert.Equal("permission denied", Error(response));
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == 4204);
+        Assert.Equal(LogLevel.Debug, refused.Level);
+        Assert.Contains("by decrypt refused (403)", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("permission-missing (missing: Encrypt)", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries.Skip(before), e => e.EventId is 4201 or 4202 or 4203);
+
+        // The service was not called: it would have logged the missing permission itself.
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 1522);
+    }
+
+    [Theory]
+    [InlineData("POST", "/v1/transit/encrypt/k", "decrypt", "Encrypt", 4204)]
+    [InlineData("PUT", "/v1/transit/decrypt/k", "encrypt", "Decrypt", 4204)]
+    [InlineData("POST", "/v1/transit/rewrap/k", "decrypt", "Encrypt", 4204)]
+    [InlineData("POST", "/v1/transit/datakey/plaintext/k", "decrypt", "Encrypt", 4204)]
+    [InlineData("POST", "/v1/transit/datakey/wrapped/k", "read", "Encrypt", 4204)]
+    [InlineData("POST", "/v1/transit/keys/other", "client", "Create", 4204)]
+    [InlineData("POST", "/v1/transit/keys/k/config", "client", "Lifecycle", 4204)]
+    [InlineData("POST", "/v1/secret/data/app", "read", "Create", 4207)]
+    [InlineData("PATCH", "/v1/secret/data/app", "create", "Read", 4207)]
+    [InlineData("POST", "/v1/secret/metadata/app", "read", "ModifyAttributes", 4207)]
+    [InlineData("POST", "/v1/secret/delete/app", "read", "Lifecycle", 4207)]
+    [InlineData("PUT", "/v1/secret/undelete/app", "read", "Lifecycle", 4207)]
+    [InlineData("POST", "/v1/secret/destroy/app", "database", "Destroy", 4207)]
+    public async Task A_token_without_the_permission_is_refused_before_its_body_is_read(string method, string path, string token, string missing, int eventId)
+    {
+        // The body was read (up to 1 MiB) and parsed before the permission was checked. Here it never completes: a
+        // handler that read it would wait, and the request would get no answer.
+        await CreateAsync("k");
+        int audited = logs.For(RequestAudit.Category).Count;
+        (int status, string body) = await SendWithUnfinishedBodyAsync(method, path, tokens[token], method == "PATCH" ? "application/merge-patch+json" : "application/json");
+
+        Assert.Equal(403, status);
+        Assert.Equal("{\"errors\":[\"permission denied\"]}", body);
+        for (int i = 0; i < 200 && logs.For(RequestAudit.Category).Count == audited; i++)
+        {
+            await Task.Delay(25, Ct); // the audit event follows the answer
+        }
+
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == eventId);
+        Assert.Equal(LogLevel.Debug, refused.Level);
+        Assert.Contains("by " + token + " refused (403) before the request body was read: permission-missing (missing: " + missing + ")", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId is 1122 or 1522); // the service was not called
+
+        // The answer and the audit event are those of a 403 from the service, as for a request without a body.
+        string audit = logs.For(RequestAudit.Category)[^1].Message;
+        audited = logs.For(RequestAudit.Category).Count;
+        Response denied = await SendAsync(HttpMethod.Get, "/v1/transit/keys/k", tokens["encrypt"]);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.Status);
+        Assert.Equal("{\"errors\":[\"permission denied\"]}", denied.Text);
+        Assert.Contains(logs.Entries, e => e.EventId == 1522);
+        for (int i = 0; i < 200 && logs.For(RequestAudit.Category).Count == audited; i++)
+        {
+            await Task.Delay(25, Ct);
+        }
+
+        string serviceAudit = logs.For(RequestAudit.Category)[^1].Message;
+        Assert.StartsWith("audit outcome=denied detail=403 protocol=vault ", audit, StringComparison.Ordinal);
+        Assert.StartsWith("audit outcome=denied detail=403 protocol=vault ", serviceAudit, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_token_with_the_permission_still_waits_for_its_body()
+    {
+        // The control for the test above: with the permission, the request is not answered before its body arrives.
+        await CreateAsync("k");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => SendWithUnfinishedBodyAsync("POST", "/v1/transit/encrypt/k", tokens["encrypt"], "application/json", TimeSpan.FromSeconds(1)));
+    }
+
+    // Sends a request whose body is announced (Content-Length) but never finished, and reads the answer.
+    private async Task<(int Status, string Body)> SendWithUnfinishedBodyAsync(string method, string path, string token, string contentType, TimeSpan? wait = null)
+    {
+        Uri address = http.BaseAddress!;
+        using System.Net.Sockets.TcpClient tcp = new();
+        await tcp.ConnectAsync(address.Host, address.Port, Ct);
+        System.Net.Sockets.NetworkStream stream = tcp.GetStream();
+        string head = $"{method} {path} HTTP/1.1\r\nHost: {address.Authority}\r\nX-Vault-Token: {token}\r\nContent-Type: {contentType}\r\nContent-Length: 100000\r\n\r\n{{\"data\":{{\"a\":";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head), Ct);
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        timeout.CancelAfter(wait ?? TimeSpan.FromSeconds(20));
+        using StreamReader reader = new(stream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        string status = await reader.ReadLineAsync(timeout.Token) ?? string.Empty;
+        int length = 0;
+        bool chunked = false;
+        for (string? line = await reader.ReadLineAsync(timeout.Token); !string.IsNullOrEmpty(line); line = await reader.ReadLineAsync(timeout.Token))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+            {
+                length = int.Parse(line["Content-Length:".Length..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            chunked |= line.Equals("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase);
+        }
+
+        StringBuilder text = new();
+        while (true)
+        {
+            if (chunked)
+            {
+                length = int.Parse(await reader.ReadLineAsync(timeout.Token) ?? "0", System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            char[] part = new char[length];
+            await reader.ReadBlockAsync(part.AsMemory(), timeout.Token);
+            text.Append(part);
+            if (!chunked || length == 0)
+            {
+                break;
+            }
+
+            _ = await reader.ReadLineAsync(timeout.Token); // the line end after the chunk
+        }
+
+        return (int.Parse(status.Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture), text.ToString());
+    }
+
+    [Theory]
+    [InlineData("encrypt", "plaintext\":\"!")]
+    [InlineData("decrypt", "ciphertext\":\"x")]
+    [InlineData("rewrap", "ciphertext\":\"x")]
+    public async Task Batch_OverTheItemLimit_RefusedBeforeAnyItemIsRead(string endpoint, string item)
+    {
+        await CreateAsync("k");
+
+        string items = string.Join(",", Enumerable.Repeat("{\"" + item + "\"}", 1001));
+        int before = logs.Entries.Count;
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/" + endpoint + "/k", Full, "{\"batch_input\":[" + items + "]}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("Too many batch items: 1001 (at most 1000).", Error(response));
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == 4205);
+        Assert.Equal(LogLevel.Debug, refused.Level);
+        Assert.Contains("batch-too-large (1001 items, at most 1000)", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries.Skip(before), e => e.EventId is 4201 or 4202 or 4203);
+    }
+
+    [Theory]
+    [InlineData("a", true)]
+    [InlineData("_", true)]
+    [InlineData("orders-2026.v1_x", true)]
+    [InlineData("A9", true)]
+    [InlineData("a b", false)]
+    [InlineData("a=b", false)]
+    [InlineData("a\"b", false)]
+    [InlineData("a'b", false)]
+    [InlineData("-a", false)]
+    [InlineData("a.", false)]
+    [InlineData(".a", false)]
+    [InlineData("a-", false)]
+    [InlineData("ä", false)]
+    [InlineData("", false)]
+    public void KeyName_AsVaultsNamePattern(string name, bool valid) => Assert.Equal(valid, TransitRequestHandler.IsVaultKeyName(name));
+
+    [Theory]
+    [InlineData("a%20b")]
+    [InlineData("a=b")]
+    [InlineData("a%22b")]
+    [InlineData("-a")]
+    public async Task CreateKey_NameOutsideVaultsPattern_IsAnUnsupportedPath(string name)
+    {
+        Response post = await SendAsync(HttpMethod.Post, "/v1/transit/keys/" + name, Full, "{}");
+        Response put = await SendAsync(HttpMethod.Put, "/v1/transit/keys/" + name, Full);
+
+        foreach (Response response in (Response[])[post, put])
+        {
+            Assert.Equal(HttpStatusCode.NotFound, response.Status);
+            Assert.Equal("unsupported path", Error(response));
+        }
+
+        Assert.Equal(2, logs.Entries.Count(e => e.EventId == 4206 && e.Level == LogLevel.Debug && e.Message.Contains("create-refused", StringComparison.Ordinal)));
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(List, "/v1/transit/keys", Full)).Status);
+
+        // Encrypt does not create such a key either.
+        Response encrypt = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/" + name, Full, $"{{\"plaintext\":\"{SecretBase64}\"}}");
+        Assert.Equal(HttpStatusCode.BadRequest, encrypt.Status);
+        Assert.Equal("encryption key not found", Error(encrypt));
+        Assert.Contains(logs.Entries, e => e.EventId == 4206 && e.Message.Contains("no-auto-create", StringComparison.Ordinal));
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(List, "/v1/transit/keys", Full)).Status);
+    }
+
+    [Fact]
+    public async Task ExistingKey_NameOutsideVaultsPattern_CanStillBeUsedAndDeleted()
+    {
+        // An earlier version created keys with any name the service takes.
+        NamespaceId ns = NamespaceId.Parse("pg-a");
+        GatewayPrincipal principal = new("full", ns, FullPermissions, "token");
+        Assert.True(await app.Services.GetRequiredService<TransitService>().CreateKeyAsync(principal, new TransitMount("transit", ns), "old key=1", new TransitKeySettings(), Ct));
+        const string Path = "/v1/transit/keys/old%20key%3D1";
+
+        Assert.Equal("old key=1", (await SendAsync(HttpMethod.Get, Path, Full)).Json.GetProperty("data").GetProperty("name").GetString());
+        string ciphertext = await EncryptAsync("old%20key%3D1", SecretBase64);
+        Response decrypted = await SendAsync(HttpMethod.Post, "/v1/transit/decrypt/old%20key%3D1", Full, $"{{\"ciphertext\":\"{ciphertext}\"}}");
+        Assert.Equal(SecretBase64, decrypted.Json.GetProperty("data").GetProperty("plaintext").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, Path + "/rotate", Full)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, Path + "/config", Full, "{\"deletion_allowed\":true}")).Status);
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Delete, Path, Full)).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await SendAsync(HttpMethod.Get, Path, Full)).Status);
+    }
+
+    [Fact]
+    public async Task Errors_DuplicatedFieldNameInABatchItem_400()
+    {
+        await CreateAsync("k");
+
+        Response response = await SendAsync(HttpMethod.Post, "/v1/transit/encrypt/k", Full, $"{{\"batch_input\":[{{\"plaintext\":\"{SecretBase64}\",\"plaintext\":\"{SecretBase64}\"}}]}}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.Status);
+        Assert.Equal("invalid value in request body", Error(response));
+        Assert.Contains(logs.Entries, e => e.EventId == 4203 && e.Message.Contains("field plaintext, reason duplicate-field", StringComparison.Ordinal));
+    }
+
     private static string Error(Response response) => response.Json.GetProperty("errors")[0].GetString()!;
 
     private void AddToken(VaultApiOptions options, NamespaceId ns, string name, GatewayPermissions permissions, string? mount = null)
     {
         string token = VaultTokens.Create();
         VaultTokenEntry entry = new() { Name = name, TokenHash = VaultTokens.Hash(Pepper, token), Namespace = ns, Permissions = permissions };
-        if (mount is not null)
+        // Transit mounts are reached only when a token names them; by default a token names both mounts, and an empty
+        // mount leaves the token's Mounts list empty (the namespace's KV mounts only).
+        string[] named = mount switch
         {
-            entry.Mounts.Add(mount);
+            null => ["secret", "transit"],
+            "" => [],
+            _ => [mount],
+        };
+        foreach (string one in named)
+        {
+            entry.Mounts.Add(one);
         }
 
         options.Tokens.Add(entry);

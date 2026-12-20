@@ -23,4 +23,7 @@ public static class RequestOutcome
 
     /// <summary>An integrity check failed or an unexpected error occurred.</summary>
     public const string Error = "error";
+
+    /// <summary>The client went away before the request was answered; the request may or may not have taken effect.</summary>
+    public const string Cancelled = "cancelled";
 }

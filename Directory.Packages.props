@@ -40,6 +40,11 @@
     <PackageVersion Include="AlliedBits.Tlumach" Version="2.2.0" />
   </ItemGroup>
 
+  <!-- Runtime: licence key validation (Allied Bits). -->
+  <ItemGroup>
+    <PackageVersion Include="AlliedBits.LicenseKeyLib" Version="1.0.0" />
+  </ItemGroup>
+
   <!-- Runtime: SQLite metadata store provider. Brings SQLitePCLRaw and native SQLite. -->
   <ItemGroup>
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.16" />

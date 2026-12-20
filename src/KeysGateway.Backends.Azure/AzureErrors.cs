@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 
 using Azure;
 using Azure.Identity;
@@ -144,6 +145,43 @@ internal static class AzureErrors
         => string.IsNullOrEmpty(exception.ErrorCode)
             ? AzureMessages.StatusDetail.Filled(exception.Status)
             : AzureMessages.StatusDetailWithCode.Filled(exception.Status, SafeCode(exception.ErrorCode));
+
+    /// <summary>
+    /// Gets the inner error code of a Key Vault error response (<c>error.innererror.code</c>, for example
+    /// <c>SecretDisabled</c>), reduced to the identifier alphabet, or <see langword="null"/>. Only that one field is read;
+    /// the rest of the body (which may echo the request) is never kept or logged.
+    /// </summary>
+    /// <param name="exception">The exception.</param>
+    /// <returns>The inner error code, or <see langword="null"/>.</returns>
+    public static string? InnerErrorCode(RequestFailedException exception)
+    {
+        const int MaxErrorBody = 16 * 1024;
+        try
+        {
+            if (exception.GetRawResponse() is not { } response)
+            {
+                return null;
+            }
+
+            ReadOnlyMemory<byte> body = response.Content.ToMemory();
+            if (body.Length is 0 or > MaxErrorBody)
+            {
+                return null;
+            }
+
+            using JsonDocument document = JsonDocument.Parse(body);
+            bool found = document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("error", out JsonElement error) && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("innererror", out JsonElement inner) && inner.ValueKind == JsonValueKind.Object
+                && inner.TryGetProperty("code", out JsonElement code) && code.ValueKind == JsonValueKind.String;
+            return found ? SafeCode(document.RootElement.GetProperty("error").GetProperty("innererror").GetProperty("code").GetString() ?? string.Empty) : null;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException or ObjectDisposedException)
+        {
+            // No buffered body, or not JSON: no inner code.
+            return null;
+        }
+    }
 
     private static string Detail(Exception exception) => exception switch
     {

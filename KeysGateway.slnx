@@ -6,6 +6,8 @@
     <Project Path="src/KeysGateway.Core/KeysGateway.Core.csproj" />
     <Project Path="src/KeysGateway.Storage.Sql/KeysGateway.Storage.Sql.csproj" />
     <Project Path="src/KeysGateway.Storage.Sqlite/KeysGateway.Storage.Sqlite.csproj" />
+    <Project Path="src/KeysGateway.Licensing/KeysGateway.Licensing.csproj" />
+    <Project Path="src/KeysGateway.LicenseCheck/KeysGateway.LicenseCheck.csproj" />
     <Project Path="src/KeysGateway.Kmip/KeysGateway.Kmip.csproj" />
     <Project Path="src/KeysGateway.Vault/KeysGateway.Vault.csproj" />
     <Project Path="src/KeysGateway.Server/KeysGateway.Server.csproj" />
@@ -15,6 +17,7 @@
     <Project Path="tests/KeysGateway.Backends.Azure.Tests/KeysGateway.Backends.Azure.Tests.csproj" />
     <Project Path="tests/KeysGateway.Core.Tests/KeysGateway.Core.Tests.csproj" />
     <Project Path="tests/KeysGateway.Kmip.Tests/KeysGateway.Kmip.Tests.csproj" />
+    <Project Path="tests/KeysGateway.Licensing.Tests/KeysGateway.Licensing.Tests.csproj" />
     <Project Path="tests/KeysGateway.Storage.Tests/KeysGateway.Storage.Tests.csproj" />
     <Project Path="tests/KeysGateway.TestUtilities/KeysGateway.TestUtilities.csproj" />
     <Project Path="tests/KeysGateway.Server.Tests/KeysGateway.Server.Tests.csproj" />

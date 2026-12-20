@@ -9,6 +9,10 @@
     file with the file path as its only argument. Its output is discarded, because it may contain secrets; only the
     exit code counts. Each file gets up to 5 attempts. A file counts as signed only when Get-AuthenticodeSignature
     reports Valid, the signer's subject has O=Allied Bits Ltd., and the signature carries a timestamp.
+    A signing command that accounts other than SYSTEM, Administrators, TrustedInstaller and the current user can change
+    (as owner or through an access entry, on the file or on a folder above it) is refused, and so is a PATH with a
+    folder such an account can write to (the command calls signtool by name). The command runs in its own folder with
+    NoDefaultCurrentDirectoryInExePath=1, so that cmd.exe does not look for signtool in the current folder first.
     This script never handles passwords.
     When no signing command is configured, signing is skipped with a message, unless -Require is given (then it fails).
     The script writes $true to the output stream when the files were signed and $false when signing was skipped.
@@ -28,6 +32,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+Import-Module (Join-Path $PSScriptRoot 'Common' 'KgBuild.psm1') -Force
 
 $script:ExpectedOrganization = 'O=Allied Bits Ltd.'
 $script:MaxAttempts = 5
@@ -58,8 +64,9 @@ function Invoke-SignFile {
     $output = @()
     for ($attempt = 1; $attempt -le $script:MaxAttempts; $attempt++) {
         $global:LASTEXITCODE = 0
-        # The output is kept (not shown) and printed only when every attempt failed, so a failure explains itself.
-        $output = @(& $Command $Path 2>&1 | ForEach-Object { "$_" })
+        # The output is discarded unread: it may contain a PIN or password, and the build transcript is kept. Only
+        # the number of lines is reported, so that a silent command can be told from a talkative one.
+        $output = @(Invoke-KgSigningCommand -Command $Command -Arguments @($Path))
         $code = $LASTEXITCODE
         if ($code -ne 0) {
             $last = "the signing command exited with code $code"
@@ -77,24 +84,14 @@ function Invoke-SignFile {
             Start-Sleep -Seconds $script:RetryDelaySeconds
         }
     }
-    if ($output.Count -gt 0) {
-        Write-Host "Output of the signing command (last attempt):"
-        $output | ForEach-Object { Write-Host "  | $_" }
-    }
-    throw "Could not sign $Path after $($script:MaxAttempts) attempts: $last"
+    $lines = $output.Count
+    $output = $null
+    throw "Could not sign $Path after $($script:MaxAttempts) attempts: $last (the signing command wrote $lines lines, not shown because they may contain secrets; run it by hand to see them)"
 }
 
 function Get-SigningCommand {
-    # The signing command, or $null when none is configured. A KEYSGATEWAY_SIGN_PE_CMD that names a missing file is an
-    # error (a typing mistake must not silently give unsigned files); only the default may be absent.
-    $command = $env:KEYSGATEWAY_SIGN_PE_CMD
-    if (-not [string]::IsNullOrWhiteSpace($command)) {
-        if (-not (Test-Path -LiteralPath $command -PathType Leaf)) { throw "KEYSGATEWAY_SIGN_PE_CMD names '$command', which does not exist." }
-        return $command
-    }
-    $command = 'C:\Tools\sign_pe.cmd'
-    if (-not $IsWindows -or -not (Test-Path -LiteralPath $command -PathType Leaf)) { return $null }
-    return $command
+    # The signing command (a full path), or $null when none is configured; see Get-KgPeSigningCommand.
+    return Get-KgPeSigningCommand
 }
 
 function Invoke-SelfTest {
@@ -179,6 +176,38 @@ function Invoke-SelfTest {
         $env:KEYSGATEWAY_SIGN_PE_CMD = $standIn
         Check 'configured command is found' ((Get-SigningCommand) -eq $standIn)
         $env:KEYSGATEWAY_SIGN_PE_CMD = $saved
+
+        # A signing command that other local accounts can change is refused.
+        if ($IsWindows) {
+            $open = Join-Path $work 'open'
+            New-Item -ItemType Directory -Path $open | Out-Null
+            $openCommand = Join-Path $open 'sign.cmd'
+            Set-Content -LiteralPath $openCommand -Encoding ascii -Value '@exit /b 0'
+            & icacls $open /grant '*S-1-1-0:(OI)(CI)M' /Q | Out-Null
+            $message = try { Assert-KgTrustedTool -Path $openCommand -What 'The signing command'; '' } catch { $_.Exception.Message }
+            Check 'a signing command that Everyone can change is refused' ($message -match 'Everyone' -and $message -match 'other local accounts')
+
+            # signtool is found on PATH: a PATH folder that Everyone can write to is refused, with the folder named.
+            $system = [Environment]::SystemDirectory
+            $message = try { Assert-KgSafePath -PathValue "$system;$open"; '' } catch { $_.Exception.Message }
+            Check 'a PATH folder that Everyone can write to is refused' ($message -match [regex]::Escape($open) -and $message -match 'Everyone' -and
+                $message -match "PATH = '$([regex]::Escape($system))'")
+            Check 'a relative PATH folder is refused' (@(Get-KgUnsafePathFolders -PathValue "$system;%SystemRoot%\system32").Count -eq 1)
+            Check 'the system folder alone on PATH passes' (@(Get-KgUnsafePathFolders -PathValue $system).Count -eq 0)
+
+            # The command runs in its own folder, with NoDefaultCurrentDirectoryInExePath=1 (cmd.exe then does not run
+            # programs from the current folder).
+            $probeDir = Join-Path $work 'probe'
+            New-Item -ItemType Directory -Path $probeDir | Out-Null
+            $probe = Join-Path $probeDir 'probe.cmd'
+            $probeOut = Join-Path $work 'probe.txt'
+            Set-Content -LiteralPath $probe -Encoding ascii -Value @('@echo off', ">`"$probeOut`" echo %CD%^|%NoDefaultCurrentDirectoryInExePath%", 'exit /b 0')
+            $before = $env:NoDefaultCurrentDirectoryInExePath
+            [void] (Invoke-KgSigningCommand -Command $probe -Arguments @($target))
+            $seen = if (Test-Path -LiteralPath $probeOut) { (Get-Content -LiteralPath $probeOut -Raw).Trim() } else { '' }
+            Check 'the signing command runs in its own folder with NoDefaultCurrentDirectoryInExePath=1' ($seen -eq "$probeDir|1")
+            Check 'the environment of the build itself is unchanged' ($env:NoDefaultCurrentDirectoryInExePath -eq $before)
+        }
     }
     finally {
         Remove-Item Env:KG_SELFTEST_FAILURES -ErrorAction SilentlyContinue
@@ -212,6 +241,10 @@ try {
         Write-Output $false
         return
     }
+    # The command runs while the signing token is present: refuse one that other local accounts can replace, and a
+    # PATH from which they could have it run their own signtool.
+    Assert-KgTrustedTool -Path $command -What 'The signing command'
+    Assert-KgSafePath
     foreach ($file in $Files) {
         Invoke-SignFile -Command $command -Path (Resolve-Path -LiteralPath $file).Path -Verify { param($p) Test-FileSignature $p }
     }

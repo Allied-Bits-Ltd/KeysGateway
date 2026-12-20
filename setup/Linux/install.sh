@@ -1,14 +1,20 @@
 #!/bin/bash
 # install.sh: installs or upgrades KeysGateway from this bundle (the .deb or .rpm next to this script).
 #
-#   install.sh [--silent] [--license <type>] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>]
-#              [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+#   install.sh [--silent] [--license <type>] [--license-key-file <file|->] [--lang <ll[_CC]>] [--data-dir <dir>]
+#              [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
 #
 # Needs bash 4 or later, root, systemd, apt/dpkg or dnf/yum with rpm, and a machine that matches the bundled package.
 # First it asks which license applies to the use of KeysGateway (noncommercial use, commercial evaluation, a purchased
 # Internal Server license or a purchased Public Server license), shows the text of that license and asks for its
 # acceptance. --license <noncommercial|trial|internal|public> names the license instead and counts as accepting it;
 # --silent needs it (the texts are in licenses/ next to this script).
+# The Internal Server and Public Server licenses need a license key, which bin/keysgateway-license-check (the checker of
+# this build) checks before anything is installed: the installed /etc/keysgateway/license.key may be kept, or a key is
+# read from a file or pasted (interactive), or comes from --license-key-file (a file, or - for standard input; needed
+# with --silent on a first installation). The key goes through a private temporary directory only, never into a command
+# line or the log, and is stored as /etc/keysgateway/license.key (root:keysgateway 0640) after the package is installed;
+# a replaced key, or one left when a license without a key is chosen, is renamed to license.key.old.
 # On a first installation (no /etc/keysgateway/appsettings.json yet) it asks the questions of the Windows installer and
 # writes the configuration with "config init" (or copies --config), installs the token pepper (--pepper-file, or a new
 # one from "pepper create"), validates the configuration and starts the service. An upgrade keeps the configuration,
@@ -103,6 +109,7 @@ original_args=("$@")
 silent=no
 language=
 license_type=
+license_key_source=
 data_dir=
 config_source=
 pepper_source=
@@ -138,7 +145,7 @@ while [ $# -gt 0 ]; do
         --no-deps) no_deps=yes ;;
         --upgrade) upgrade_only=yes ;;
         -h | --help) usage; exit 0 ;;
-        --lang | --license | --data-dir | --config | --pepper-file)
+        --lang | --license | --license-key-file | --data-dir | --config | --pepper-file)
             if [ $# -eq 0 ] || [ -z "$1" ]; then
                 problems+=("$(msg ShOptionNeedsValue Option="$option")")
                 continue
@@ -151,6 +158,7 @@ while [ $# -gt 0 ]; do
                         *) problems+=("$(msg ShLicenseInvalid Value="$1")") ;;
                     esac
                     ;;
+                --license-key-file) license_key_source=$1 ;;
                 --data-dir) data_dir=$1 ;;
                 --config) config_source=$1 ;;
                 --pepper-file) pepper_source=$1 ;;
@@ -301,10 +309,12 @@ strip_slashes() {
 }
 
 # check_data_dir <dir>: the data directory must be safe to give to the service: not a system directory, every existing
-# parent owned by root and writable by nobody else (so no other user can replace it), and an existing directory must
-# be empty or hold KeysGateway data. Prints the problem and returns 1 when it cannot be used.
+# parent owned by root and writable by nobody else (so no other user can replace it), an existing directory not
+# writable by its group or others, everything in it owned by root or keysgateway, writable by nobody else and not a
+# link (so no other user can have planted or still change a store or a backup), and an existing directory other than
+# the default must be empty or hold KeysGateway data. Prints the problem and returns 1 when it cannot be used.
 check_data_dir() {
-    local dir=$1 parent owner mode entry
+    local dir=$1 parent owner mode entry service_uid
     if ! is_safe_path "$dir"; then
         warn ShDataDirInvalid Path="$dir"
         return 1
@@ -335,6 +345,21 @@ check_data_dir() {
     if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
         warn ShDataDirInvalid Path="$dir"
         return 1
+    fi
+    if [ -d "$dir" ]; then
+        mode=$(stat -c %a "$dir") || return 1
+        if (((8#$mode & 8#022) != 0)); then
+            warn ShDataDirWritable Path="$dir" Mode="$mode"
+            return 1
+        fi
+        # The service user may not exist yet (first installation): then only root may own the entries.
+        service_uid=$(id -u keysgateway 2> /dev/null) || service_uid=0
+        entry=$(find "$dir" -mindepth 1 \( -type l -o \( ! -uid 0 ! -uid "$service_uid" \) -o -perm /022 \) -print -quit) \
+            || return 1
+        if [ -n "$entry" ]; then
+            warn ShDataDirForeignEntry Path="$dir" Entry="$entry"
+            return 1
+        fi
     fi
     if [ -d "$dir" ] && [ "$dir" != "$default_data_dir" ]; then
         owner=$(stat -c %U "$dir") || return 1
@@ -587,6 +612,584 @@ choose_license() {
     log "License type: $license_type (the user accepted its terms)."
 }
 
+# ------------------------------------------------------------------------------------------------ license key
+
+readonly checker_name=bin/keysgateway-license-check
+readonly checker=$here/$checker_name
+readonly license_key_target=$config_dir/license.key
+readonly license_key_old=$config_dir/license.key.old
+# A key file that is copied into the private directory before it is checked (a key is about 1,200 characters); a
+# larger one is checked where it is, and the checker says why it is refused.
+readonly key_copy_limit=65536
+checker_ready=no
+key_dir=
+# What happens to /etc/keysgateway/license.key after the package is installed: store (key_file), keep, retire or none.
+key_action=none
+key_file=
+# The result of the last check_license_key: the checker's exit code and its key=value lines.
+check_rc=0
+declare -gA check_values=()
+
+# key_interactive: true when the user can be asked about the key (not --silent, not --upgrade, a terminal).
+key_interactive() {
+    [ "$silent" = no ] && [ "$upgrade_only" = no ] && [ -t 0 ]
+}
+
+key_installed() {
+    [ -e "$license_key_target" ] || [ -L "$license_key_target" ]
+}
+
+# check_key_paths: /etc/keysgateway, license.key and (when a key is installed) license.key.old must not be links or
+# other than a directory and regular files, as for the other files the script writes.
+check_key_paths() {
+    local path
+    if [ -L "$config_dir" ] || { [ -e "$config_dir" ] && [ ! -d "$config_dir" ]; }; then
+        warn ShLinkRefused Path="$config_dir"
+        return 1
+    fi
+    for path in "$license_key_target" "$license_key_old"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+            warn ShLinkRefused Path="$path"
+            return 1
+        fi
+        key_installed || break
+    done
+    return 0
+}
+
+# shellcheck disable=SC2317 # called through the EXIT trap
+remove_key_dir() {
+    if [ -n "$key_dir" ]; then
+        rm -rf -- "$key_dir"
+        key_dir=
+    fi
+}
+
+# make_key_dir: the private directory (0700, made under umask 077) for the key input and the checker's error output,
+# removed when the script exits (an earlier EXIT trap still runs).
+make_key_dir() {
+    local previous
+    [ -z "$key_dir" ] || return 0
+    if ! key_dir=$(umask 077 && mktemp -d --tmpdir keysgateway-key.XXXXXXXX) || [ -z "$key_dir" ]; then
+        key_dir=
+        log "Could not create a temporary directory for the license key."
+        warn CommonLicenseKeyCheckerFailed LogFile="$log_file"
+        exit 1
+    fi
+    previous=$(trap -p EXIT)
+    if [ -n "$previous" ]; then
+        eval "set -- $previous"
+        # shellcheck disable=SC2064 # the earlier handler is added as it is now
+        trap "remove_key_dir; $3" EXIT
+    else
+        trap remove_key_dir EXIT
+    fi
+    # Ctrl-C and termination end the script through exit, so that the EXIT trap removes the directory.
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    log "Temporary directory for the license key: $key_dir"
+}
+
+# has_libssl: true when the dynamic linker knows libssl.so.3 or libssl.so.1.1 (the checker's .NET cryptography loads
+# one of them). Without ldconfig it cannot tell, and the checker simply runs.
+has_libssl() {
+    local tool listing
+    tool=$(command -v ldconfig 2> /dev/null) || tool=
+    if [ -z "$tool" ] && [ -x /sbin/ldconfig ]; then
+        tool=/sbin/ldconfig
+    fi
+    [ -n "$tool" ] || return 0
+    listing=$("$tool" -p 2> /dev/null) || listing=
+    [[ $listing =~ libssl\.so\.(3|1\.1)[[:space:]] ]]
+}
+
+# ensure_checker_dependencies: the checker of this bundle must match SHA256SUMS, and OpenSSL must be installed before
+# it runs: the package that depends on it is not installed yet. The library is installed with the package manager
+# (libssl3t64, libssl3 or libssl1.1, whichever apt knows first; openssl-libs with dnf or yum); --no-deps refuses.
+ensure_checker_dependencies() {
+    local expected actual candidate='' p rc=0
+    [ "$checker_ready" = no ] || return 0
+    expected=$(awk -v n="$checker_name" '$2 == n || $2 == "*" n { print $1; exit }' "$here/SHA256SUMS")
+    actual=
+    if [ -f "$checker" ]; then
+        actual=$(sha256sum < "$checker" | awk '{ print $1 }')
+    fi
+    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+        warn ShChecksumMismatch File="$checker_name"
+        exit 1
+    fi
+    if ! has_libssl; then
+        if [ "$kind" = deb ]; then
+            for p in libssl3t64 libssl3 libssl1.1; do
+                if apt-cache show --no-all-versions "$p" > /dev/null 2>&1; then
+                    candidate=$p
+                    break
+                fi
+            done
+            [ -n "$candidate" ] || candidate=libssl3
+        else
+            candidate=openssl-libs
+        fi
+        log "libssl.so.3 and libssl.so.1.1 are not installed (ldconfig -p); the license check needs $candidate."
+        if [ "$no_deps" = yes ]; then
+            warn ShLicenseKeyNeedsOpenssl Package="$candidate"
+            exit 1
+        fi
+        umask 022
+        if [ "$kind" = deb ]; then
+            run env DEBIAN_FRONTEND=noninteractive apt-get install -y "$candidate" || rc=$?
+        else
+            run "$rpm_tool" install -y "$candidate" || rc=$?
+        fi
+        umask 077
+        if [ "$rc" -ne 0 ]; then
+            warn ShPackageFailed LogFile="$log_file"
+            exit 1
+        fi
+    fi
+    checker_ready=yes
+}
+
+# cv <name>: a value of the last check (empty when the checker did not print it).
+cv() {
+    printf '%s' "${check_values[$1]-}"
+}
+
+# check_ran: true when the checker ran and decided (exit code 0 or 10..18); anything else means it could not run.
+check_ran() {
+    [ "$check_rc" -eq 0 ] || { [ "$check_rc" -ge 10 ] && [ "$check_rc" -le 18 ]; }
+}
+
+# check_license_key <file> <internal|public>: runs the checker of this build on a key file (only paths on its command
+# line), sets check_rc and check_values and logs the outcome (never the key text: the checker prints none).
+check_license_key() {
+    local file=$1 type=$2 output='' line name errors summary
+    check_rc=0
+    check_values=()
+    log "> $(printf '%q ' "$checker" --key-file "$file" --type "$type")"
+    output=$(kg_run_closed "$checker" --key-file "$file" --type "$type" < /dev/null 2> "$key_dir/check.err") || check_rc=$?
+    while IFS= read -r line; do
+        name=${line%%=*}
+        if [[ $line == *=* && $name =~ ^[A-Za-z]+$ ]]; then
+            check_values[$name]=${line#*=}
+        fi
+    done <<< "$output"
+    # Standard error holds a usage line, the type of an unexpected error or a message of the runtime; never key text.
+    errors=$(head -c 2000 "$key_dir/check.err" 2> /dev/null | tr -s '\n' ' ') || errors=
+    rm -f -- "$key_dir/check.err"
+    [ -z "$errors" ] || log "License checker (standard error): $errors"
+    summary="License check of $file for the license type $type: exit code $check_rc, outcome ${check_values[outcome]:-none}"
+    [ -z "$(cv detail)" ] || summary+=" ($(cv detail))"
+    if [ "$check_rc" -eq 0 ]; then
+        summary+=", licensee $(cv licensee), type $(cv type), seats $(cv seats), term $(cv term), expires $(cv expires),"
+        summary+=" updates until $(cv updatesUntil), latest major $(cv latestMajor), evaluation $(cv evaluation), clock behind $(cv clockBehind)"
+    elif [ "$check_rc" -eq 18 ]; then
+        summary+=", version failures $(cv versionFailures), minimum $(cv minimumMajor), limit $(cv majorLimit),"
+        summary+=" release date limit $(cv releaseDateLimit), build $(cv buildMajor) released $(cv buildReleaseDate)"
+    fi
+    [ -z "$(cv fileError)" ] || summary+=", file error $(cv fileError)"
+    check_ran || summary+="; the license checker could not run"
+    log "$summary."
+}
+
+# license_type_name <internal|public|1|2>: the translated name of a license type.
+license_type_name() {
+    case "$1" in
+        internal | 1) msg CommonLicenseKeyTypeInternal ;;
+        public | 2) msg CommonLicenseKeyTypePublic ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# license_details: the translated details of the key of the last (valid) check.
+license_details() {
+    local seats latest updates term
+    seats=$(cv seats)
+    if [[ $seats == -* ]]; then
+        seats=$(msg CommonLicenseKeySeatsUnlimited)
+    elif [ "$seats" = 0 ]; then
+        seats=$(msg CommonLicenseKeySeatsCountry)
+    fi
+    latest=$(cv latestMajor)
+    [ -n "$latest" ] || latest=$(msg CommonLicenseKeyAnyVersion)
+    updates=$(cv updatesUntil)
+    [ -n "$updates" ] || updates=$(msg CommonLicenseKeyUpdatesUnlimited)
+    term=$(cv term)
+    if [ "${term,,}" = graceperiod ] && [ -n "$(cv graceUntil)" ]; then
+        term=$(msg CommonLicenseKeyTermGrace Date="$(cv graceUntil)")
+    elif [ -n "$(cv expires)" ]; then
+        term=$(msg CommonLicenseKeyTermExpires Date="$(cv expires)")
+    else
+        term=$(msg CommonLicenseKeyTermPerpetual)
+    fi
+    # The licensee last: its text is not searched for the other placeholders.
+    msg CommonLicenseKeyValid Type="$(license_type_name "$(cv type)")" Seats="$seats" LatestMajor="$latest" \
+        UpdatesUntil="$updates" Term="$term" Licensee="$(cv licensee)"
+    if [ "$(cv evaluation)" = true ]; then
+        msg CommonLicenseKeyEvaluation
+    fi
+    if [ "$(cv clockBehind)" = true ]; then
+        msg CommonLicenseKeyClockBehind Today="$(cv localToday)" Effective="$(cv effectiveToday)"
+    fi
+}
+
+# license_refusal <path>: the translated reason why the last check refused the key (the path names the file the user
+# gave), or that the checker could not run.
+license_refusal() {
+    local failures reasons='' limit
+    if ! check_ran || [ "$check_rc" -eq 0 ]; then
+        msg CommonLicenseKeyCheckerFailed LogFile="$log_file"
+        return
+    fi
+    case "$(cv outcome)" in
+        missing | unreadable) msg CommonLicenseKeyUnreadable Path="$1" ;;
+        empty) msg CommonLicenseKeyEmpty ;;
+        too-large) msg CommonLicenseKeyTooLarge ;;
+        corrupted) msg CommonLicenseKeyCorrupted ;;
+        unsupported) msg CommonLicenseKeyUnsupported ;;
+        not-genuine) msg CommonLicenseKeyNotGenuine ;;
+        withdrawn) msg CommonLicenseKeyWithdrawn ;;
+        other-product) msg CommonLicenseKeyOtherProduct ;;
+        unknown-type) msg CommonLicenseKeyUnknownType ;;
+        type-mismatch)
+            msg CommonLicenseKeyTypeMismatch KeyType="$(license_type_name "$(cv licenseType)")" \
+                Selected="$(license_type_name "$license_type")"
+            ;;
+        expired) msg CommonLicenseKeyExpired Date="$(cv expired)" ;;
+        version-not-covered)
+            failures=",$(cv versionFailures),"
+            if [[ $failures == *,below-minimum,* ]]; then
+                reasons=$(msg CommonLicenseKeyVersionBelowMinimum Minimum="$(cv minimumMajor)" Build="$(cv buildMajor)")
+            fi
+            if [[ $failures == *,limit-reached,* ]]; then
+                # The limit is exclusive: a limit of 3 covers the versions 2.x and below.
+                limit=$(cv majorLimit)
+                [[ $limit =~ ^[0-9]{1,9}$ ]] && limit=$((10#$limit - 1))
+                reasons=${reasons:+$reasons; }$(msg CommonLicenseKeyVersionLimitReached Latest="$limit" Build="$(cv buildMajor)")
+            fi
+            if [[ $failures == *,released-after-limit,* ]]; then
+                reasons=${reasons:+$reasons; }$(msg CommonLicenseKeyVersionReleasedAfter Limit="$(cv releaseDateLimit)" Build="$(cv buildReleaseDate)")
+            fi
+            msg CommonLicenseKeyVersionNotCovered Reason="$reasons"
+            ;;
+        *) msg CommonLicenseKeyCheckerFailed LogFile="$log_file" ;;
+    esac
+}
+
+# tell <stdout|stderr> <text>: prints a text that is already translated and logs it.
+tell() {
+    if [ "$1" = stderr ]; then
+        printf '%s\n' "$2" >&2
+    else
+        printf '%s\n' "$2"
+    fi
+    log "$2"
+}
+
+# copy_key_input <file|-> <copy>: the file to check. The input (standard input, a pipe such as <(...), a device or a
+# regular file) is copied into the private directory, at most key_copy_limit + 1 bytes: the copy is what is checked
+# and stored, so the bytes checked are the bytes stored. A directory, an unreadable file and a regular file larger than
+# key_copy_limit are checked where they are (the checker says why it refuses them; such a file is never stored, see
+# key_checked_copy).
+copy_key_input() {
+    local size
+    if [ "$1" = - ]; then
+        head -c $((key_copy_limit + 1)) > "$2" || true
+        printf '%s\n' "$2"
+        return 0
+    fi
+    if [ -d "$1" ] || [ ! -r "$1" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    if [ -f "$1" ] && size=$(stat -L -c %s -- "$1" 2> /dev/null) && [ "$size" -gt "$key_copy_limit" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    if head -c $((key_copy_limit + 1)) -- "$1" > "$2" 2> /dev/null; then
+        printf '%s\n' "$2"
+    else
+        # Not readable after all: an empty copy, which the checker refuses (a partly read pipe is never checked again).
+        : > "$2"
+        printf '%s\n' "$2"
+    fi
+}
+
+# key_checked_copy <file>: true when the checked file is a copy in the private directory (only such a file is stored).
+key_checked_copy() {
+    [ -n "$key_dir" ] && [[ $1 == "$key_dir"/* ]]
+}
+
+# key_refusal <file> <path>: the reason why the key in <file> (given as <path>) is not used: the checker's refusal, or,
+# for a file that was checked where it is and still found valid, that it is too large to be copied.
+key_refusal() {
+    if [ "$check_rc" -eq 0 ]; then
+        log "The key in $1 was checked where it is (not copied); it is not stored."
+        msg CommonLicenseKeyTooLarge
+    else
+        license_refusal "$2"
+    fi
+}
+
+# looks_like_path <answer>: true for an answer that may be shown and logged as a path. A license key line has neither
+# "/" nor "." (Crockford Base32, a few symbols and hyphens).
+looks_like_path() {
+    [[ $1 =~ ^[A-Za-z0-9._/+@~-]+$ && ( $1 == */* || $1 == *.* ) ]]
+}
+
+# read_pasted_key <file>: reads the pasted key into the file, line by line, until an empty line (after the first line
+# of text) or the end of the input (Ctrl-D). Lines of any length; the key is only echoed by the terminal.
+read_pasted_key() {
+    local line started=no xtrace=no
+    : > "$1"
+    msg ShLicenseKeyPastePrompt
+    # No trace of the key lines, also under bash -x.
+    [[ $- != *x* ]] || xtrace=yes
+    { set +x; } 2> /dev/null
+    while true; do
+        if ! IFS= read -r line; then
+            [ -z "$line" ] || printf '%s\n' "$line" >> "$1"
+            break
+        fi
+        if [ -z "${line//[[:space:]]/}" ]; then
+            [ "$started" = no ] || break
+            continue
+        fi
+        started=yes
+        printf '%s\n' "$line" >> "$1"
+    done
+    line=
+    [ "$xtrace" = no ] || set -x
+    log "Question: $(msg ShLicenseKeyPastePrompt) -> $(wc -c < "$1") bytes"
+}
+
+# ask_unlogged <variable> <prompt> <pattern>: reads one line like ask, but logs the answer only when it matches the
+# pattern: an answer at a menu or path prompt may be a key pasted at the wrong moment.
+ask_unlogged() {
+    local answer
+    read -r -p "$2: " answer || exit 1
+    printf -v "$1" '%s' "$answer"
+    if [[ $answer =~ $3 ]]; then
+        log "Question: $2 -> $answer"
+    else
+        log "Question: $2 -> (${#answer} characters, not logged)"
+    fi
+}
+
+cancel_installation() {
+    say ShInstallCancelled
+    exit 1
+}
+
+# ask_refusal_choice: after a refused key; returns 0 for another key, 3 for the license choice; cancel exits.
+ask_refusal_choice() {
+    local choice
+    msg ShLicenseKeyRefusedMenu
+    while true; do
+        ask_unlogged choice "$(msg ShBackendChoice)" '^[1-3]$'
+        case "$choice" in
+            1) return 0 ;;
+            2) return 3 ;;
+            3) cancel_installation ;;
+        esac
+    done
+}
+
+# accept_key <file>: the checked key is stored after the package is installed; its details are shown.
+accept_key() {
+    key_file=$1
+    key_action=store
+    tell stdout "$(license_details)"
+}
+
+# ask_license_key: the menu (a key file, a pasted key, back, cancel) until a key is valid. Returns 0 (key_file is set),
+# or 3 for "back to the license choice"; cancel exits.
+ask_license_key() {
+    local choice path shown file rc
+    while true; do
+        echo
+        msg CommonLicenseKeyPrompt
+        msg ShLicenseKeyMenu
+        ask_unlogged choice "$(msg ShBackendChoice)" '^[1-4]$'
+        case "$choice" in
+            1)
+                # Only the path of an existing file is logged, and only something that looks like a path is shown:
+                # anything else may be key text pasted at the wrong prompt.
+                read -r -p "$(msg ShLicenseKeyPathPrompt): " path || exit 1
+                if [ -n "$path" ] && [ -e "$path" ]; then
+                    log "Question: $(msg ShLicenseKeyPathPrompt) -> $path"
+                else
+                    log "Question: $(msg ShLicenseKeyPathPrompt) -> (${#path} characters, not an existing file; not logged)"
+                fi
+                shown=$path
+                looks_like_path "$path" || shown="(${#path})"
+                if [ -z "$path" ]; then
+                    continue
+                elif [[ $path != /* ]]; then
+                    msg ShPathNotAbsolute Path="$shown"
+                    continue
+                elif [ ! -e "$path" ]; then
+                    msg ShLicenseKeyFileNotFound Path="$shown"
+                    continue
+                fi
+                file=$(copy_key_input "$path" "$key_dir/input.key")
+                ;;
+            2)
+                file=$key_dir/input.key
+                read_pasted_key "$file"
+                path=$file
+                ;;
+            3) return 3 ;;
+            4) cancel_installation ;;
+            *) continue ;;
+        esac
+        check_license_key "$file" "$license_type"
+        if [ "$check_rc" -eq 0 ] && key_checked_copy "$file"; then
+            accept_key "$file"
+            return 0
+        fi
+        tell stdout "$(key_refusal "$file" "$path")"
+        rc=0
+        ask_refusal_choice || rc=$?
+        [ "$rc" -ne 3 ] || return 3
+    done
+}
+
+# obtain_license_key: the key for license_type (internal or public): --license-key-file, else the installed key (kept
+# when it covers this build; asked interactively), else the menu. Without anyone to ask, a refused key ends the script
+# (exit 1) and a missing one is a usage error (exit 2). Returns 0, or 3 for "back to the license choice".
+obtain_license_key() {
+    local source file rc
+    check_key_paths || exit 1
+    # What cannot work without anyone to ask stops before anything (OpenSSL included) is installed.
+    if ! key_interactive; then
+        if [ -z "$license_key_source" ] && ! key_installed; then
+            if [ "$silent" = yes ] || [ "$upgrade_only" = yes ]; then
+                warn ShLicenseKeyRequired
+            else
+                warn ShNeedsTerminal
+            fi
+            exit 2
+        fi
+        if [ -n "$license_key_source" ] && [ "$license_key_source" != - ] && [ ! -e "$license_key_source" ]; then
+            warn ShLicenseKeyFileNotFound Path="$license_key_source"
+            exit 1
+        fi
+    fi
+    ensure_checker_dependencies
+    make_key_dir
+    if [ -n "$license_key_source" ]; then
+        source=$license_key_source
+        # Used once: after a refusal the user enters another key.
+        license_key_source=
+        if [ "$source" != - ] && [ ! -e "$source" ]; then
+            warn ShLicenseKeyFileNotFound Path="$source"
+        else
+            file=$(copy_key_input "$source" "$key_dir/input.key")
+            check_license_key "$file" "$license_type"
+            if [ "$check_rc" -eq 0 ] && key_checked_copy "$file"; then
+                log "The license key from --license-key-file $source is stored as $license_key_target."
+                accept_key "$file"
+                return 0
+            fi
+            tell stderr "$(key_refusal "$file" "$source")"
+            key_interactive || exit 1
+            rc=0
+            ask_refusal_choice || rc=$?
+            [ "$rc" -ne 3 ] || return 3
+        fi
+    elif key_installed; then
+        check_license_key "$license_key_target" "$license_type"
+        if [ "$check_rc" -eq 0 ]; then
+            if ! key_interactive || ask_yes_no "$(msg CommonLicenseKeyKeepInstalled Licensee="$(cv licensee)" Type="$(license_type_name "$(cv type)")")" y; then
+                log "The installed license key $license_key_target is kept."
+                key_action=keep
+                tell stdout "$(license_details)"
+                return 0
+            fi
+        elif key_interactive; then
+            # A key of the other license type does not matter: the user chose another type.
+            if ! check_ran || [ "$(cv outcome)" != type-mismatch ]; then
+                say CommonLicenseKeyInstalledNotCovered
+                tell stdout "$(license_refusal "$license_key_target")"
+            fi
+        else
+            check_ran && warn CommonLicenseKeyInstalledNotCovered
+            tell stderr "$(license_refusal "$license_key_target")"
+            warn ShLicenseKeyRequired
+            exit 1
+        fi
+    fi
+    ask_license_key
+}
+
+# decide_key_retirement: a license without a key while a key is installed: the key is renamed to license.key.old after
+# the package is installed, interactively only after a yes. Returns 3 for "back to the license choice" (no).
+decide_key_retirement() {
+    key_installed || return 0
+    check_key_paths || exit 1
+    if key_interactive && ! ask_yes_no "$(msg CommonLicenseKeyRetireQuestion Path="$license_key_old")" y; then
+        log "The installed license key is kept; back to the license choice."
+        return 3
+    fi
+    log "A license without a license key was chosen: the installed key $license_key_target will be renamed to $license_key_old."
+    key_action=retire
+}
+
+# select_license: the license (choose_license) and, for internal and public, its key; "back" chooses again.
+select_license() {
+    local rc
+    while true; do
+        choose_license
+        key_action=none
+        key_file=
+        rc=0
+        case "$license_type" in
+            internal | public)
+                obtain_license_key || rc=$?
+                ;;
+            *)
+                if [ -n "$license_key_source" ]; then
+                    log "--license-key-file is ignored: the license $license_type has no license key."
+                    license_key_source=
+                fi
+                decide_key_retirement || rc=$?
+                ;;
+        esac
+        [ "$rc" -ne 0 ] || return 0
+        license_type=
+    done
+}
+
+# store_license_key <file>: the checked key as /etc/keysgateway/license.key (root:keysgateway 0640, readable by the
+# service); a different installed key is renamed to license.key.old first, the same key is kept as it is.
+store_license_key() {
+    check_key_paths || return 1
+    if [ ! -d "$config_dir" ]; then
+        warn ShLinkRefused Path="$config_dir"
+        return 1
+    fi
+    if [ -f "$license_key_target" ]; then
+        if [ "$(sha256sum < "$1")" = "$(sha256sum < "$license_key_target")" ]; then
+            log "$license_key_target already holds this license key; it is kept as it is."
+            return 0
+        fi
+        retire_license_key || return 1
+    fi
+    log "Storing the license key ($(wc -c < "$1") bytes) as $license_key_target."
+    run install -o root -g keysgateway -m 0640 "$1" "$license_key_target" || return 1
+    say ShLicenseKeyStored Path="$license_key_target"
+}
+
+# retire_license_key: renames /etc/keysgateway/license.key to license.key.old (an older one is replaced).
+retire_license_key() {
+    check_key_paths || return 1
+    [ -f "$license_key_target" ] || return 0
+    run mv -f -T -- "$license_key_target" "$license_key_old" || return 1
+    say CommonLicenseKeyRetired Path="$license_key_old"
+}
+
 backend=
 init_args=()
 certificate_files=()
@@ -774,7 +1377,7 @@ fi
 if [ -n "$pepper_source" ] && (((8#$(stat -L -c %a "$pepper_source") & 8#044) != 0)); then
     warn ShPepperSourceReadable Path="$pepper_source" Target="$pepper_target"
 fi
-choose_license
+select_license
 if [ "$configured" = no ] && [ "$upgrade_only" = no ] && [ -z "$config_source" ] && [ "$silent" = no ]; then
     ask_configuration
 fi
@@ -848,6 +1451,12 @@ if [ "$rc" -ne 0 ]; then
     exit 1
 fi
 run systemctl daemon-reload || true
+# The license key, now that the package has made /etc/keysgateway and the group keysgateway (the gateway notices the
+# change of the key file and checks it again).
+case "$key_action" in
+    store) store_license_key "$key_file" || exit 1 ;;
+    retire) retire_license_key || exit 1 ;;
+esac
 # The package installs the user guide; its online copy is at the release tag of the installed version.
 installed_build=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/keysgateway/build-manifest.json 2> /dev/null || true)
 if [ -n "$installed_build" ]; then

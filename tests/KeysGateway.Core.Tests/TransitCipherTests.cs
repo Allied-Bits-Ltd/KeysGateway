@@ -110,6 +110,27 @@ public sealed class TransitCipherTests
         Assert.Equal(plaintext, decrypted.Span.ToArray());
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(32)]
+    [InlineData(4097)]
+    public void Decrypt_IntoKeyMaterial_RoundTripsFromASliceOfALargerBuffer(int length)
+    {
+        // The plaintext is decrypted straight into the pinned buffer of the returned KeyMaterial.
+        byte[] key = RandomNumberGenerator.GetBytes(32);
+        byte[] plaintext = RandomNumberGenerator.GetBytes(length);
+        byte[] payload = TransitCipher.Encrypt(key, plaintext);
+        byte[] framed = [0xAA, .. payload, 0xBB];
+
+        using KeyMaterial? decrypted = TransitCipher.Decrypt(key, framed.AsMemory(1, payload.Length));
+
+        Assert.NotNull(decrypted);
+        Assert.Equal(length, decrypted.Length);
+        Assert.Equal(plaintext, decrypted.Span.ToArray());
+        framed[^2] ^= 0x01; // the tag
+        Assert.Null(TransitCipher.Decrypt(key, framed.AsMemory(1, payload.Length)));
+    }
+
     [Fact]
     public void Encrypt_UsesFreshNonce()
     {

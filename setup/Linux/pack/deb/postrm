@@ -1,6 +1,7 @@
 #!/bin/sh
 # keysgateway postrm: reloads systemd. Nothing under /etc/keysgateway or /var/lib/keysgateway is deleted, not even on
-# purge (the configuration, the token pepper and the data are not the package's files); purge says where they are.
+# purge (the configuration, the token pepper, the license key and the data are not the package's files); purge says
+# where they are.
 set -eu
 
 case "$1" in
@@ -15,7 +16,7 @@ case "$1" in
         fi
         dropin=/etc/systemd/system/keysgateway.service.d/data-dir.conf
         echo "KeysGateway was removed. These were kept; delete them yourself when they are no longer needed:"
-        echo "  configuration, certificates and token pepper: /etc/keysgateway"
+        echo "  configuration, certificates, token pepper and license key (license.key): /etc/keysgateway"
         echo "  data: /var/lib/keysgateway"
         if [ -f "$dropin" ]; then
             sed -n 's/^ReadWritePaths=\(.*\)$/  data (custom directory): \1/p' "$dropin"

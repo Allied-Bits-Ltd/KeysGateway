@@ -1,0 +1,7 @@
+<Project>
+  <!--
+    Empty on purpose. MSBuild imports the first Directory.Build.targets it finds in the project's folder or a folder
+    above it; this one ends that search at the repository root, so that no file in a folder above the checkout is
+    imported into the build.
+  -->
+</Project>

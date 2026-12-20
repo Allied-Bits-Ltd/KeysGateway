@@ -30,7 +30,13 @@ namespace KeysGateway.Backends.Azure;
 /// <para><b>Versions:</b> the versioned key identifier returned by the service is recorded in every
 /// <see cref="WrappedKey"/>, and unwrapping uses exactly that version, so KEK rotation never breaks old records.
 /// A wrapped key must name a version of the configured key in the configured vault; anything else is refused, so a
-/// tampered record cannot direct the gateway's credential at another vault or key.</para>
+/// tampered record cannot direct the gateway's credential at another vault or key. The identifier used for the call
+/// is rebuilt from the configured vault and key name and the record's version, which must be 32 hexadecimal digits;
+/// a record with any other form (a query, extra path segments, another port) is refused.</para>
+/// <para><b>Pinning:</b> a versioned <see cref="AzureKeyVaultKeyProtectorOptions.KeyId"/> pins the key version: every
+/// wrap and every health check uses that version, and a wrap result naming another version is refused. This is the
+/// recommended form: with a versionless identifier, anyone who can create or import a version of the key (without
+/// being able to unwrap) decides the key that new DEKs are wrapped under.</para>
 /// <para><b>Local wrap:</b> for RSA keys the SDK fetches the public key once and wraps locally; unwrap always runs in
 /// the vault, where every call is audited. A local wrap succeeds even when the key is disabled or deleted, which would
 /// create material that cannot be read until the key is usable again. So when <see cref="CheckHealthAsync"/> finds the
@@ -39,7 +45,9 @@ namespace KeysGateway.Backends.Azure;
 /// purge protection off and outages do not refuse wraps: they do not show that the key is unusable.</para>
 /// <para><b>Rotation:</b> with a versionless key identifier, <see cref="CheckHealthAsync"/> compares the key's current
 /// version with the version the last wrap used; when the key has been rotated, it replaces the wrap client, so new
-/// wraps use the new version from the next health check on (the server runs it on a fixed interval).</para>
+/// wraps use the new version from the next health check on (the server runs it on a fixed interval). Every change of
+/// the current version seen by a health check is logged as a warning (event 8160) with the old and new versions, so
+/// that an unexpected new version can be investigated.</para>
 /// </remarks>
 public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthCheck
 {
@@ -54,6 +62,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 
     private const int BindingLength = 16;
     private const int MaxCachedUnwrapClients = 64;
+    private const int VersionLength = 32;
     private static readonly byte[] BindingLabel = "kg-azure/1"u8.ToArray();
 
     private readonly bool followsCurrentVersion;
@@ -71,6 +80,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
     private CryptographyClient wrapClient;
     private string? wrapVersion;
     private string? wrapRefusal;
+    private string? observedVersion;
 
     /// <summary>Initializes a new instance of the <see cref="AzureKeyVaultKeyProtector"/> class.</summary>
     /// <param name="options">The options.</param>
@@ -154,15 +164,23 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
                 keyUri,
                 "wrap",
                 cancellationToken).ConfigureAwait(false);
-            if (result.EncryptedKey is not { Length: > 0 } || TryParseVersionedKeyId(result.KeyId) is not { } versioned)
+            if (result.EncryptedKey is not { Length: > 0 } || TryParseVersion(result.KeyId) is not { } version)
             {
                 throw new CryptographicException(AzureMessages.KeyIncompleteWrapResult.CurrentValue);
             }
 
-            Volatile.Write(ref wrapVersion, new KeyVaultKeyIdentifier(versioned).Version);
-            logger.LogAzureKeyWrapped(dek.Length, result.KeyId, algorithmName, result.EncryptedKey.Length);
+            if (!followsCurrentVersion && !string.Equals(version, keyIdentifier.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                // A pinned version must never be replaced, not even by what the service reports.
+                logger.LogAzureKeyWrapOtherVersion(keyUri, version);
+                throw new CryptographicException(AzureMessages.KeyWrapOtherVersion.CurrentValue);
+            }
 
-            return new WrappedKey(ProviderName, result.KeyId, algorithmName, result.EncryptedKey);
+            Volatile.Write(ref wrapVersion, version);
+            string recorded = VersionedKeyId(version).AbsoluteUri;
+            logger.LogAzureKeyWrapped(dek.Length, recorded, algorithmName, result.EncryptedKey.Length);
+
+            return new WrappedKey(ProviderName, recorded, algorithmName, result.EncryptedKey);
         }
         finally
         {
@@ -189,7 +207,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             throw new CryptographicException(AzureMessages.KeyUnsupportedAlgorithm.CurrentValue);
         }
 
-        if (TryParseVersionedKeyId(wrapped.KeyId) is not { } versionedKeyId)
+        if (TryParseVersion(wrapped.KeyId) is not { } version)
         {
             LogUnwrapRejected("other-key", wrapped);
             throw new CryptographicException(AzureMessages.KeyWrappedKeyOtherKey.CurrentValue);
@@ -201,6 +219,8 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             throw new CryptographicException(AzureMessages.KeyWrappedKeyEmpty.CurrentValue);
         }
 
+        // Rebuilt from the configured vault and key name: nothing but the validated version comes from the record.
+        Uri versionedKeyId = VersionedKeyId(version);
         CryptographyClient client = GetUnwrapClient(versionedKeyId);
         byte[] ciphertext = wrapped.Ciphertext.ToArray();
         string target = versionedKeyId.AbsoluteUri;
@@ -321,6 +341,7 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
             logger.LogAzureKeyWrapsResumed(keyUri);
         }
 
+        ObserveVersion(kek.Properties.Version);
         FollowRotation(kek.Properties.Version);
         BackendHealthStatus status = problems.Count == 0 ? BackendHealthStatus.Healthy : BackendHealthStatus.Unsafe;
         if (logger.IsEnabled(LogLevel.Debug))
@@ -400,7 +421,8 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
 
     private static KeyVaultKeyIdentifier Identifier(Uri? keyId)
     {
-        if (keyId is null || !IsKeyUri(keyId) || !KeyVaultKeyIdentifier.TryCreate(keyId, out KeyVaultKeyIdentifier identifier))
+        if (keyId is null || !IsKeyUri(keyId) || !KeyVaultKeyIdentifier.TryCreate(keyId, out KeyVaultKeyIdentifier identifier)
+            || (!string.IsNullOrEmpty(identifier.Version) && !IsVersion(identifier.Version)))
         {
             throw new ArgumentException(AzureMessages.KeyIdInvalid.CurrentValue, nameof(keyId));
         }
@@ -408,10 +430,19 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         return identifier;
     }
 
-    /// <summary>Checks for an absolute https URI in the "keys" collection (the SDK parser accepts any collection).</summary>
+    /// <summary>
+    /// Checks for an absolute https URI in the "keys" collection (the SDK parser accepts any collection), without user
+    /// information, query or fragment, with the key name and at most a version as further path segments.
+    /// </summary>
     private static bool IsKeyUri(Uri uri)
         => uri.IsAbsoluteUri && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
-            && uri.AbsolutePath.StartsWith("/keys/", StringComparison.OrdinalIgnoreCase);
+            && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0
+            && uri.AbsolutePath.StartsWith("/keys/", StringComparison.OrdinalIgnoreCase)
+            && uri.AbsolutePath.TrimEnd('/').Split('/').Length is 3 or 4;
+
+    /// <summary>Checks the form of a key version: 32 hexadecimal digits, as Key Vault and Managed HSM issue them.</summary>
+    private static bool IsVersion(string version)
+        => version.Length == VersionLength && version.All(char.IsAsciiHexDigit);
 
     private static Uri ValidatedKeyId(AzureKeyVaultKeyProtectorOptions options, TokenCredential credential)
     {
@@ -494,19 +525,45 @@ public sealed class AzureKeyVaultKeyProtector : IKeyProtector, IBackendHealthChe
         return problems;
     }
 
-    private Uri? TryParseVersionedKeyId(string? keyId)
+    /// <summary>
+    /// Returns the version named by a versioned identifier of the configured key in the configured vault (same host
+    /// and port), or null for anything else.
+    /// </summary>
+    private string? TryParseVersion(string? keyId)
     {
         if (!Uri.TryCreate(keyId, UriKind.Absolute, out Uri? uri)
             || !IsKeyUri(uri)
             || !KeyVaultKeyIdentifier.TryCreate(uri, out KeyVaultKeyIdentifier identifier)
-            || string.IsNullOrEmpty(identifier.Version)
+            || identifier.Version is not { } version
+            || !IsVersion(version)
             || !string.Equals(identifier.Name, keyIdentifier.Name, StringComparison.OrdinalIgnoreCase)
-            || Uri.Compare(identifier.VaultUri, keyIdentifier.VaultUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+            || Uri.Compare(uri, keyIdentifier.VaultUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
         {
             return null;
         }
 
-        return uri;
+        return version;
+    }
+
+    /// <summary>Builds the identifier of a version of the configured key from the configured vault and key name.</summary>
+    private Uri VersionedKeyId(string version) => new(keyIdentifier.VaultUri, "keys/" + keyIdentifier.Name + "/" + version);
+
+    /// <summary>
+    /// Warns when the current version of a versionless key differs from the one the previous health check (or, before
+    /// the first one, the last wrap) saw: someone created, imported or rotated a version, and new wraps will use it.
+    /// </summary>
+    private void ObserveVersion(string? currentVersion)
+    {
+        if (!followsCurrentVersion || string.IsNullOrEmpty(currentVersion))
+        {
+            return;
+        }
+
+        string? previous = Interlocked.Exchange(ref observedVersion, currentVersion) ?? Volatile.Read(ref wrapVersion);
+        if (previous is not null && !string.Equals(previous, currentVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            logger.LogAzureKeyVersionChanged(keyUri, previous, currentVersion);
+        }
     }
 
     /// <summary>

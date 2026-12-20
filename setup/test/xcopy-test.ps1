@@ -11,6 +11,9 @@
        and check that the configuration and the data survive and that the server starts again.
     3. With -DockerContext: the Linux package is started in an ubuntu:24.04 container on that Docker context and its
        health endpoint is probed from inside the container.
+    4. With -DockerContext (unless -SkipImage): the server image (src/KeysGateway.Server/Dockerfile) is built on that
+       context with --build-arg RELEASE_DATE (the UTC date of the HEAD commit) and runs `admin help`; a build without
+       RELEASE_DATE must fail, saying that RELEASE_DATE is missing.
     The Development key is generated per run and set only in the environment of the processes this script starts.
 .PARAMETER ArtifactsDir
     The artifacts directory of the build under test. Default: <repository>/artifacts.
@@ -22,6 +25,8 @@
     Only the package checks.
 .PARAMETER DockerImage
     Image for the container test. Default: ubuntu:24.04.
+.PARAMETER SkipImage
+    With -DockerContext: skip the server image build test.
 #>
 [CmdletBinding()]
 param(
@@ -29,7 +34,8 @@ param(
     [string] $DockerContext,
     [switch] $SkipUpgrade,
     [switch] $SkipRun,
-    [string] $DockerImage = 'ubuntu:24.04'
+    [string] $DockerImage = 'ubuntu:24.04',
+    [switch] $SkipImage
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -127,6 +133,7 @@ foreach ($rid in $rids) {
     Check "$rid no .pdb" (@($files | Where-Object { (& $leaf $_) -like '*.pdb' }).Count -eq 0)
     Check "$rid no documentation .xml" (@($files | Where-Object { (& $leaf $_) -like '*.xml' }).Count -eq 0)
     Check "$rid no web.config" (@($files | Where-Object { (& $leaf $_) -eq 'web.config' }).Count -eq 0)
+    Check "$rid no licence checker (it ships only in the installers)" (@($files | Where-Object { (& $leaf $_) -like 'KeysGateway.LicenseCheck*' }).Count -eq 0)
     foreach ($pattern in (Get-KgDeniedPatterns)) {
         Check "$rid no $pattern" (@($files | Where-Object { (& $leaf $_) -like $pattern }).Count -eq 0)
     }
@@ -157,6 +164,8 @@ foreach ($rid in $rids) {
         Check "$rid manifest version equals Directory.Build.props" ($manifest.version -eq $version)
         Check "$rid manifest rid" ($manifest.rid -eq $rid)
         Check "$rid manifest has a signed flag" ($null -ne $manifest.PSObject.Properties['signed'])
+        $releaseDate = if ($null -eq $manifest.PSObject.Properties['releaseDate']) { '' } elseif ($manifest.releaseDate -is [DateTime]) { $manifest.releaseDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { "$($manifest.releaseDate)" }
+        Check "$rid manifest has a release date (yyyy-MM-dd)" $(try { Assert-KgReleaseDateText $releaseDate; $true } catch { $false }) $releaseDate
         Check "$rid manifest file count" ($manifest.fileCount -eq @(Get-ChildItem -LiteralPath (Join-Path $temp $root) -Recurse -File | Where-Object { $_.Name -ne 'build-manifest.json' }).Count)
         $readme = [System.IO.File]::ReadAllText((Join-Path $temp $root 'README.txt'))
         Check "$rid README.txt names the online guide of this version" ($readme.Contains((Get-KgGuideUrl -Version $version)) -and -not $readme.Contains('@GUIDE_URL@'))
@@ -501,6 +510,38 @@ echo "STOPPED exit code $code"
 }
 elseif (-not $DockerContext) {
     $skipped.Add('Linux container run test (no -DockerContext)')
+}
+
+# ---------------------------------------------------------------- 4. Server image
+if ($DockerContext -and -not $SkipImage) {
+    Write-Host "Server image build test (Docker context '$DockerContext')"
+    if ($DockerContext -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') { throw "'$DockerContext' is not a valid Docker context name." }
+    $docker = Resolve-Docker
+    if (-not $docker) { throw 'docker was not found.' }
+    $env:MSYS_NO_PATHCONV = '1'
+    # The same date as `TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d` in the Dockerfile's build command.
+    $imageDate = Get-KgReleaseDate
+    $image = 'keysgateway-xcopy-test:' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $dockerfile = Join-Path $repo 'src' 'KeysGateway.Server' 'Dockerfile'
+    try {
+        $output = @(& $docker --context $DockerContext build -q -f $dockerfile --build-arg "RELEASE_DATE=$imageDate" -t $image $repo 2>&1 | ForEach-Object { "$_" })
+        $built = $LASTEXITCODE -eq 0
+        if (-not $built) { $output | Select-Object -Last 15 | ForEach-Object { Write-Host "    $_" } }
+        Check "the image builds with RELEASE_DATE=$imageDate" $built
+        if ($built) {
+            $output = @(& $docker --context $DockerContext run --rm $image admin help 2>&1 | ForEach-Object { "$_" })
+            Check 'the image runs admin help' ($LASTEXITCODE -eq 0) ($output | Select-Object -Last 5 | Out-String)
+        }
+        # Without the date the build stops at the check (the restore layer is cached from the build above).
+        $output = @(& $docker --context $DockerContext build -f $dockerfile -t "$image-nodate" $repo 2>&1 | ForEach-Object { "$_" })
+        Check 'a build without RELEASE_DATE fails, saying that RELEASE_DATE is missing' ($LASTEXITCODE -ne 0 -and ($output -join "`n") -match 'RELEASE_DATE must be') ($output | Select-Object -Last 5 | Out-String)
+    }
+    finally {
+        & $docker --context $DockerContext image rm -f $image "$image-nodate" 2>&1 | Out-Null
+    }
+}
+elseif (-not $DockerContext) {
+    $skipped.Add('Server image build test (no -DockerContext)')
 }
 
 Write-Host ''

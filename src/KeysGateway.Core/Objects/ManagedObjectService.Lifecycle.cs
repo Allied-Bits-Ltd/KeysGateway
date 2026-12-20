@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 
 using KeysGateway.Core.Protection;
@@ -22,10 +23,17 @@ namespace KeysGateway.Core.Objects;
 public sealed partial class ManagedObjectService
 {
     private const int MaxCasAttempts = 8;
+
+    // How many objects whose material retirement the backend refuses are remembered, so that event 1008 is a warning
+    // once per object and process rather than on every reconciler pass. Beyond this the set starts over.
+    private const int MaxRefusedRetirementsTracked = 10000;
     private const string OpActivate = "activate";
     private const string OpRevoke = "revoke";
     private const string OpDestroy = "destroy";
     private const string OpUpdateAttributes = "update-attributes";
+
+    // Namespace and object identifiers of destroyed objects whose material retirement was refused (see LogRetirementRefused).
+    private readonly ConcurrentDictionary<string, byte> refusedRetirements = new(StringComparer.Ordinal);
 
     /// <summary>Generates a new symmetric key (KMIP Create).</summary>
     /// <param name="principal">The authenticated principal.</param>
@@ -207,6 +215,12 @@ public sealed partial class ManagedObjectService
         {
             logger.LogMaterialRetirementDeferred(destroyed.Uid, ns.Id.Value);
         }
+        catch (StorageConflictException ex)
+        {
+            // The object is destroyed; the backend refused a step of the material's retirement. Reporting the Destroy
+            // as failed would be wrong; the reconciler retries.
+            LogRetirementRefused(ns, destroyed.Uid, ex);
+        }
 
         return destroyed;
     }
@@ -271,22 +285,45 @@ public sealed partial class ManagedObjectService
                 throw new InvalidOperationException(CoreMessages.AttributeChangeOutOfScope.CurrentValue);
             }
 
-            ValidateNames(ns, changed);
+            ValidateNames(ns, obj, changed);
             logger.LogObjectAttributesChanging(
                 obj.Uid, ns.Id.Value, changed.Names.Count, changed.Names.Count(n => IndexOf(obj.Names, n) < 0), changed.Groups.Count, datesChanged);
             List<int> generations = [];
+            List<(string Name, int Generation)> claims = [];
             for (int i = 0; i < changed.Names.Count; i++)
             {
                 int existing = IndexOf(obj.Names, changed.Names[i]);
-                generations.Add(existing >= 0 && existing < obj.NameGenerations.Count
-                    ? obj.NameGenerations[existing]
-                    : await ClaimNameAsync(ns, nsKeys, changed.Names[i], obj.Uid, now, cancellationToken).ConfigureAwait(false));
+                if (existing >= 0 && existing < obj.NameGenerations.Count)
+                {
+                    generations.Add(obj.NameGenerations[existing]);
+                    continue;
+                }
+
+                int generation = await ClaimNameAsync(ns, nsKeys, changed.Names[i], obj.Uid, now, cancellationToken).ConfigureAwait(false);
+                generations.Add(generation);
+                claims.Add((changed.Names[i], generation));
             }
 
             ManagedObject updated = changed with { Revision = obj.Revision + 1, LastChange = now, NameGenerations = generations };
             MetaKey key = ObjectKey(ns, obj.Uid);
-            if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, updated), tag, cancellationToken).ConfigureAwait(false) is not null)
+            if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, updated), tag, cancellationToken).ConfigureAwait(false) is { } newTag)
             {
+                // The document now shows the new names: look again for another holder that claimed concurrently. Not
+                // cancellable: a client that went away between the write and the look could leave a name held twice.
+                try
+                {
+                    foreach ((string name, int generation) in claims)
+                    {
+                        await EnsureSoleHolderAsync(ns, nsKeys, name, obj.Uid, generation, now, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (GatewayException ex) when (ex.Error == GatewayError.DuplicateName)
+                {
+                    // Not cancellable: a client that went away must not leave the claimed names behind.
+                    await WithdrawNamesAsync(ns, nsKeys, obj, updated, newTag, [.. claims.Select(c => c.Name)], CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
+
                 if (updated.State != obj.State)
                 {
                     logger.LogObjectStateTransition(obj.Uid, ns.Id.Value, OpUpdateAttributes, obj.State, updated.State, updated.Revision);
@@ -347,23 +384,64 @@ public sealed partial class ManagedObjectService
         int advanced = 0;
         foreach (MetaEntry entry in pending)
         {
-            ManagedObject obj = SignedDocuments.Verify<ManagedObject>(nsKeys, entry.Key, entry.Document.Body);
+            // One failing object (a corrupt document, a record the backend refuses to change) must not stop the
+            // retirement of the others; it is retried on the next pass.
+            ManagedObject obj;
+            try
+            {
+                obj = SignedDocuments.Verify<ManagedObject>(nsKeys, entry.Key, entry.Document.Body);
+            }
+            catch (GatewayException ex) when (ex.Error == GatewayError.IntegrityFailure)
+            {
+                logger.LogObjectReconcileSkippedInvalid(entry.Key.Key, ns.Id.Value);
+                continue;
+            }
+
             try
             {
                 if (await AdvanceDestroyedAsync(ns, nsKeys, obj, entry.ETag, now, cancellationToken).ConfigureAwait(false) is not null)
                 {
                     advanced++;
+                    refusedRetirements.TryRemove(RetirementKey(ns, obj.Uid), out _);
                 }
             }
             catch (StorageUnavailableException)
             {
                 logger.LogMaterialRetirementDeferred(obj.Uid, ns.Id.Value);
             }
+            catch (StorageConflictException ex)
+            {
+                LogRetirementRefused(ns, obj.Uid, ex);
+            }
         }
 
         logger.LogObjectRetirementPass(ns.Id.Value, pending.Count, advanced);
         return advanced;
     }
+
+    /// <summary>
+    /// Logs a refused step of a destroyed object's material retirement: as a warning the first time for the object in
+    /// this process, at Debug on the following reconciler passes, so that a backend that keeps refusing does not fill
+    /// the log.
+    /// </summary>
+    private void LogRetirementRefused(GatewayNamespace ns, string uid, StorageConflictException ex)
+    {
+        if (refusedRetirements.Count >= MaxRefusedRetirementsTracked)
+        {
+            refusedRetirements.Clear();
+        }
+
+        if (refusedRetirements.TryAdd(RetirementKey(ns, uid), 0))
+        {
+            logger.LogMaterialRetirementRefused(uid, ns.Id.Value, ex.Reason.ToString());
+        }
+        else
+        {
+            logger.LogMaterialRetirementStillRefused(uid, ns.Id.Value, ex.Reason.ToString());
+        }
+    }
+
+    private static string RetirementKey(GatewayNamespace ns, string uid) => ns.Id.Value + "/" + uid;
 
     private static ManagedObject Tombstone(ManagedObject obj, ObjectState state, DateTimeOffset now, DestroyPolicy policy) => obj with
     {
@@ -404,7 +482,7 @@ public sealed partial class ManagedObjectService
                 recoverable = await ns.Material.ScheduleDeletionAsync(partition, recordId, mode, ct).ConfigureAwait(false);
                 logger.LogObjectMaterialDeletionRequested(recordId.Value, obj.Uid, mode.Kind, mode.WindowDays, Timestamp(recoverable));
             }
-            catch (StorageConflictException)
+            catch (StorageConflictException ex) when (ex.Reason != StorageConflictReason.Refused)
             {
                 recoverable = null; // already gone
                 logger.LogObjectMaterialAlreadyGone(recordId.Value, obj.Uid);
@@ -479,7 +557,7 @@ public sealed partial class ManagedObjectService
         // been activated seconds earlier.
     }
 
-    private static void ValidateNames(GatewayNamespace ns, ManagedObject obj)
+    private static void ValidateNames(GatewayNamespace ns, ManagedObject current, ManagedObject obj)
     {
         if (obj.Names.Count > ns.Options.MaxNamesPerObject)
         {
@@ -489,6 +567,14 @@ public sealed partial class ManagedObjectService
         if (obj.Names.Distinct(StringComparer.Ordinal).Count() != obj.Names.Count)
         {
             throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.ObjectAlreadyHasName.GetValue(c)));
+        }
+
+        // An object stored before the limit existed may hold more groups: it can lose groups, but gain none, while it
+        // is above the limit.
+        if (obj.Groups.Count > ns.Options.MaxGroupsPerObject
+            && (obj.Groups.Count > current.Groups.Count || obj.Groups.Except(current.Groups, StringComparer.Ordinal).Any()))
+        {
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TooManyGroups.Filled(c, ns.Options.MaxGroupsPerObject)));
         }
 
         foreach (string name in obj.Names.Concat(obj.Groups))

@@ -19,6 +19,16 @@
     <FileVersion>1.0.0</FileVersion>
     <AssemblyVersion>1.0.0</AssemblyVersion>
   </PropertyGroup>
+  <!-- Restores are locked: every project keeps a packages.lock.json with the exact versions and content hashes
+       of all its packages, transitive ones included. CI, release and container builds restore in locked mode and fail
+       if a package or its hash differs. After changing a package reference, run `dotnet restore KeysGateway.slnx` with
+       the force-evaluate option and commit the lock files. -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- The packaged runtimes, so that the lock files also cover the self-contained publishes of setup/build.ps1. -->
+    <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;linux-arm64</RuntimeIdentifiers>
+    <RestoreLockedMode Condition="'$(CI)' == 'true' or '$(ContinuousIntegrationBuild)' == 'true'">true</RestoreLockedMode>
+  </PropertyGroup>
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>

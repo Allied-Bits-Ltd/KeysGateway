@@ -52,7 +52,8 @@ d rm -f "$GW" "$PG" >/dev/null 2>&1; d volume rm "$CONF" "$DATA" >/dev/null 2>&1
 
 note "Build the image ($IMAGE)"
 if [ "${KG_SMOKE_NO_BUILD:-0}" != "1" ]; then
-  check "docker build" d build -q -f "$(win "$REPO/src/KeysGateway.Server/Dockerfile")" -t "$IMAGE" "$(win "$REPO")"
+  RELEASE_DATE="$(TZ=UTC git -C "$REPO" log -1 --format=%cd --date=format-local:%Y-%m-%d)"
+  check "docker build" d build -q -f "$(win "$REPO/src/KeysGateway.Server/Dockerfile")" --build-arg "RELEASE_DATE=$RELEASE_DATE" -t "$IMAGE" "$(win "$REPO")"
 fi
 image_user_is_app() { [ "$(d image inspect "$IMAGE" --format '{{.Config.User}}')" = app ]; }
 image_has_no_shell() { ! d run --rm --entrypoint /bin/sh "$IMAGE" -c true; }

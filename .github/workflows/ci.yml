@@ -34,10 +34,8 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          # The SDK the analyzers are pinned for, and the runtime the projects target.
-          dotnet-version: |
-            11.0.100
-            10.0.x
+          # The SDK that global.json asks for (the latest 10.0 feature band, with the runtime the projects target).
+          global-json-file: global.json
 
       - name: Restore
         run: dotnet restore KeysGateway.slnx
@@ -68,9 +66,7 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: |
-            11.0.100
-            10.0.x
+          global-json-file: global.json
 
       - name: Installer translations
         run: pwsh setup/test/localization-test.ps1
@@ -78,11 +74,40 @@ jobs:
       - name: Signing script self-test
         run: pwsh setup/sign.ps1 -SelfTest
 
+      - name: Signing build checks test
+        run: pwsh setup/test/build-trust-test.ps1
+
+      - name: Build helpers unit test
+        run: pwsh setup/test/build-unit-test.ps1
+
+      - name: Linux package check self-test (bsdtar)
+        run: |
+          sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libarchive-tools
+          pwsh setup/test/linux-payload-test.ps1
+
       - name: Build the XCOPY packages (unsigned)
         run: pwsh setup/build.ps1 -Targets all -Packages xcopy -SkipSigning -ArtifactsDir artifacts
 
       - name: Test the XCOPY packages
         run: pwsh setup/test/xcopy-test.ps1 -ArtifactsDir artifacts
+
+  # The folder-rights half of the signing build checks runs only on Windows.
+  setup-scripts-windows:
+    name: Packaging scripts (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Signing build checks test
+        shell: pwsh
+        run: ./setup/test/build-trust-test.ps1
 
   container-image:
     name: Server container image
@@ -93,8 +118,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # The release date is the UTC date of the HEAD commit, as in a package build.
       - name: Build the image (not pushed)
-        run: docker build -f src/KeysGateway.Server/Dockerfile -t keysgateway:ci .
+        run: >-
+          docker build -f src/KeysGateway.Server/Dockerfile
+          --build-arg "RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d)"
+          -t keysgateway:ci .
 
   cloud-emulators:
     name: Cloud backends against emulators
@@ -112,9 +141,7 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: |
-            11.0.100
-            10.0.x
+          global-json-file: global.json
 
       - name: Start moto and Lowkey Vault
         run: |

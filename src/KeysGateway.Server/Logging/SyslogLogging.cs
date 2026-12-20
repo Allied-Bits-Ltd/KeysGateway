@@ -1,5 +1,4 @@
 using System.Net.Security;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 using KeysGateway.Server.Translations;
@@ -71,7 +70,7 @@ internal static class SyslogLogging
                 break;
             case SyslogTransportKind.Tls:
                 X509Certificate2Collection? anchors = LoadTrustAnchors(options, errors);
-                clientCertificate = LoadClientCertificate(options, errors);
+                clientCertificate = LoadClientCertificate(options, errors, report);
                 if (errors.Count > 0)
                 {
                     clientCertificate?.Dispose();
@@ -103,7 +102,7 @@ internal static class SyslogLogging
         if (LoggingBinding.TryBind(configuration, SyslogOptions.SectionName, options, errors) && options.Enabled && Validate(options, errors) == SyslogTransportKind.Tls)
         {
             _ = LoadTrustAnchors(options, errors);
-            LoadClientCertificate(options, errors)?.Dispose();
+            LoadClientCertificate(options, errors, null)?.Dispose();
         }
 
         return errors;
@@ -191,50 +190,43 @@ internal static class SyslogLogging
             return null;
         }
 
-        try
+        // Bounded reads of regular files only.
+        X509Certificate2Collection anchors = [];
+        if (!SecretFiles.TryImportCertificates(o.CaFile, anchors, out string? problem))
         {
-            X509Certificate2Collection anchors = [];
-            anchors.ImportFromPemFile(o.CaFile);
-            if (anchors.Count == 0)
-            {
-                errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(SyslogOptions.SectionName + ":" + nameof(o.CaFile), o.CaFile, ServerMessages.SyslogNoCertificateInFile.CurrentValue));
-                return null;
-            }
-
-            return anchors;
-        }
-        catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
-        {
-            errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(SyslogOptions.SectionName + ":" + nameof(o.CaFile), o.CaFile, ex.Message));
+            errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(SyslogOptions.SectionName + ":" + nameof(o.CaFile), o.CaFile, problem ?? string.Empty));
             return null;
         }
+
+        if (anchors.Count == 0)
+        {
+            errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(SyslogOptions.SectionName + ":" + nameof(o.CaFile), o.CaFile, ServerMessages.SyslogNoCertificateInFile.CurrentValue));
+            return null;
+        }
+
+        return anchors;
     }
 
-    private static X509Certificate2? LoadClientCertificate(SyslogOptions o, List<string> errors)
+    private static X509Certificate2? LoadClientCertificate(SyslogOptions o, List<string> errors, Action<string>? report)
     {
         if (string.IsNullOrWhiteSpace(o.ClientCertificatePath) || string.IsNullOrWhiteSpace(o.ClientCertificateKeyPath))
         {
             return null;
         }
 
-        try
+        // Bounded reads of regular files only. A key file that others can read is reported on standard error: the
+        // logging outputs do not exist yet.
+        X509Certificate2? certificate = SecretFiles.LoadCertificateWithKey(o.ClientCertificatePath, o.ClientCertificateKeyPath, out string? problem, out string? exposed);
+        if (exposed is not null)
         {
-            using X509Certificate2 pem = X509Certificate2.CreateFromPemFile(o.ClientCertificatePath, o.ClientCertificateKeyPath);
-            byte[] pfx = pem.Export(X509ContentType.Pkcs12, string.Empty);
-            try
-            {
-                // Round-trip through PKCS#12 so the key is usable by SChannel on Windows.
-                return X509CertificateLoader.LoadPkcs12(pfx, string.Empty);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(pfx);
-            }
+            report?.Invoke(ServerMessages.ConfigProblem.Filled(SyslogOptions.SectionName + ":" + nameof(o.ClientCertificateKeyPath), exposed));
         }
-        catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+
+        if (certificate is null)
         {
-            errors.Add(ServerMessages.ConfigCannotLoadCertificate.Filled(SyslogOptions.SectionName + ":" + nameof(o.ClientCertificatePath), ex.Message));
-            return null;
+            errors.Add(ServerMessages.ConfigCannotLoadCertificate.Filled(SyslogOptions.SectionName + ":" + nameof(o.ClientCertificatePath), problem ?? string.Empty));
         }
+
+        return certificate;
     }
 }

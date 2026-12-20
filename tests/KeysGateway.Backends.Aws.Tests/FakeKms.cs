@@ -34,6 +34,24 @@ internal sealed class FakeKms : AmazonKeyManagementServiceClient
 
     public KeySpec Spec { get; set; } = KeySpec.SYMMETRIC_DEFAULT;
 
+    /// <summary>Gets or sets the state of the key <see cref="OtherArn"/> (DescribeKey only).</summary>
+    public KeyState OtherState { get; set; } = KeyState.Enabled;
+
+    /// <summary>Gets the key IDs of the DescribeKey requests.</summary>
+    public List<string> DescribeKeyIds { get; } = [];
+
+    /// <summary>The ARN of a second key, which <see cref="AliasTarget"/> can point the alias at.</summary>
+    public const string OtherArn = "arn:aws:kms:eu-central-1:444455556666:key/99999999-12ab-34cd-56ef-1234567890ab";
+
+    /// <summary>Gets or sets the key the alias names (default <see cref="Arn"/>), to simulate <c>UpdateAlias</c>.</summary>
+    public string AliasTarget { get; set; } = Arn;
+
+    /// <summary>Gets or sets a key ARN that Encrypt reports instead of the real one (a misbehaving or forged endpoint).</summary>
+    public string? EncryptReportsKeyId { get; set; }
+
+    /// <summary>Gets the key IDs of the Encrypt requests.</summary>
+    public List<string> EncryptKeyIds { get; } = [];
+
     /// <summary>Gets or sets an exception thrown by the next call (then cleared).</summary>
     public Exception? NextFailure { get; set; }
 
@@ -53,7 +71,8 @@ internal sealed class FakeKms : AmazonKeyManagementServiceClient
     public override async Task<EncryptResponse> EncryptAsync(EncryptRequest request, CancellationToken cancellationToken = default)
     {
         await EnterAsync(cancellationToken).ConfigureAwait(false);
-        Resolve(request.KeyId);
+        EncryptKeyIds.Add(request.KeyId);
+        string used = Resolve(request.KeyId);
         RequireUsable();
         byte[] plaintext = request.Plaintext.ToArray();
         byte[] blob = new byte[12 + 16 + plaintext.Length];
@@ -61,7 +80,7 @@ internal sealed class FakeKms : AmazonKeyManagementServiceClient
         using AesGcm aes = new(key, 16);
         aes.Encrypt(blob.AsSpan(0, 12), plaintext, blob.AsSpan(28), blob.AsSpan(12, 16), Aad(request.EncryptionContext));
         CryptographicOperations.ZeroMemory(plaintext);
-        return new EncryptResponse { CiphertextBlob = new MemoryStream(blob), KeyId = Arn, EncryptionAlgorithm = EncryptionAlgorithmSpec.SYMMETRIC_DEFAULT };
+        return new EncryptResponse { CiphertextBlob = new MemoryStream(blob), KeyId = EncryptReportsKeyId ?? used, EncryptionAlgorithm = EncryptionAlgorithmSpec.SYMMETRIC_DEFAULT };
     }
 
     public override async Task<DecryptResponse> DecryptAsync(DecryptRequest request, CancellationToken cancellationToken = default)
@@ -99,15 +118,17 @@ internal sealed class FakeKms : AmazonKeyManagementServiceClient
     public override async Task<DescribeKeyResponse> DescribeKeyAsync(DescribeKeyRequest request, CancellationToken cancellationToken = default)
     {
         await EnterAsync(cancellationToken).ConfigureAwait(false);
-        Resolve(request.KeyId);
+        DescribeKeyIds.Add(request.KeyId);
+        string arn = Resolve(request.KeyId);
+        KeyState state = string.Equals(arn, OtherArn, StringComparison.Ordinal) ? OtherState : State;
         return new DescribeKeyResponse
         {
             KeyMetadata = new KeyMetadata
             {
-                Arn = Arn,
+                Arn = arn,
                 KeyId = KeyUuid,
-                KeyState = State,
-                Enabled = State == KeyState.Enabled,
+                KeyState = state,
+                Enabled = state == KeyState.Enabled,
                 KeyUsage = Usage,
                 KeySpec = Spec,
                 ExpirationModel = null,
@@ -126,8 +147,13 @@ internal sealed class FakeKms : AmazonKeyManagementServiceClient
         return Encoding.UTF8.GetBytes(sb.ToString());
     }
 
-    private static string Resolve(string? keyId)
-        => keyId is Alias or KeyUuid or Arn ? Arn : throw new NotFoundException("Key '" + keyId + "' does not exist");
+    private string Resolve(string? keyId) => keyId switch
+    {
+        Alias => AliasTarget,
+        KeyUuid or Arn => Arn,
+        OtherArn => OtherArn,
+        _ => throw new NotFoundException("Key '" + keyId + "' does not exist"),
+    };
 
     private void RequireUsable()
     {

@@ -266,6 +266,19 @@ finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Windows PowerShell 5.1 reads a script without a BOM in the ANSI code page, so a script with non-ASCII text needs one;
+# the installer test also requires it of kg-setup.ps1, which the installers run with Windows PowerShell.
+$setupRoot = Split-Path -Parent $PSScriptRoot
+foreach ($script in Get-ChildItem -LiteralPath $setupRoot -Recurse -File -Include '*.ps1', '*.psm1', '*.psd1') {
+    $bytes = [System.IO.File]::ReadAllBytes($script.FullName)
+    $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    $nonAscii = @($bytes | Where-Object { $_ -gt 127 }).Count -gt 0
+    $relative = [System.IO.Path]::GetRelativePath($setupRoot, $script.FullName)
+    if ($nonAscii -or $script.Name -eq 'kg-setup.ps1') {
+        Check "$relative is UTF-8 with a BOM" $hasBom
+    }
+}
+
 if ($failures.Count -gt 0) {
     Write-Host "FAILED: $($failures.Count) check(s): $($failures -join '; ')"
     exit 1

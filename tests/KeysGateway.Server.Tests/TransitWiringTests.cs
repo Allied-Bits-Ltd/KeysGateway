@@ -142,11 +142,11 @@ public sealed class TransitWiringTests : IDisposable
 
         GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
 
-        Assert.Contains(ex.Errors, e => e.Contains("cannot share a path", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("the name 'shared' is used more than once", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task Mounts_with_the_same_path_in_different_namespaces_are_allowed()
+    public async Task Mounts_with_the_same_path_in_different_namespaces_are_refused()
     {
         GatewayConfiguration config = Config();
         config.Namespaces["pg-b"] = new NamespaceConfiguration { Backend = "dev", MetadataStore = "meta" };
@@ -154,15 +154,10 @@ public sealed class TransitWiringTests : IDisposable
         config.Vault.Mounts.Add(new MountConfiguration { Path = "transit", Namespace = "pg-a", Type = "Transit" });
         config.Vault.Mounts.Add(new MountConfiguration { Path = "transit", Namespace = "pg-b", Type = "Transit" });
 
-        GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
-        try
-        {
-            Assert.Equal(2, runtime.Vault!.TransitMounts.Count);
-        }
-        finally
-        {
-            Dispose(runtime);
-        }
+        // Tokens name their mounts by path alone, so a path must name one mount.
+        GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
+
+        Assert.Contains(ex.Errors, e => e.Contains("the name 'transit' is used more than once", StringComparison.Ordinal));
     }
 
     [Fact]

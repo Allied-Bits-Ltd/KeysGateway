@@ -30,10 +30,36 @@ internal sealed class SqliteMaterialBackupService : BackgroundService
         // The backend name keeps backups of different backends apart; retention only ever counts this backend's files.
         string file = Path.Combine(backup.Directory, $"material-{backup.Backend}-" + now.UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture) + ".db");
         await backup.Store.BackupToAsync(file, ct).ConfigureAwait(false);
-        foreach (string old in Directory.GetFiles(backup.Directory, $"material-{backup.Backend}-*.db").Where(f => IsScheduledName(Path.GetFileName(f), backup.Backend)).Order(StringComparer.Ordinal).Reverse().Skip(backup.Retention))
+
+        // Retention counts and deletes only the backups recorded in the material database, which only the gateway
+        // writes. A file someone else put in the directory, whatever its name or date, is never counted (so it cannot
+        // push out a genuine backup) and never deleted.
+        await backup.Store.RecordBackupAsync(Path.GetFullPath(file), now, ct).ConfigureAwait(false);
+        // A trailing separator ("D:\backups\") must not make every recorded backup look like another folder's: then none
+        // would ever be pruned, and copies of purged and destroyed keys would stay.
+        string directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(backup.Directory));
+        StringComparison paths = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        IReadOnlyList<KeysGateway.Storage.Sqlite.SqliteBackupRecord> recorded = await backup.Store.ListBackupsAsync(ct).ConfigureAwait(false);
+        List<KeysGateway.Storage.Sqlite.SqliteBackupRecord> own = recorded
+            .Where(r => string.Equals(Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(r.Path)) ?? string.Empty), directory, paths)
+                && IsScheduledName(Path.GetFileName(r.Path), backup.Backend))
+            .ToList();
+        foreach (KeysGateway.Storage.Sqlite.SqliteBackupRecord old in own.Skip(backup.Retention))
         {
-            File.Delete(old);
-            logger?.LogBackupPruned(old, backup.Backend, backup.Retention);
+            File.Delete(old.Path);
+            await backup.Store.ForgetBackupAsync(old.Path, ct).ConfigureAwait(false);
+            logger?.LogBackupPruned(old.Path, backup.Backend, backup.Retention);
+        }
+
+        if (logger is not null && logger.IsEnabled(LogLevel.Debug))
+        {
+            HashSet<string> known = new(own.Select(r => Path.GetFileName(r.Path)), StringComparer.Ordinal);
+            int unrecorded = Directory.GetFiles(directory, $"material-{backup.Backend}-*.db")
+                .Count(f => IsScheduledName(Path.GetFileName(f), backup.Backend) && !known.Contains(Path.GetFileName(f)));
+            if (unrecorded > 0)
+            {
+                logger.LogBackupUnrecordedIgnored(directory, unrecorded, backup.Backend);
+            }
         }
 
         return file;

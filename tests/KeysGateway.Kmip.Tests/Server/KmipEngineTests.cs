@@ -108,6 +108,37 @@ public sealed class KmipEngineTests
     }
 
     [Fact]
+    public async Task Locates_without_a_name_filter_are_limited_per_request()
+    {
+        // Each one verifies every document of the namespace; a batch must not multiply that 64 times.
+        using KmipTestHost host = new();
+        TtlvItem cont = TtlvItem.Enumeration(KmipTag.BatchErrorContinuationOption, (uint)KmipBatchErrorContinuationOption.Continue);
+        TtlvItem[] items = [.. Enumerable.Range(0, LocateHandler.MaxIndexLocatesPerRequest + 1).Select(_ => Item(KmipOperation.Locate)), PgTdeLocate("named")];
+        IReadOnlyList<TtlvItem> results = BatchItems(await host.SendAsync(Request(KmipVersion.V14, items, [cont])));
+        Assert.Equal(items.Length, results.Count);
+        Assert.All(results.Take(LocateHandler.MaxIndexLocatesPerRequest), r => Assert.Equal(KmipResultStatus.Success, Status(r)));
+        Assert.Equal(KmipResultReason.FeatureNotSupported, Reason(results[LocateHandler.MaxIndexLocatesPerRequest]));
+        Assert.Equal(KmipResultStatus.Success, Status(results[^1])); // a Locate by name is not counted
+    }
+
+    [Fact]
+    public async Task A_failed_item_leaves_the_id_placeholder_unchanged_as_the_spec_says()
+    {
+        // KMIP 2.1 section 6.1: only an operation that succeeds copies its Unique Identifier into the ID Placeholder.
+        using KmipTestHost host = new();
+        TtlvItem cont = TtlvItem.Enumeration(KmipTag.BatchErrorContinuationOption, (uint)KmipBatchErrorContinuationOption.Continue);
+        IReadOnlyList<TtlvItem> items = BatchItems(await host.SendAsync(Request(KmipVersion.V14,
+            [PgTdeRegister("ph1", Key256), PgTdeRegister("ph1", Key256), Item(KmipOperation.Get)], [cont])));
+        Assert.Equal(3, items.Count);
+        Assert.Equal(KmipResultStatus.Success, Status(items[0]));
+        Assert.NotEqual(KmipResultStatus.Success, Status(items[1])); // the name is taken
+        Assert.Equal(KmipResultStatus.Success, Status(items[2]));
+        Assert.Equal(
+            items[0].Find(KmipTag.ResponsePayload)!.Find(KmipTag.UniqueIdentifier)!.TextValue,
+            items[2].Find(KmipTag.ResponsePayload)!.Find(KmipTag.UniqueIdentifier)!.TextValue);
+    }
+
+    [Fact]
     public async Task Stop_option_stops_after_the_first_failure_and_continue_processes_all()
     {
         using KmipTestHost host = new();

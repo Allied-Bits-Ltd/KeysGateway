@@ -1,0 +1,53 @@
+<Project>
+  <!-- Generates BuildInfo.g.cs with the major version (from $(Version)) and the release date of the build.
+       The date is KeysGatewayReleaseDate (yyyy-MM-dd) if given, else the UTC date of the HEAD commit. -->
+  <Target Name="GenerateBuildInfo" BeforeTargets="CoreCompile;GenerateMSBuildEditorConfigFileShouldRun">
+    <!-- Exec runs the command through a batch file on Windows, where a percent sign must be doubled. -->
+    <PropertyGroup>
+      <_KgReleaseDateExplicit Condition="'$(KeysGatewayReleaseDate)' != ''">true</_KgReleaseDateExplicit>
+      <_KgGitFormat>%25ct</_KgGitFormat>
+      <_KgGitFormat Condition="$([MSBuild]::IsOSPlatform('Windows'))">%25%25ct</_KgGitFormat>
+    </PropertyGroup>
+    <Exec Condition="'$(KeysGatewayReleaseDate)' == ''" Command="git log -1 --format=$(_KgGitFormat)" WorkingDirectory="$(MSBuildThisFileDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_KgCommitTimestamp" />
+    </Exec>
+    <PropertyGroup Condition="'$(KeysGatewayReleaseDate)' == '' and $([System.Text.RegularExpressions.Regex]::IsMatch('$(_KgCommitTimestamp)', '^\d+$'))">
+      <KeysGatewayReleaseDate>$([System.DateTimeOffset]::FromUnixTimeSeconds($(_KgCommitTimestamp)).UtcDateTime.ToString('yyyy-MM-dd'))</KeysGatewayReleaseDate>
+    </PropertyGroup>
+    <!-- A real calendar date, so that the generated code cannot throw when the type is first used. -->
+    <PropertyGroup Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(KeysGatewayReleaseDate)', '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))">
+      <_KgYear>$([System.Int32]::Parse($(KeysGatewayReleaseDate.Substring(0, 4))))</_KgYear>
+      <_KgMonth>$([System.Int32]::Parse($(KeysGatewayReleaseDate.Substring(5, 2))))</_KgMonth>
+      <_KgDay>$([System.Int32]::Parse($(KeysGatewayReleaseDate.Substring(8, 2))))</_KgDay>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(_KgYear)' != '' and $(_KgYear) &gt;= 1 and $(_KgMonth) &gt;= 1 and $(_KgMonth) &lt;= 12">
+      <_KgDaysInMonth>$([System.DateTime]::DaysInMonth($(_KgYear), $(_KgMonth)))</_KgDaysInMonth>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(_KgDaysInMonth)' != '' and $(_KgDay) &gt;= 1 and $(_KgDay) &lt;= $(_KgDaysInMonth)">
+      <_KgReleaseDateValid>true</_KgReleaseDateValid>
+    </PropertyGroup>
+    <Error Condition="'$(_KgReleaseDateExplicit)' == 'true' and '$(_KgReleaseDateValid)' != 'true'" Text="KeysGatewayReleaseDate '$(KeysGatewayReleaseDate)' is not a valid date. Pass -p:KeysGatewayReleaseDate=yyyy-MM-dd with a real calendar date." />
+    <Error Condition="'$(_KgReleaseDateExplicit)' != 'true' and '$(_KgReleaseDateValid)' != 'true'" Text="KeysGatewayReleaseDate is not set and git cannot provide the HEAD commit date. Pass -p:KeysGatewayReleaseDate=yyyy-MM-dd." />
+    <PropertyGroup>
+      <_KgMajorVersion>$(Version.Split('.')[0])</_KgMajorVersion>
+      <_KgBuildInfoPath>$(IntermediateOutputPath)BuildInfo.g.cs</_KgBuildInfoPath>
+      <_KgBuildInfo>// &lt;auto-generated/&gt;
+namespace KeysGateway.Licensing%3B
+
+public static partial class BuildInfo
+{
+    /// &lt;summary&gt;Gets the major version of this build.&lt;/summary&gt;
+    public static int MajorVersion { get%3B } = $(_KgMajorVersion)%3B
+
+    /// &lt;summary&gt;Gets the release date of this build.&lt;/summary&gt;
+    public static global::System.DateOnly ReleaseDate { get%3B } = new global::System.DateOnly($(_KgYear), $(_KgMonth), $(_KgDay))%3B
+}
+</_KgBuildInfo>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_KgBuildInfoPath)" Lines="$(_KgBuildInfo)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_KgBuildInfoPath)" />
+      <FileWrites Include="$(_KgBuildInfoPath)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -4,6 +4,7 @@ using System.Text.Json;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Security;
+using KeysGateway.Core.Transit;
 using KeysGateway.Server.Admin;
 using KeysGateway.Server.Configuration;
 
@@ -104,6 +105,35 @@ public sealed class AdminCommandsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_rebuild_that_resets_a_transit_minimum_decryption_version_says_so_and_exits_with_3()
+    {
+        string metaPath = Path.Combine(dir, "meta.db");
+        await PopulateAsync(Config(metaPath));
+        GatewayRuntime runtime = await GatewayComposer.BuildAsync(Config(metaPath), env.GetValueOrDefault, Ct, checkHealth: false);
+        try
+        {
+            TransitService transit = new(runtime.Registry, TimeProvider.System, NullLogger<TransitService>.Instance);
+            GatewayPrincipal principal = new("t", NamespaceId.Parse("pg-a"), GatewayPermissions.Create | GatewayPermissions.Lifecycle, "test");
+            TransitMount mount = new("transit", NamespaceId.Parse("pg-a"));
+            await transit.CreateKeyAsync(principal, mount, "orders", new TransitKeySettings(), Ct);
+            await transit.RotateKeyAsync(principal, mount, "orders", Ct);
+        }
+        finally
+        {
+            Dispose(runtime);
+        }
+
+        DeleteDatabase(metaPath);
+        string rebuilt = Path.Combine(dir, "meta-rebuilt.db");
+        (int code, string output, string error) = await RunAsync(Config(Path.Combine(dir, "scratch.db")), "rebuild-metadata", "--namespace", "pg-a", "--target", rebuilt, "--listing-delay", "0");
+
+        Assert.True(code == AdminCommands.Review, output + error);
+        Assert.Contains("1 Transit key was restored with min_decryption_version 1", output, StringComparison.Ordinal);
+        using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(rebuilt + ".rebuild-report.json", Ct));
+        Assert.Equal("transit/orders", report.RootElement.GetProperty("Warnings")[0].GetProperty("Subject").GetString());
+    }
+
+    [Fact]
     public async Task Check_reports_warnings_with_exit_code_3_and_errors_with_exit_code_1()
     {
         string metaPath = Path.Combine(dir, "meta.db");
@@ -129,6 +159,84 @@ public sealed class AdminCommandsTests : IDisposable
         (code, output, _) = await RunAsync(Config(metaPath), "check");
         Assert.True(code == AdminCommands.Failed, output);
         Assert.Contains("ROOT_KEY_UNUSABLE", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Admin_commands_log_to_syslog_at_the_default_level_and_never_open_the_gateways_log_file()
+    {
+        // The gateway keeps its log file open while it runs; an admin command run at the same time (perhaps as
+        // another user) must not write into it or roll it over. Its events go to the console, syslog and Event Log.
+        string metaPath = Path.Combine(dir, "meta.db");
+        await PopulateAsync(Config(metaPath));
+        using System.Net.Sockets.UdpClient syslog = new(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+        int port = ((System.Net.IPEndPoint)syslog.Client.LocalEndPoint!).Port;
+        System.Text.Json.Nodes.JsonObject settings = new()
+        {
+            [GatewayConfiguration.SectionName] = JsonSerializer.SerializeToNode(Config(metaPath)),
+            ["Logging"] = new System.Text.Json.Nodes.JsonObject
+            {
+                // The default level: the start and the outcome of a command are Information.
+                ["LogLevel"] = new System.Text.Json.Nodes.JsonObject { ["Default"] = "Information" },
+                ["Console"] = new System.Text.Json.Nodes.JsonObject { ["LogLevel"] = new System.Text.Json.Nodes.JsonObject { ["Default"] = "None" } }, // keep the test output quiet
+                ["File"] = new System.Text.Json.Nodes.JsonObject { ["Path"] = "gateway.log" },
+                ["Syslog"] = new System.Text.Json.Nodes.JsonObject { ["Enabled"] = true, ["Transport"] = "Udp", ["Host"] = "127.0.0.1", ["Port"] = port },
+            },
+        };
+        await File.WriteAllTextAsync(Path.Combine(dir, "appsettings.json"), settings.ToJsonString(), Ct);
+
+        using StringWriter output = new();
+        using StringWriter error = new();
+        int code = await AdminHost.RunAsync(["--contentRoot", dir], ["backup", "--out", Path.Combine(dir, "backups")], null, env.GetValueOrDefault, output, error, Ct);
+        Assert.True(code == AdminCommands.Ok, error.ToString());
+        Assert.False(File.Exists(Path.Combine(dir, "gateway.log")), "an admin command opened the gateway's log file");
+
+        // The host is gone: the syslog provider has sent what it held when the command ended.
+        List<string> received = [];
+        using CancellationTokenSource wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        wait.CancelAfter(TimeSpan.FromSeconds(10));
+        while (!received.Any(m => m.Contains("Admin command backup finished with exit code 0", StringComparison.Ordinal)))
+        {
+            System.Net.Sockets.UdpReceiveResult datagram = await syslog.ReceiveAsync(wait.Token);
+            received.Add(Encoding.UTF8.GetString(datagram.Buffer));
+        }
+
+        string started = Assert.Single(received, m => m.Contains("Admin command backup started", StringComparison.Ordinal));
+        Assert.Contains(" 5380 ", started, StringComparison.Ordinal);
+        Assert.Contains(received, m => m.Contains(" 5381 ", StringComparison.Ordinal));
+        Assert.All(received, m => Assert.DoesNotContain(env[DevKeyVariable], m, StringComparison.Ordinal));
+
+        // Invalid syslog settings stop the command as they stop the server; the log file settings are not the admin
+        // commands' concern.
+        settings["Logging"]!["File"]!["RetainedFiles"] = -1;
+        settings["Logging"]!["Syslog"]!["Port"] = -1;
+        await File.WriteAllTextAsync(Path.Combine(dir, "appsettings.json"), settings.ToJsonString(), Ct);
+        using StringWriter refused = new();
+        Assert.Equal(ConfigCommands.Invalid, await AdminHost.RunAsync(["--contentRoot", dir], ["check"], null, env.GetValueOrDefault, output, refused, Ct));
+        Assert.Contains("Port", refused.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("RetainedFiles", refused.ToString(), StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(dir, "gateway.log")));
+    }
+
+    [Fact]
+    public async Task The_start_and_the_outcome_of_an_admin_command_are_information_events()
+    {
+        string metaPath = Path.Combine(dir, "meta.db");
+        await PopulateAsync(Config(metaPath));
+        using KeysGateway.TestUtilities.CollectingLoggerFactory logs = new();
+        using StringWriter output = new();
+        using StringWriter error = new();
+        int code = await AdminCommands.RunAsync(["backup", "--out", Path.Combine(dir, "backups")], Config(metaPath), env.GetValueOrDefault, output, error, logs, Ct);
+        Assert.True(code == AdminCommands.Ok, error.ToString());
+
+        KeysGateway.TestUtilities.CollectingLoggerFactory.LogEntry started = Assert.Single(logs.Entries, e => e.EventId == 5380);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Information, started.Level);
+        Assert.Contains("backup", started.Message, StringComparison.Ordinal);
+        Assert.Contains("--out", started.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(Path.Combine(dir, "backups"), started.Message, StringComparison.Ordinal); // option names only
+        KeysGateway.TestUtilities.CollectingLoggerFactory.LogEntry finished = Assert.Single(logs.Entries, e => e.EventId == 5381);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Information, finished.Level);
+        Assert.Contains("exit code 0", finished.Message, StringComparison.Ordinal);
+        Assert.All(logs.Entries, e => Assert.DoesNotContain(env[DevKeyVariable], e.Message, StringComparison.Ordinal));
     }
 
     public void Dispose()

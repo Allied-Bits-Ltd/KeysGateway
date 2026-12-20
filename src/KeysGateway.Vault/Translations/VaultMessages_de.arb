@@ -6,6 +6,8 @@
   "PatchRequiresMergePatch": "PATCH erfordert Content-Type application/merge-patch+json",
   "BodyMustBeJsonObject": "der Anfrageinhalt muss ein JSON-Objekt sein",
   "CasRequiredMustBeBoolean": "cas_required muss ein boolescher Wert sein",
+  "ResponseWrappingNotSupported": "Response Wrapping wird nicht unterstützt",
+  "DeleteVersionAfterNotSupported": "delete_version_after wird nicht unterstützt; nur 0s ist zulässig",
   "CustomMetadataMustBeStrings": "custom_metadata muss ein Objekt aus Zeichenfolgen sein",
   "BodyExceedsLimit": "zu groß",
   "TokenPepperTooShort": "Der Token-Pepper muss mindestens 32 Byte lang sein.",
@@ -38,8 +40,16 @@
   "LogVaultTokenUnknown": "Vault-Token abgelehnt: Es passt zu keinem der {Count} konfigurierten Token",
   "LogVaultTokenHashUnreadable": "Konfiguriertes Vault-Token {TokenName} wurde übersprungen: Sein Hash ist nicht hexadezimal",
   "LogVaultTokensReplaced": "Vault-Token ersetzt: {Count} Token ({Names})",
+  "LogVaultConnectionRefused": "Verbindung zum Endpunkt {Listener} von {Remote} abgelehnt: {Reason} (Grenze {Limit}); weitere Ablehnungen dieser Adresse werden {Seconds} Sekunden lang nur gezählt",
+  "LogVaultConnectionsRefusedCount": "{Count} weitere Verbindungen zum Endpunkt {Listener} von {Remote} wurden abgelehnt: {Reason}",
+  "LogVaultConnectionAccepted": "Verbindung zum Endpunkt {Listener} von {Remote} angenommen: {Open} offen von dieser Adresse, {Total} insgesamt",
+  "LogVaultTokenBusy": "Vault-Anfrage von {Principal} aus {Remote} abgelehnt: Das Token hat bereits {Limit} laufende Anfragen ({Suppressed} weitere seit der letzten Meldung abgelehnt)",
   "LogVaultTransitRouted": "Vault-Transit-Anfrage {Method} {Path} weitergeleitet: Vorgang {Operation}, Mount {Mount} (Namespace {Namespace}), Endpunkt {Endpoint}, Schlüssel {Key}",
   "LogVaultTransitBody": "Vault-Transit {Operation} {Mount}/{Key}, Anfrageinhalt: Felder [{Fields}], batch_input mit {BatchItems} Elementen und den Feldern [{ItemFields}]; Längen in Zeichen: Klartext {PlaintextChars}, Geheimtext {CiphertextChars}, Kontext {ContextChars}",
   "LogVaultTransitOutcome": "Vault-Transit {Operation} {Mount}/{Key}: {Items} Elemente, {Failed} fehlgeschlagen (Batch: {Batch}); mit {Status} beantwortet",
-  "LogVaultTransitFieldRefused": "Vault-Transit {Operation} {Mount}/{Key} abgelehnt (400): Feld {Field}, Grund {Reason}"
+  "LogVaultTransitFieldRefused": "Vault-Transit {Operation} {Mount}/{Key} abgelehnt (400): Feld {Field}, Grund {Reason}",
+  "LogVaultTransitAccessRefused": "Vault-Transit {Operation} {Mount}/{Key} von {Principal} abgelehnt (403), bevor der Anfrageinhalt gelesen wurde: {Reason} (fehlend: {Missing})",
+  "LogVaultTransitBatchTooLarge": "Vault-Transit {Operation} {Mount}/{Key} abgelehnt (400), bevor die Elemente gelesen wurden: batch-too-large ({Items} Elemente, höchstens {Max})",
+  "LogVaultTransitKeyNameRefused": "Vault-Transit {Operation} {Mount}/{Key}: der Schlüsselname passt nicht zu Vaults Namensmuster; {Action}",
+  "LogVaultKvAccessRefused": "Vault-KV {Operation} {Mount}/{Path} von {Principal} abgelehnt (403), bevor der Anfrageinhalt gelesen wurde: permission-missing (fehlend: {Missing})"
 }

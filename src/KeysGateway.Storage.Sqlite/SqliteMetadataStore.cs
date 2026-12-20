@@ -66,6 +66,7 @@ public sealed class SqliteMetadataStore : SqlMetadataStore, IDisposable
         {
             long start = Stopwatch.GetTimestamp();
             store.Logger.LogSqliteOpening(StoreKind, store.DatabasePath, store.busyTimeoutMilliseconds);
+            OwnerOnlyFiles.CreateIfMissing(store.DatabasePath); // owner-only from the first byte
             await store.EnsureSchemaAsync(cancellationToken).ConfigureAwait(false);
             OwnerOnlyFiles.Restrict(store.DatabasePath);
             store.Logger.LogSqliteOpened(StoreKind, store.DatabasePath, ElapsedMs(start));

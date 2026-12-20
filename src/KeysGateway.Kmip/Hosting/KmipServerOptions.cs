@@ -57,11 +57,28 @@ public sealed class KmipServerOptions
     /// <summary>Gets or sets the TLS handshake timeout (default 10 s).</summary>
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>Gets or sets how many TLS handshakes may be in progress at once (separate from <see cref="MaxConnections"/>).</summary>
-    public int MaxPendingHandshakes { get; set; } = 64;
+    /// <summary>
+    /// Gets or sets how many TLS handshakes may be in progress at once (separate from <see cref="MaxConnections"/>;
+    /// default 256). Connections whose certificate matches no client rule stay in this pool until they close. A quarter
+    /// of the pool is reserved for the source addresses of clients whose certificate matched a client rule in the last
+    /// 24 hours; connections from other addresses share the rest.
+    /// </summary>
+    public int MaxPendingHandshakes { get; set; } = 256;
 
-    /// <summary>Gets or sets how many TLS handshakes one remote address may have in progress at once.</summary>
+    /// <summary>
+    /// Gets or sets how many TLS handshakes one remote address may have in progress at once (default 8). IPv6 addresses
+    /// count per /64 network, the smallest block a single host is usually given.
+    /// </summary>
     public int MaxPendingHandshakesPerAddress { get; set; } = 8;
+
+    /// <summary>
+    /// Gets or sets how long a new connection may take to send its whole ClientHello message, in all the TLS records it
+    /// takes (default 5 s). Clients send it at once; a connection that stays silent, or sends only part of it, is closed
+    /// early, so that such connections cannot hold the handshake slots for the whole <see cref="HandshakeTimeout"/>. A
+    /// ClientHello larger than 16 KiB, or split into more than 32 KiB of records, is refused: the connection is closed
+    /// at once.
+    /// </summary>
+    public TimeSpan ClientHelloTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>Gets or sets the most batch items one request may carry; larger requests are refused (default 64).</summary>
     public int MaxBatchItems { get; set; } = 64;

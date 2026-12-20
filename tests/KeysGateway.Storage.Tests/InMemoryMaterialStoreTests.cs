@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.TestUtilities;
 
 namespace KeysGateway.Storage.Tests;
 

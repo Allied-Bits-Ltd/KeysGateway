@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -32,6 +31,13 @@ internal static class GatewayComposer
     /// <summary>The largest KMIP idle timeout that can be configured (7 days), apart from 0 (no idle timeout).</summary>
     private const int MaxIdleTimeoutSeconds = 7 * 24 * 3600;
     private const string Vault = nameof(GatewayConfiguration.Vault);
+
+    // SQLite primary result codes (https://sqlite.org/rescode.html) of problems that may be gone at the next start.
+    private const int SqliteBusy = 5;
+    private const int SqliteLocked = 6;
+    private const int SqliteNoMemory = 7;
+    private const int SqliteIoError = 10;
+    private const int SqliteFull = 13;
 
     /// <summary>
     /// Checks everything about the configuration that needs no store, database or network: required settings, types,
@@ -115,6 +121,12 @@ internal static class GatewayComposer
                 {
                     errors.Add(ServerMessages.ConfigInvalidHealthUrl.Filled(nameof(config.Health), nameof(config.Health.Url)));
                 }
+                else if (healthUrl.Port == 0)
+                {
+                    // A dynamic port cannot be told apart from the Vault listener, which would then serve the Vault API
+                    // over plain HTTP.
+                    errors.Add(ServerMessages.ConfigPortRequired.Filled(nameof(config.Health), nameof(config.Health.Url)));
+                }
                 else if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? vaultUrl) && vaultUrl.Port == healthUrl.Port)
                 {
                     errors.Add(ServerMessages.ConfigHealthPortConflict.Filled(nameof(config.Health), nameof(config.Health.Url)));
@@ -124,6 +136,21 @@ internal static class GatewayComposer
             if (config.Vault.Enabled && Uri.TryCreate(config.Vault.Url, UriKind.Absolute, out Uri? listen) && EndpointAddress.Parse(listen.Host) is null)
             {
                 errors.Add(ServerMessages.ConfigInvalidVaultHost.Filled(nameof(config.Vault), nameof(config.Vault.Url)));
+            }
+
+            if (config.Vault.MaxConnections is < 1 or > 100000)
+            {
+                errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(nameof(config.Vault), nameof(config.Vault.MaxConnections)), 1, 100000, config.Vault.MaxConnections));
+            }
+
+            if (config.Vault.MaxConnectionsPerAddress is < 1 or > 100000)
+            {
+                errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(nameof(config.Vault), nameof(config.Vault.MaxConnectionsPerAddress)), 1, 100000, config.Vault.MaxConnectionsPerAddress));
+            }
+
+            if (config.Vault.MaxConcurrentRequestsPerToken is < 1 or > 10000)
+            {
+                errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(nameof(config.Vault), nameof(config.Vault.MaxConcurrentRequestsPerToken)), 1, 10000, config.Vault.MaxConcurrentRequestsPerToken));
             }
 
             // Only the SQLite material stores that are valid so far are backed up.
@@ -164,6 +191,7 @@ internal static class GatewayComposer
         }
 
         List<string> errors = [];
+        HashSet<string> retryable = new(StringComparer.Ordinal); // problems that a later start may not meet
         List<IDisposable> disposables = [];
         bool production = config.IsProduction;
 
@@ -193,6 +221,12 @@ internal static class GatewayComposer
             {
                 errors.Add(ServerMessages.ConfigCannotOpenSqlite.Filled(Setting("MetadataStores", name), ex.Message));
             }
+            catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or StorageUnavailableException)
+            {
+                // Not a database, a corrupt file, a read-only volume: a configuration error, not a crash. A busy or
+                // locked database, or an I/O error, may be gone at the next start.
+                AddStoreOpenProblem(Setting("MetadataStores", name), ex, errors, retryable);
+            }
         }
 
         Dictionary<string, (IMaterialStore Store, IKeyProtector Protector)> backends = new(StringComparer.Ordinal);
@@ -205,7 +239,7 @@ internal static class GatewayComposer
                 logger.LogComposerNewDatabase(Setting("Backends", name), backend.Store.Path);
             }
 
-            (IMaterialStore? store, IKeyProtector? protector) = await BackendFactory.BuildAsync(name, backend, production, environment, errors, disposables, backups, loggers, ct).ConfigureAwait(false);
+            (IMaterialStore? store, IKeyProtector? protector) = await BackendFactory.BuildAsync(name, backend, production, environment, errors, disposables, backups, loggers, retryable, ct).ConfigureAwait(false);
             if (store is not null && protector is not null)
             {
                 backends[name] = (store, protector);
@@ -227,6 +261,11 @@ internal static class GatewayComposer
 
         HashSet<NamespaceId> known = [.. namespaces.Select(n => n.Id)];
         List<string> warnings = [];
+        foreach ((string name, BackendConfiguration backend) in config.Backends)
+        {
+            BackendFactory.CheckAzureCertificateFile(name, backend, errors, warnings);
+        }
+
         KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, known, environment, errors, warnings, disposables) : null;
         (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, known, production, environment, errors, warnings, disposables) : (null, null);
 
@@ -266,6 +305,11 @@ internal static class GatewayComposer
             // A new, empty database in Production usually means a volume that is not mounted or a mistyped path.
             warnings.AddRange(created.Select(c => ServerMessages.WarningNewSqliteDatabase.Filled(c.Setting, c.Path)));
         }
+        else
+        {
+            // Development mode allows plain HTTP, in-memory stores and unsafe keys without a word: say so.
+            warnings.Add(ServerMessages.WarningDevelopmentMode.Filled(nameof(config.Mode)));
+        }
 
         if (plaintextCache is not null)
         {
@@ -289,6 +333,12 @@ internal static class GatewayComposer
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     health = new BackendHealth(BackendHealthStatus.Degraded, check.GetType().Name, [ServerMessages.HealthCheckTimedOut.CurrentValue]);
+                }
+#pragma warning disable CA1031 // A backend's unexpected exception is a failed check, reported by type only.
+                catch (Exception ex) when (ex is not OperationCanceledException)
+#pragma warning restore CA1031
+                {
+                    health = new BackendHealth(BackendHealthStatus.Degraded, check.GetType().Name, [ServerMessages.HealthCheckFailed.Filled(ex.GetType().Name)]);
                 }
 
                 string problems = string.Join("; ", health.Problems);
@@ -323,7 +373,7 @@ internal static class GatewayComposer
             }
 
             logger.LogComposerRejected(Stopwatch.GetElapsedTime(started).TotalMilliseconds, errors.Count);
-            throw new GatewayConfigurationException(errors);
+            throw new GatewayConfigurationException(errors, retryable: errors.TrueForAll(retryable.Contains));
         }
 
         logger.LogComposerBuilt(Stopwatch.GetElapsedTime(started).TotalMilliseconds, namespaces.Count, backups.Count, warnings.Count);
@@ -333,10 +383,15 @@ internal static class GatewayComposer
 
     /// <summary>
     /// Builds the settings that can change without a restart: KMIP certificate, client CAs and client rules; Vault
-    /// certificate and tokens. Everything is validated as at start-up; on any error nothing is returned.
+    /// certificate and tokens. The reloadable settings are validated as at start-up; on any error there nothing is
+    /// returned. Settings that need a restart (ports, addresses, limits, the Vault URL, mounts) do not block a reload:
+    /// their problems are returned in <see cref="ReloadableSettings.RestartProblems"/>. A client rule or token for a
+    /// namespace that the same edit adds (it runs only after a restart) is left out and returned in
+    /// <see cref="ReloadableSettings.Deferred"/>, so that the removal of a compromised token or rule in that edit still
+    /// takes effect at once.
     /// </summary>
     /// <param name="config">The new configuration.</param>
-    /// <param name="known">The configured namespaces (namespaces themselves need a restart).</param>
+    /// <param name="known">The running namespaces (namespaces themselves need a restart).</param>
     /// <param name="environment">Environment variable lookup.</param>
     /// <param name="logger">The logger for the build outcome, or <see langword="null"/> for none.</param>
     /// <returns>The new settings; the caller owns the disposables.</returns>
@@ -346,9 +401,18 @@ internal static class GatewayComposer
         List<string> errors = [];
         List<IDisposable> disposables = [];
         HashSet<NamespaceId> namespaces = [.. known];
+        ReloadScope reload = new();
+        foreach (string id in config.Namespaces.Keys)
+        {
+            if (NamespaceId.TryParse(id, out NamespaceId configured) && !namespaces.Contains(configured))
+            {
+                reload.Pending.Add(configured);
+            }
+        }
+
         List<string> warnings = []; // the pepper warnings are reported at start-up only
-        KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, namespaces, environment, errors, warnings, disposables) : null;
-        (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, namespaces, config.IsProduction, environment, errors, warnings, disposables) : (null, null);
+        KmipServerOptions? kmip = config.Kmip.Enabled ? BuildKmip(config.Kmip, namespaces, environment, errors, warnings, disposables, reload) : null;
+        (VaultApiOptions? vault, X509Certificate2? vaultCert) = config.Vault.Enabled ? BuildVault(config.Vault, namespaces, config.IsProduction, environment, errors, warnings, disposables, reload) : (null, null);
         logger?.LogComposerReloadableBuilt(kmip?.ClientRules.Count ?? 0, vault?.Tokens.Count ?? 0, errors.Count);
         if (errors.Count > 0)
         {
@@ -360,7 +424,7 @@ internal static class GatewayComposer
             throw new GatewayConfigurationException(errors);
         }
 
-        return new ReloadableSettings(kmip, vault is null ? null : [.. vault.Tokens], vaultCert, disposables);
+        return new ReloadableSettings(kmip, vault is null ? null : [.. vault.Tokens], vaultCert, disposables, reload.Deferred, reload.RestartProblems);
     }
 
     /// <summary>
@@ -382,6 +446,7 @@ internal static class GatewayComposer
             node["Vault"]?.AsObject().Remove(reloadable);
         }
 
+        node.Remove(nameof(GatewayConfiguration.License)); // the licence monitor follows every change
         return node.ToJsonString();
     }
 
@@ -509,7 +574,7 @@ internal static class GatewayComposer
         GatewayPermissions result = GatewayPermissions.None;
         foreach (string name in names)
         {
-            if (Enum.TryParse(name, ignoreCase: false, out GatewayPermissions p))
+            if (TryParseName(name, out GatewayPermissions p))
             {
                 result |= p;
             }
@@ -522,7 +587,37 @@ internal static class GatewayComposer
         return result;
     }
 
-    private static X509Certificate2? LoadCertificate(string? certPath, string? keyPath, string where, List<string> errors, List<IDisposable> disposables)
+    // An enumeration value given by one of its names only: Enum.TryParse also accepts numbers ("255" would grant every
+    // permission), undefined values and comma-separated lists.
+    private static bool TryParseName<TEnum>(string? text, out TEnum value)
+        where TEnum : struct, Enum
+    {
+        value = default;
+        return !string.IsNullOrEmpty(text)
+            && char.IsAsciiLetter(text[0])
+            && text.All(char.IsAsciiLetterOrDigit)
+            && Enum.TryParse(text, ignoreCase: false, out value)
+            && Enum.IsDefined(value);
+    }
+
+    // Reports names that are empty or used more than once in one list (tokens, client rules, mounts).
+    private static void CheckUniqueNames(IEnumerable<string?> names, string where, List<string> errors)
+    {
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        foreach (string? name in names)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                errors.Add(ServerMessages.ConfigEmptyName.Filled(where));
+            }
+            else if (!seen.Add(name))
+            {
+                errors.Add(ServerMessages.ConfigDuplicateName.Filled(where, name));
+            }
+        }
+    }
+
+    private static X509Certificate2? LoadCertificate(string? certPath, string? keyPath, string where, List<string> errors, List<string> warnings, List<IDisposable> disposables)
     {
         if (string.IsNullOrWhiteSpace(certPath) || string.IsNullOrWhiteSpace(keyPath))
         {
@@ -530,27 +625,21 @@ internal static class GatewayComposer
             return null;
         }
 
-        try
+        // Bounded reads of regular files only, and a warning for a key file others can read.
+        X509Certificate2? cert = SecretFiles.LoadCertificateWithKey(certPath, keyPath, out string? problem, out string? exposed);
+        if (exposed is not null)
         {
-            using X509Certificate2 pem = X509Certificate2.CreateFromPemFile(certPath, keyPath);
-            byte[] pfx = pem.Export(X509ContentType.Pkcs12, string.Empty);
-            try
-            {
-                // Round-trip through PKCS#12 so the key is usable by SChannel on Windows.
-                X509Certificate2 cert = X509CertificateLoader.LoadPkcs12(pfx, string.Empty);
-                disposables.Add(cert);
-                return cert;
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(pfx);
-            }
+            warnings.Add(ServerMessages.ConfigProblem.Filled(Setting(where, nameof(KmipConfiguration.CertificateKeyPath)), exposed));
         }
-        catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+
+        if (cert is null)
         {
-            errors.Add(ServerMessages.ConfigCannotLoadCertificate.Filled(where, ex.Message));
+            errors.Add(ServerMessages.ConfigCannotLoadCertificate.Filled(where, problem ?? string.Empty));
             return null;
         }
+
+        disposables.Add(cert);
+        return cert;
     }
 
     // The pepper file wins over the environment variable; a problem with the file is added to the errors (the variable is
@@ -567,39 +656,45 @@ internal static class GatewayComposer
             warnings.Add(ServerMessages.ConfigPepperFileAndVariable.Filled(setting, file, variable));
         }
 
-        string? secret = SecretFiles.ReadSecret(file, out string? problem);
+        string? secret = SecretFiles.ReadSecret(file, out string? problem, out string? exposed);
         if (problem is not null)
         {
             errors.Add(ServerMessages.ConfigProblem.Filled(setting, problem));
+        }
+
+        if (exposed is not null)
+        {
+            warnings.Add(ServerMessages.ConfigProblem.Filled(setting, exposed));
         }
 
         return secret;
     }
 
     private static KmipServerOptions BuildKmip(
-        KmipConfiguration kmip, HashSet<NamespaceId> known, Func<string, string?> environment, List<string> errors, List<string> warnings, List<IDisposable> disposables)
+        KmipConfiguration kmip, HashSet<NamespaceId> known, Func<string, string?> environment, List<string> errors, List<string> warnings, List<IDisposable> disposables, ReloadScope? reload = null)
     {
         KmipServerOptions options = new() { Port = kmip.Port, MaxConnections = kmip.MaxConnections };
+        List<string> restartErrors = reload?.RestartProblems ?? errors;
         if (kmip.Port is < 1 or > 65535)
         {
-            errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.Port)), 1, 65535, kmip.Port));
+            restartErrors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.Port)), 1, 65535, kmip.Port));
         }
 
         if (kmip.MaxConnections is < 1 or > 100000)
         {
-            errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.MaxConnections)), 1, 100000, kmip.MaxConnections));
+            restartErrors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.MaxConnections)), 1, 100000, kmip.MaxConnections));
         }
 
         if (kmip.IdleTimeoutSeconds is < 0 or > MaxIdleTimeoutSeconds)
         {
-            errors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.IdleTimeoutSeconds)), 0, MaxIdleTimeoutSeconds, kmip.IdleTimeoutSeconds));
+            restartErrors.Add(ServerMessages.ConfigOutOfRange.Filled(Setting(Kmip, nameof(kmip.IdleTimeoutSeconds)), 0, MaxIdleTimeoutSeconds, kmip.IdleTimeoutSeconds));
         }
         else
         {
             options.IdleTimeout = kmip.IdleTimeoutSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(kmip.IdleTimeoutSeconds);
         }
 
-        if (Enum.TryParse(kmip.RevocationMode, ignoreCase: false, out X509RevocationMode revocation) && Enum.IsDefined(revocation))
+        if (TryParseName(kmip.RevocationMode, out X509RevocationMode revocation))
         {
             options.RevocationMode = revocation;
         }
@@ -610,25 +705,25 @@ internal static class GatewayComposer
 
         if (!IPAddress.TryParse(kmip.Address, out IPAddress? address))
         {
-            errors.Add(ServerMessages.ConfigInvalidAddress.Filled(Setting(Kmip, nameof(kmip.Address)), kmip.Address));
+            restartErrors.Add(ServerMessages.ConfigInvalidAddress.Filled(Setting(Kmip, nameof(kmip.Address)), kmip.Address));
         }
         else
         {
             options.Address = address;
         }
 
-        options.ServerCertificate = LoadCertificate(kmip.CertificatePath, kmip.CertificateKeyPath, Kmip, errors, disposables);
+        options.ServerCertificate = LoadCertificate(kmip.CertificatePath, kmip.CertificateKeyPath, Kmip, errors, warnings, disposables);
         foreach (string caPath in kmip.TrustedClientCaPaths)
         {
-            try
+            // ArgumentException (an empty or malformed path in the list) is reported as a problem too.
+            X509Certificate2Collection cas = [];
+            if (SecretFiles.TryImportCertificates(caPath, cas, out string? caProblem))
             {
-                X509Certificate2Collection cas = [];
-                cas.ImportFromPemFile(caPath);
                 options.TrustedClientRoots.AddRange(cas);
             }
-            catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+            else
             {
-                errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(Setting(Kmip, nameof(kmip.TrustedClientCaPaths)), caPath, ex.Message));
+                errors.Add(ServerMessages.ConfigCannotLoadCa.Filled(Setting(Kmip, nameof(kmip.TrustedClientCaPaths)), caPath, caProblem ?? string.Empty));
             }
         }
 
@@ -637,11 +732,20 @@ internal static class GatewayComposer
             errors.Add(ServerMessages.ConfigNoClientCa.Filled(Setting(Kmip, nameof(kmip.TrustedClientCaPaths))));
         }
 
+        CheckUniqueNames(kmip.ClientRules.Select(r => r.Name), Setting(Kmip, nameof(kmip.ClientRules)), errors);
         foreach (ClientRuleConfiguration rule in kmip.ClientRules)
         {
             if (!NamespaceId.TryParse(rule.Namespace, out NamespaceId ns) || !known.Contains(ns))
             {
-                errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Kmip, nameof(kmip.ClientRules), rule.Name), rule.Namespace));
+                if (reload is not null && NamespaceId.TryParse(rule.Namespace, out _) && reload.Pending.Contains(ns))
+                {
+                    reload.Deferred.Add((Setting(Kmip, nameof(kmip.ClientRules), rule.Name), rule.Namespace));
+                }
+                else
+                {
+                    errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Kmip, nameof(kmip.ClientRules), rule.Name), rule.Namespace));
+                }
+
                 continue;
             }
 
@@ -701,24 +805,25 @@ internal static class GatewayComposer
     }
 
     private static (VaultApiOptions? Options, X509Certificate2? Certificate) BuildVault(
-        VaultConfiguration vault, HashSet<NamespaceId> known, bool production, Func<string, string?> environment, List<string> errors, List<string> warnings, List<IDisposable> disposables)
+        VaultConfiguration vault, HashSet<NamespaceId> known, bool production, Func<string, string?> environment, List<string> errors, List<string> warnings, List<IDisposable> disposables, ReloadScope? reload = null)
     {
-        VaultApiOptions options = new();
+        VaultApiOptions options = new() { MaxConcurrentRequestsPerToken = vault.MaxConcurrentRequestsPerToken };
         X509Certificate2? cert = null;
+        List<string> restartErrors = reload?.RestartProblems ?? errors;
         if (!Uri.TryCreate(vault.Url, UriKind.Absolute, out Uri? url) || url.Scheme is not ("https" or "http"))
         {
-            errors.Add(ServerMessages.ConfigInvalidVaultUrl.Filled(Setting(Vault, nameof(vault.Url)), vault.Url));
+            restartErrors.Add(ServerMessages.ConfigInvalidVaultUrl.Filled(Setting(Vault, nameof(vault.Url)), vault.Url));
         }
         else if (url.Scheme == "http")
         {
             if (production)
             {
-                errors.Add(ServerMessages.ConfigPlainHttpRefused.Filled(Setting(Vault, nameof(vault.Url))));
+                restartErrors.Add(ServerMessages.ConfigPlainHttpRefused.Filled(Setting(Vault, nameof(vault.Url))));
             }
         }
         else
         {
-            cert = LoadCertificate(vault.CertificatePath, vault.CertificateKeyPath, Vault, errors, disposables);
+            cert = LoadCertificate(vault.CertificatePath, vault.CertificateKeyPath, Vault, errors, warnings, disposables);
         }
 
         string? pepper = ReadPepper(Setting(Vault, nameof(vault.TokenPepperFile)), vault.TokenPepperFile, vault.TokenPepperEnvironmentVariable, environment, errors, warnings);
@@ -750,19 +855,26 @@ internal static class GatewayComposer
             }
         }
 
+        // Mounts need a restart: on a reload their problems do not block the tokens.
+        CheckUniqueNames(vault.Mounts.Select(m => m.Path.Trim('/')), Setting(Vault, nameof(vault.Mounts)), restartErrors);
         foreach (MountConfiguration m in vault.Mounts)
         {
             string path = m.Path.Trim('/');
             if (path.Length == 0 || path.StartsWith("sys", StringComparison.Ordinal) || path.StartsWith("auth", StringComparison.Ordinal)
                 || path.Split('/').Any(s => s.Length == 0 || s is "." or ".."))
             {
-                errors.Add(ServerMessages.ConfigInvalidMountPath.Filled(Setting(Vault, nameof(vault.Mounts), m.Path)));
+                restartErrors.Add(ServerMessages.ConfigInvalidMountPath.Filled(Setting(Vault, nameof(vault.Mounts), m.Path)));
                 continue;
             }
 
             if (!NamespaceId.TryParse(m.Namespace, out NamespaceId ns) || !known.Contains(ns))
             {
-                errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Vault, nameof(vault.Mounts), m.Path), m.Namespace));
+                // A mount for a namespace that the same edit adds is valid; it is served after the restart.
+                if (reload is null || !NamespaceId.TryParse(m.Namespace, out _) || !reload.Pending.Contains(ns))
+                {
+                    restartErrors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Vault, nameof(vault.Mounts), m.Path), m.Namespace));
+                }
+
                 continue;
             }
 
@@ -770,14 +882,7 @@ internal static class GatewayComposer
             bool transit = string.Equals(m.Type, MountConfiguration.TransitType, StringComparison.Ordinal);
             if (!transit && !string.Equals(m.Type, MountConfiguration.KvType, StringComparison.Ordinal))
             {
-                errors.Add(ServerMessages.ConfigUnknownMountType.Filled(Setting(mountSetting, nameof(m.Type)), m.Type));
-                continue;
-            }
-
-            // No two mounts of one namespace may share a path, whatever their types.
-            if (options.Mounts.Any(k => k.Namespace == ns && k.Path == path) || options.TransitMounts.Any(k => k.Namespace == ns && k.Path == path))
-            {
-                errors.Add(ServerMessages.ConfigDuplicateMountPath.Filled(mountSetting, ns.Value));
+                restartErrors.Add(ServerMessages.ConfigUnknownMountType.Filled(Setting(mountSetting, nameof(m.Type)), m.Type));
                 continue;
             }
 
@@ -795,7 +900,7 @@ internal static class GatewayComposer
                 {
                     if (isSet)
                     {
-                        errors.Add(ServerMessages.ConfigTransitMountSetting.Filled(Setting(mountSetting, option), option));
+                        restartErrors.Add(ServerMessages.ConfigTransitMountSetting.Filled(Setting(mountSetting, option), option));
                         refused = true;
                     }
                 }
@@ -809,20 +914,48 @@ internal static class GatewayComposer
             }
 
             string writePolicy = m.WritePolicy ?? MountConfiguration.DefaultWritePolicy;
-            if (!Enum.TryParse(writePolicy, ignoreCase: false, out KvWritePolicy policy) || policy == KvWritePolicy.None)
+            if (!TryParseName(writePolicy, out KvWritePolicy policy) || policy == KvWritePolicy.None)
             {
-                errors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(mountSetting, writePolicy));
+                restartErrors.Add(ServerMessages.ConfigUnknownWritePolicy.Filled(mountSetting, writePolicy));
                 continue;
             }
 
             options.Mounts.Add(new KvMount(path, ns, policy) { MaxVersions = m.MaxVersions, CasRequired = m.CasRequired, Description = m.Description });
         }
 
+        // A mount inside another ("a" and "a/data") would take some of the other's paths, depending on which matches first.
+        foreach (MountConfiguration inner in vault.Mounts)
+        {
+            string innerPath = inner.Path.Trim('/');
+            MountConfiguration? outer = vault.Mounts.FirstOrDefault(o => o.Path.Trim('/') is { Length: > 0 } outerPath && innerPath.StartsWith(outerPath + "/", StringComparison.Ordinal));
+            if (outer is not null)
+            {
+                restartErrors.Add(ServerMessages.ConfigMountShadowed.Filled(Setting(Vault, nameof(vault.Mounts), inner.Path), outer.Path.Trim('/')));
+            }
+        }
+
+        CheckUniqueNames(vault.Tokens.Select(t => t.Name), Setting(Vault, nameof(vault.Tokens)), errors);
+        HashSet<string> hashes = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> mountPaths = new(vault.Mounts.Select(m => m.Path.Trim('/')), StringComparer.Ordinal);
+        Dictionary<string, string> mountNamespaces = new(StringComparer.Ordinal);
+        foreach (MountConfiguration m in vault.Mounts)
+        {
+            mountNamespaces.TryAdd(m.Path.Trim('/'), m.Namespace);
+        }
+
         foreach (TokenConfiguration t in vault.Tokens)
         {
             if (!NamespaceId.TryParse(t.Namespace, out NamespaceId ns) || !known.Contains(ns))
             {
-                errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), t.Namespace));
+                if (reload is not null && NamespaceId.TryParse(t.Namespace, out _) && reload.Pending.Contains(ns))
+                {
+                    reload.Deferred.Add((Setting(Vault, nameof(vault.Tokens), t.Name), t.Namespace));
+                }
+                else
+                {
+                    errors.Add(ServerMessages.ConfigUnknownNamespace.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), t.Namespace));
+                }
+
                 continue;
             }
 
@@ -830,6 +963,28 @@ internal static class GatewayComposer
             {
                 errors.Add(ServerMessages.ConfigInvalidTokenHash.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), nameof(t.TokenHash), CommandLines.TokenCreate));
                 continue;
+            }
+
+            if (!hashes.Add(t.TokenHash))
+            {
+                // Two entries for one token: the first would always win, and they would share audit and rate limit.
+                errors.Add(ServerMessages.ConfigDuplicateTokenHash.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), nameof(t.TokenHash)));
+                continue;
+            }
+
+            foreach (string mount in t.Mounts.Where(mount => !mountPaths.Contains(mount.Trim('/'))))
+            {
+                errors.Add(ServerMessages.ConfigUnknownTokenMount.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), mount));
+            }
+
+            // A token serves one namespace; a mount of another namespace would never be usable with it.
+            foreach (string mount in t.Mounts)
+            {
+                if (mountNamespaces.TryGetValue(mount.Trim('/'), out string? mountNamespace)
+                    && NamespaceId.TryParse(mountNamespace, out NamespaceId mountNs) && mountNs != ns)
+                {
+                    errors.Add(ServerMessages.ConfigTokenMountOtherNamespace.Filled(Setting(Vault, nameof(vault.Tokens), t.Name), mount.Trim('/'), mountNamespace, t.Namespace));
+                }
             }
 
             VaultTokenEntry entry = new()
@@ -848,5 +1003,49 @@ internal static class GatewayComposer
         }
 
         return (options, cert);
+    }
+
+    /// <summary>
+    /// Reports a SQLite store that could not be opened: the SQLite result code and SQLite's own short description of it
+    /// (never the exception message or a stack trace). A busy or locked database, an I/O error, a full disk or a lack of
+    /// memory may be gone at the next start and is also added to <paramref name="retryable"/>; anything else (a corrupt
+    /// file, a file that is not a database, a read-only volume, a missing folder) needs the operator.
+    /// </summary>
+    /// <param name="setting">The store's setting.</param>
+    /// <param name="ex">A <see cref="Microsoft.Data.Sqlite.SqliteException"/> or <see cref="StorageUnavailableException"/>.</param>
+    /// <param name="errors">Receives the problem.</param>
+    /// <param name="retryable">Receives the problem when a restart may fix it.</param>
+    internal static void AddStoreOpenProblem(string setting, Exception ex, List<string> errors, ISet<string>? retryable)
+    {
+        string problem;
+        bool transient;
+        if (ex is Microsoft.Data.Sqlite.SqliteException sqlite)
+        {
+            int code = sqlite.SqliteErrorCode;
+            problem = ServerMessages.ConfigCannotOpenSqlite.Filled(setting, ServerMessages.SqliteResult.Filled(code, SQLitePCL.raw.sqlite3_errstr(code).utf8_to_string()));
+            transient = code is SqliteBusy or SqliteLocked or SqliteNoMemory or SqliteIoError or SqliteFull;
+        }
+        else
+        {
+            problem = ServerMessages.ConfigCannotOpenSqlite.Filled(setting, ex.GetType().Name);
+            transient = ex is StorageUnavailableException;
+        }
+
+        errors.Add(problem);
+        if (transient)
+        {
+            retryable?.Add(problem);
+        }
+    }
+
+    // A reload's view of the new configuration: namespaces it adds (not running until a restart), the entries left out
+    // because they refer to one, and the problems of settings that need a restart.
+    private sealed class ReloadScope
+    {
+        public HashSet<NamespaceId> Pending { get; } = [];
+
+        public List<(string Setting, string Namespace)> Deferred { get; } = [];
+
+        public List<string> RestartProblems { get; } = [];
     }
 }

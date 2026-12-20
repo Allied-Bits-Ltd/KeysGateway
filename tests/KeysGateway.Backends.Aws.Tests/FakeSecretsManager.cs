@@ -38,6 +38,12 @@ internal sealed class FakeSecretsManager : AmazonSecretsManagerClient
     /// <summary>Gets or sets the page size used by ListSecrets (small, to exercise pagination).</summary>
     public int PageSize { get; set; } = 2;
 
+    /// <summary>
+    /// Gets the names of secrets that Secrets Manager refuses to delete with <see cref="InvalidRequestException"/>
+    /// although they are not scheduled for deletion, as it does for a secret with replicas.
+    /// </summary>
+    public HashSet<string> Replicated { get; } = new(StringComparer.Ordinal);
+
     public List<CreateSecretRequest> Creates { get; } = [];
 
     public List<DeleteSecretRequest> Deletes { get; } = [];
@@ -167,6 +173,11 @@ internal sealed class FakeSecretsManager : AmazonSecretsManagerClient
         lock (sync)
         {
             Deletes.Add(request);
+            if (Replicated.Contains(request.SecretId) && secrets.ContainsKey(request.SecretId))
+            {
+                throw new InvalidRequestException("You can't delete secret " + request.SecretId + " that still has replica regions.");
+            }
+
             if (request.ForceDeleteWithoutRecovery == true)
             {
                 // Like the real service: force delete does not report missing secrets.
@@ -206,6 +217,16 @@ internal sealed class FakeSecretsManager : AmazonSecretsManagerClient
         {
             Find(request.SecretId).DeletedDate = null;
             return new RestoreSecretResponse { Name = request.SecretId };
+        }
+    }
+
+    public override async Task<DescribeSecretResponse> DescribeSecretAsync(DescribeSecretRequest request, CancellationToken cancellationToken = default)
+    {
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        lock (sync)
+        {
+            Entry entry = Find(request.SecretId);
+            return new DescribeSecretResponse { Name = request.SecretId, DeletedDate = entry.DeletedDate };
         }
     }
 

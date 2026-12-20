@@ -29,5 +29,10 @@
   "LogSqliteMaterialInsert": "SQL insert material {Namespace}/{Id}: Format {Format}, Nutzdaten {PayloadLength} Byte, {Rows} Zeilen, {ElapsedMs} ms",
   "LogSqliteMaterialSelect": "SQL select material {Namespace}/{Id}: {Outcome}, Format {Format}, Nutzdaten {PayloadLength} Byte, {ElapsedMs} ms",
   "LogSqliteMaterialStatement": "SQL {Statement} material {Namespace}/{Id}: {Rows} Zeilen, {ElapsedMs} ms",
-  "LogSqliteMaterialList": "SQL list material, Namespace {Namespace}: {Rows} Datensätze, {ElapsedMs} ms"
+  "LogSqliteMaterialList": "SQL list material, Namespace {Namespace}: {Rows} Datensätze, {ElapsedMs} ms",
+  "LogSqliteMaterialCheckpointed": "SQLite-Materialdatenbank {Path}: Write-Ahead-Log nach {Reason} übernommen und gekürzt ({Frames} Frames, {ElapsedMs} ms)",
+  "LogSqliteMaterialCheckpointBusy": "SQLite-Materialdatenbank {Path}: Das Write-Ahead-Log konnte nach {Reason} nicht gekürzt werden, weil eine andere Verbindung es verwendet (SQLite-Code {Code}); entfernte Datensätze bleiben bis zur nächsten Entfernung oder Ablaufprüfung in der -wal-Datei ({ElapsedMs} ms)",
+  "LogSqliteBackupRecordStatement": "SQL {Statement} Sicherungseintrag {Path}: {Rows} Zeilen, {ElapsedMs} ms",
+  "LogSqliteBackupRecordList": "SQL list Sicherungseinträge: {Rows} Einträge, {ElapsedMs} ms",
+  "LogSqliteBackupRecordsUpgraded": "SQLite-Materialdatenbank {Path}: Die Sicherungseinträge tragen jetzt eine laufende Nummer, nach der die Aufbewahrung sie ordnet; die {Count} zuvor verzeichneten Sicherungen gelten als älter als jede neue"
 }

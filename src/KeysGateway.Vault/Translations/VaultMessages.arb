@@ -14,6 +14,10 @@
   "@CasRequiredMustBeBoolean": { "description": "Vault API error. 'cas_required' is a JSON property name." },
   "CustomMetadataMustBeStrings": "custom_metadata must be an object of strings",
   "@CustomMetadataMustBeStrings": { "description": "Vault API error. 'custom_metadata' is a JSON property name." },
+  "ResponseWrappingNotSupported": "response wrapping is not supported",
+  "@ResponseWrappingNotSupported": { "description": "Vault API error (HTTP 400): the request asked for response wrapping (X-Vault-Wrap-TTL or X-Vault-Wrap-Format), which the gateway does not implement." },
+  "DeleteVersionAfterNotSupported": "delete_version_after is not supported; only 0s is accepted",
+  "@DeleteVersionAfterNotSupported": { "description": "Vault API error (HTTP 400). 'delete_version_after' and '0s' are protocol values." },
   "BodyExceedsLimit": "too large",
   "@BodyExceedsLimit": { "description": "Internal exception text for an oversized request body; the client receives RequestBodyTooLarge." },
   "TokenPepperTooShort": "The token pepper must be at least 32 bytes.",
@@ -217,6 +221,34 @@
     "x-log-event-name": "LogTokensReplaced",
     "placeholders": { "Count": { "type": "int" }, "Names": { "type": "String" } }
   },
+  "LogVaultConnectionRefused": "Connection to the {Listener} endpoint from {Remote} refused: {Reason} (limit {Limit}); further refusals of this address are counted for {Seconds} seconds",
+  "@LogVaultConnectionRefused": {
+    "x-log-level": "Warning",
+    "x-log-event-id": 4126,
+    "x-log-event-name": "LogConnectionRefused",
+    "placeholders": { "Listener": { "type": "String" }, "Remote": { "type": "String" }, "Reason": { "type": "String" }, "Limit": { "type": "int" }, "Seconds": { "type": "int" } }
+  },
+  "LogVaultConnectionsRefusedCount": "{Count} more connections to the {Listener} endpoint from {Remote} were refused: {Reason}",
+  "@LogVaultConnectionsRefusedCount": {
+    "x-log-level": "Warning",
+    "x-log-event-id": 4127,
+    "x-log-event-name": "LogConnectionsRefusedCount",
+    "placeholders": { "Count": { "type": "int" }, "Listener": { "type": "String" }, "Remote": { "type": "String" }, "Reason": { "type": "String" } }
+  },
+  "LogVaultConnectionAccepted": "Connection to the {Listener} endpoint from {Remote} accepted: {Open} open from this address, {Total} in all",
+  "@LogVaultConnectionAccepted": {
+    "x-log-level": "Trace",
+    "x-log-event-id": 4128,
+    "x-log-event-name": "LogConnectionAccepted",
+    "placeholders": { "Listener": { "type": "String" }, "Remote": { "type": "String" }, "Open": { "type": "int" }, "Total": { "type": "int" } }
+  },
+  "LogVaultTokenBusy": "Vault request of {Principal} from {Remote} refused: the token already has {Limit} requests in progress ({Suppressed} more refused since the last report)",
+  "@LogVaultTokenBusy": {
+    "x-log-level": "Warning",
+    "x-log-event-id": 4129,
+    "x-log-event-name": "LogTokenBusy",
+    "placeholders": { "Principal": { "type": "String" }, "Remote": { "type": "String" }, "Limit": { "type": "int" }, "Suppressed": { "type": "int" } }
+  },
   "LogVaultTransitRouted": "Vault Transit request {Method} {Path} routed: operation {Operation}, mount {Mount} (namespace {Namespace}), endpoint {Endpoint}, key {Key}",
   "@LogVaultTransitRouted": {
     "description": "Endpoint is the Transit endpoint (keys, encrypt, decrypt, rewrap, datakey) or the unsupported first path segment; Key is the key name, empty for the key list.",
@@ -242,10 +274,41 @@
   },
   "LogVaultTransitFieldRefused": "Vault Transit {Operation} {Mount}/{Key} refused (400): field {Field}, reason {Reason}",
   "@LogVaultTransitFieldRefused": {
-    "description": "Reason is a code: bad-base64, invalid-value, unsupported-field, missing-batch-input, context-in-some-items. Field is a JSON property name; its value is never logged.",
+    "description": "Reason is a code: bad-base64, invalid-value, unsupported-field, missing-batch-input, context-in-some-items, duplicate-field. Field is a JSON property name; its value is never logged.",
     "x-log-level": "Debug",
     "x-log-event-id": 4203,
     "x-log-event-name": "LogTransitFieldRefused",
     "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Field": { "type": "String" }, "Reason": { "type": "String" } }
+  },
+  "LogVaultTransitAccessRefused": "Vault Transit {Operation} {Mount}/{Key} by {Principal} refused (403) before the request body was read: {Reason} (missing: {Missing})",
+  "@LogVaultTransitAccessRefused": {
+    "description": "Key create, config, encrypt, decrypt, rewrap and datakey check the permission before reading the request body. Reason is a code: permission-missing, namespace-mismatch. Missing is the list of missing permissions (None for a namespace mismatch).",
+    "x-log-level": "Debug",
+    "x-log-event-id": 4204,
+    "x-log-event-name": "LogTransitAccessRefused",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Principal": { "type": "String" }, "Reason": { "type": "String" }, "Missing": { "type": "String" } }
+  },
+  "LogVaultTransitBatchTooLarge": "Vault Transit {Operation} {Mount}/{Key} refused (400) before the items were read: batch-too-large ({Items} items, at most {Max})",
+  "@LogVaultTransitBatchTooLarge": {
+    "x-log-level": "Debug",
+    "x-log-event-id": 4205,
+    "x-log-event-name": "LogTransitBatchTooLarge",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Items": { "type": "int" }, "Max": { "type": "int" } }
+  },
+  "LogVaultTransitKeyNameRefused": "Vault Transit {Operation} {Mount}/{Key}: the key name does not match Vault's name pattern; {Action}",
+  "@LogVaultTransitKeyNameRefused": {
+    "description": "Action is a code: create-refused (a key create, answered 404 unsupported path), no-auto-create (an encrypt does not create the key if it is missing).",
+    "x-log-level": "Debug",
+    "x-log-event-id": 4206,
+    "x-log-event-name": "LogTransitKeyNameRefused",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Key": { "type": "String" }, "Action": { "type": "String" } }
+  },
+  "LogVaultKvAccessRefused": "Vault KV {Operation} {Mount}/{Path} by {Principal} refused (403) before the request body was read: permission-missing (missing: {Missing})",
+  "@LogVaultKvAccessRefused": {
+    "description": "KV writes, patches, metadata updates, deletes, undeletes and destroys check the permission before reading the request body. Missing is the list of missing permissions.",
+    "x-log-level": "Debug",
+    "x-log-event-id": 4207,
+    "x-log-event-name": "LogKvAccessRefused",
+    "placeholders": { "Operation": { "type": "String" }, "Mount": { "type": "String" }, "Path": { "type": "String" }, "Principal": { "type": "String" }, "Missing": { "type": "String" } }
   }
 }

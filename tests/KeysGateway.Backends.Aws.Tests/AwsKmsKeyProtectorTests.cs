@@ -232,7 +232,7 @@ public sealed class AwsKmsKeyProtectorTests : IDisposable
     }
 
     [Fact]
-    public async Task Health_is_degraded_on_throttling_or_access_denied()
+    public async Task Health_is_degraded_on_throttling_and_unsafe_on_access_denied()
     {
         using AwsKmsKeyProtector protector = Protector();
         fake.NextFailure = FakeKms.Throttling();
@@ -242,7 +242,80 @@ public sealed class AwsKmsKeyProtectorTests : IDisposable
 
         fake.NextFailure = FakeKms.AccessDenied();
         BackendHealth denied = await protector.CheckHealthAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(BackendHealthStatus.Degraded, denied.Status);
+        Assert.Equal(BackendHealthStatus.Unsafe, denied.Status); // the KEK checks cannot run
+        Assert.DoesNotContain(denied.Problems, p => p.Contains("not authorized", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Wrap_stays_on_the_resolved_key_when_the_alias_is_moved_and_health_reports_it()
+    {
+        // A principal with kms:UpdateAlias must not redirect new data keys.
+        using AwsKmsKeyProtector protector = Protector(FakeKms.Alias);
+        BackendHealth before = await protector.CheckHealthAsync(TestContext.Current.CancellationToken); // pins the key, as start-up does
+        Assert.Equal(BackendHealthStatus.Healthy, before.Status);
+
+        fake.AliasTarget = FakeKms.OtherArn;
+        WrappedKey wrapped = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Ctx, TestContext.Current.CancellationToken);
+        Assert.Equal(FakeKms.Arn, wrapped.KeyId);
+        Assert.All(fake.EncryptKeyIds, id => Assert.Equal(FakeKms.Arn, id)); // never the alias
+
+        BackendHealth after = await protector.CheckHealthAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(BackendHealthStatus.Unsafe, after.Status);
+        Assert.Contains(after.Problems, p => p.Contains(FakeKms.OtherArn, StringComparison.Ordinal) && p.Contains(FakeKms.Arn, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Health_after_an_alias_move_ignores_the_state_of_the_new_target()
+    {
+        using AwsKmsKeyProtector protector = Protector(FakeKms.Alias);
+        Assert.Equal(BackendHealthStatus.Healthy, (await protector.CheckHealthAsync(TestContext.Current.CancellationToken)).Status);
+
+        fake.AliasTarget = FakeKms.OtherArn;
+        fake.OtherState = KeyState.PendingDeletion; // the new target, which the gateway does not use
+        BackendHealth health = await protector.CheckHealthAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(BackendHealthStatus.Unsafe, health.Status);
+        string problem = Assert.Single(health.Problems); // only the moved alias: the pinned key is fine
+        Assert.Contains(FakeKms.OtherArn, problem, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_wrap_answered_with_another_key_is_refused()
+    {
+        using AwsKmsKeyProtector protector = Protector(FakeKms.Alias);
+        fake.EncryptReportsKeyId = FakeKms.OtherArn;
+        await Assert.ThrowsAsync<CryptographicException>(() => protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Ctx, TestContext.Current.CancellationToken));
+    }
+
+    // The log outputs write inner exceptions, and SDK exceptions can carry the raw
+    // request or response; a mapped exception keeps only the safe classification.
+    public static TheoryData<string> SdkFailures => ["throttling", "denied", "service", "transport"];
+
+    [Theory]
+    [MemberData(nameof(SdkFailures))]
+    public async Task Mapped_failures_carry_no_sdk_exception_or_text(string kind)
+    {
+        using AwsKmsKeyProtector protector = Protector();
+        WrappedKey wrapped = await protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Ctx, TestContext.Current.CancellationToken);
+        const string SdkText = "RAW-SDK-RESPONSE-TEXT";
+        Exception Failure() => kind switch
+        {
+            "throttling" => new AmazonKeyManagementServiceException(SdkText, Amazon.Runtime.ErrorType.Sender, "ThrottlingException", "r", System.Net.HttpStatusCode.BadRequest),
+            "denied" => new AmazonKeyManagementServiceException(SdkText, Amazon.Runtime.ErrorType.Sender, "AccessDeniedException", "r", System.Net.HttpStatusCode.BadRequest),
+            "service" => new KMSInternalException(SdkText),
+            _ => new HttpRequestException(SdkText),
+        };
+
+        List<Exception> errors = [];
+        fake.NextFailure = Failure();
+        errors.Add(await Assert.ThrowsAnyAsync<Exception>(() => protector.WrapAsync(RandomNumberGenerator.GetBytes(32), Ctx, TestContext.Current.CancellationToken)));
+        fake.NextFailure = Failure();
+        errors.Add(await Assert.ThrowsAnyAsync<Exception>(() => protector.UnwrapAsync(wrapped, Ctx, TestContext.Current.CancellationToken)));
+        foreach (Exception error in errors)
+        {
+            Assert.True(error is StorageUnavailableException or CryptographicException, error.GetType().Name);
+            Assert.Null(error.InnerException);
+            Assert.DoesNotContain(SdkText, error.ToString(), StringComparison.Ordinal);
+        }
     }
 
     [Fact]

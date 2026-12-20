@@ -103,6 +103,7 @@ public sealed partial class LocalizationTests
         ["KeysGateway.Abstractions"] = [(7000, 7099)],
         ["KeysGateway.Storage.Sql"] = [(7100, 7199)],
         ["KeysGateway.Storage.Sqlite"] = [(7200, 7299)],
+        ["KeysGateway.Licensing"] = [(7300, 7399)],
         ["KeysGateway.Backends.Aws"] = [(8000, 8099)],
         ["KeysGateway.Backends.Azure"] = [(8100, 8199)],
     };

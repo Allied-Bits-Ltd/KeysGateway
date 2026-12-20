@@ -36,9 +36,9 @@ both levels are verbose. See [Log levels](operations.md#log-levels).
 | Cause | How to tell | Fix |
 |---|---|---|
 | Wrong host or port, firewall, or the KMIP listener is not running | no KMIP log line for the client's address; `KMIP listener on {Endpoint}` (3001) missing or on another address | check `Kmip:Enabled`, `Kmip:Address`, `Kmip:Port` (default 5696) and the network path |
-| The client certificate is not trusted, has expired, or lacks the client authentication purpose | `KMIP TLS handshake from <address> failed: authentication failed` (3003) | issue the client certificate from a CA listed in `Kmip:TrustedClientCaPaths`, with client authentication in its extended key usage |
+| The client certificate is not trusted, has expired, or lacks the client authentication purpose | `KMIP TLS handshake from <address> failed: authentication failed` (3003); logged once per address and 10 seconds, further failures are counted in 3130 | issue the client certificate from a CA listed in `Kmip:TrustedClientCaPaths`, with client authentication in its extended key usage |
 | pg_tde does not trust the gateway's server certificate | handshake fails on the client side | give pg_tde the CA that issued the server certificate as its CA file |
-| Too many connections | `KMIP connection from <address> refused: connection limit reached` (3007) | raise `Kmip:MaxConnections` (default 256) or find the client that holds connections |
+| Too many connections | `KMIP connection from <address> refused: connection limit reached` (3007); logged once per address and 10 seconds, further refusals are counted in 3131 | raise `Kmip:MaxConnections` (default 256) or find the client that holds connections |
 | The client's cipher suite is not allowed | `KMIP connection from <address> dropped: cipher suite <suite> is not allowed by the TLS policy` (3009) | use TLS 1.2 or 1.3 with a modern cipher suite |
 
 ### pg_tde reports that a key is not found at start-up
@@ -126,7 +126,7 @@ does not start with a configured mount path.
 | Missing, mistyped or unknown token | log 4001 | send the token in `X-Vault-Token` or `Authorization: Bearer` |
 | The hash in the configuration was made with another pepper | log 4001 for a token that looks right | re-run `token create` with the gateway's pepper, or check `Vault:TokenPepperEnvironmentVariable` |
 | The path is outside the token's mounts, or no mount matches the path | no 4001; the audit event shows the token name and status 403 | add the mount to the token's `Mounts`, or use a path under a configured mount |
-| The token lacks the permission, or destroy is disabled | audit event with status 403 | add the permission; destroy also needs `AllowDestroy` on the namespace |
+| The token lacks the permission, or destroy is disabled | audit event with status 403 | add the permission (`<mount>/config` needs `ReadMetadata`); destroy also needs `AllowDestroy` on the namespace |
 | The token belongs to another namespace than the mount | audit event with status 403 | use a token of the mount's namespace |
 
 The CLIs' preflight request `sys/internal/ui/mounts/<path>` answers 403 with
@@ -162,7 +162,13 @@ the token cannot use. This is the same cause.
 | 409 `concurrent modification; retry the request` | too many concurrent writes to one secret | retry |
 | 413 `request body too large` | body over 1 MiB | store smaller values |
 | 415 `PATCH requires Content-Type application/merge-patch+json` | PATCH with another content type | set the content type |
-| 429 `request path "<path>": rate limit quota exceeded` | the token, or the address of unauthenticated requests, exceeded `RateLimit` (log 4010) | wait for `Retry-After`, or raise the limit |
+| 429 `request path "<path>": rate limit quota exceeded` | the token, or the address of unauthenticated requests, exceeded `RateLimit` (log 4010), or the token has `Vault:MaxConcurrentRequestsPerToken` requests in progress (log 4129) | wait for `Retry-After`, or raise the limit |
+
+A connection to the Vault port that is closed at once, before the TLS handshake, was refused by the connection limits:
+the log has `Connection to the vault endpoint from <address> refused: address-limit` (4126) when one address holds
+`Vault:MaxConnectionsPerAddress` (default 64) connections, or `connection-limit` when `Vault:MaxConnections` (default
+1024) are open. Find the client that holds connections, or raise the limit, for example for many clients behind one NAT
+address.
 
 ### Vault 500 internal error
 
@@ -250,7 +256,10 @@ again: problems that need a database or store (for example `cannot open the SQLi
 | `Backends:<name>:Store: SqliteMaterial keeps the only copy of the key material; set AcknowledgeSingleCopy to true to confirm.` | set `AcknowledgeSingleCopy` after reading [deployment.md](deployment.md) |
 | `Backends:<name>:Store: BackupDirectory is required for SqliteMaterial in Production mode.` / `... must not be the database's own directory.` | set a separate backup directory |
 | `Backends:<name>: BackupDirectory is used by another SqliteMaterial backend; give each backend its own.` | give each backend its own directory |
-| `MetadataStores:<name>: cannot open the SQLite database: <reason>` | check the path and permissions; network file systems are refused |
+| `MetadataStores:<name>: cannot open the SQLite database: <reason>`, `Backends:<name>:Store: cannot open the SQLite database: <reason>` | check the path and permissions; network file systems are refused. `SQLite error 26 (file is not a database)` or `11 (database disk image is malformed)`: the file is not a SQLite database or is damaged; restore it from a backup (exit code 1). `SQLite error 5` or `6` (busy, locked): another process holds the database, for example a second gateway on the same volume; the exit code is 75 and systemd restarts the gateway |
+| `Vault:Mounts:<path>: the mount lies inside the mount '<other>' ...` | mount paths must not contain one another; remove or rename one of the two |
+| `Vault:Tokens:<name>: Mounts names '<mount>', a mount of the namespace '<ns>' ...` | a token can use only mounts of its own namespace; fix the token's `Namespace` or `Mounts` |
+| `Logging:File:Path: the log file '<path>' would write over, or roll over onto, the file or folder of <other>.` | choose a log path apart from databases (and their `-wal`, `-shm` files), backups, peppers, certificates, keys and configuration files |
 | `<Setting>: the directory '<dir>' does not exist. Create it before the gateway starts; the gateway does not create it.` | create the directory (the data directory, a backup directory) and give the service account write access |
 | `Backends:<name>: the Azure credential kind '<kind>' is for development only; use ManagedIdentity, WorkloadIdentity or ClientCertificate.` | use a production credential kind |
 | `Backends:<name>:Protector: AllowedKeyArns must contain full KMS key ARNs (arn:...:key/...), not aliases or key ids.` | use full key ARNs |

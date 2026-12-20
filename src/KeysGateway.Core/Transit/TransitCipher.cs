@@ -37,7 +37,11 @@ internal static class TransitCipher
     /// <param name="payload">The nonce, ciphertext and tag.</param>
     /// <returns>The plaintext, or <see langword="null"/> when authentication fails or the payload is too short.</returns>
     /// <exception cref="ArgumentException">The key is not 32 bytes.</exception>
-    public static KeyMaterial? Decrypt(ReadOnlySpan<byte> key, ReadOnlySpan<byte> payload)
+    /// <remarks>
+    /// The plaintext is decrypted straight into the pinned buffer of the returned <see cref="KeyMaterial"/>, so no
+    /// unpinned copy of it is ever made. When authentication fails, the buffer is zeroed and released.
+    /// </remarks>
+    public static KeyMaterial? Decrypt(ReadOnlySpan<byte> key, ReadOnlyMemory<byte> payload)
     {
         CheckKey(key);
         if (payload.Length < NonceSize + TagSize)
@@ -46,20 +50,18 @@ internal static class TransitCipher
         }
 
         int length = payload.Length - NonceSize - TagSize;
-        byte[] plain = new byte[length];
+        using AesGcm aes = new(key, TagSize);
         try
         {
-            using AesGcm aes = new(key, TagSize);
-            aes.Decrypt(payload[..NonceSize], payload.Slice(NonceSize, length), payload[^TagSize..], plain);
-            return KeyMaterial.CopyFrom(plain);
+            return KeyMaterial.Create(length, plain =>
+            {
+                ReadOnlySpan<byte> data = payload.Span;
+                aes.Decrypt(data[..NonceSize], data.Slice(NonceSize, length), data[^TagSize..], plain);
+            });
         }
         catch (AuthenticationTagMismatchException)
         {
-            return null;
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plain);
+            return null; // KeyMaterial.Create disposed (zeroed) the buffer; AesGcm cleared it already
         }
     }
 

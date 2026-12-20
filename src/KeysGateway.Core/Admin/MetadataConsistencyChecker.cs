@@ -22,7 +22,8 @@ namespace KeysGateway.Core.Admin;
 /// <para>Checked: the namespace root key unwraps; every document's MAC; that each document sits under the key its
 /// content implies; the index fields; name index entries of committed objects; that no name is held by two live
 /// objects; that every live object, KV version and Transit key version has its material record (and that it is not
-/// being deleted); and unreferenced material records. With <c>deep</c>, every live material record is also decrypted and its MAC compared,
+/// being deleted); and unreferenced material records, untagged (<c>MATERIAL_ORPHANED</c>) or tagged as destroyed
+/// (<c>MATERIAL_LEFTOVER</c>). With <c>deep</c>, every live material record is also decrypted and its MAC compared,
 /// which needs KEK unwrap rights and costs one unwrap per record.</para>
 /// <para>Material stores with eventually consistent listings (AWS Secrets Manager) can report a just-created record as
 /// missing for a few minutes; re-run the check before acting on such a finding.</para>
@@ -253,6 +254,11 @@ public static class MetadataConsistencyChecker
         foreach (KvContainer container in containers)
         {
             versions += container.Versions.Count;
+            foreach (KvStoredVersion v in container.Trimmed)
+            {
+                referenced.Add(v.RecordId); // trimmed, still retiring under the destroy policy
+            }
+
             foreach (KvStoredVersion v in container.Versions)
             {
                 referenced.Add(v.RecordId);
@@ -335,6 +341,14 @@ public static class MetadataConsistencyChecker
         foreach (MaterialRecordInfo info in listed.Values.Where(i => !i.IsDestroyed && !i.IsPendingDeletion && !referenced.Contains(i.Id.Value)))
         {
             findings.Add(Warning("MATERIAL_ORPHANED", info.Id.Value, CoreMessages.FindingMaterialOrphaned.CurrentValue));
+        }
+
+        // Tagged as destroyed, referenced by nothing and never scheduled for deletion: a record that a failed write left
+        // and whose purge failed. A Destroy keeps its record referenced until the retirement has requested the deletion,
+        // so nothing else is in this state. LeftoverSweep deletes these records.
+        foreach (MaterialRecordInfo info in listed.Values.Where(i => i.IsDestroyed && !i.IsPendingDeletion && !referenced.Contains(i.Id.Value)))
+        {
+            findings.Add(Warning(LeftoverSweep.FindingCode, info.Id.Value, CoreMessages.FindingMaterialLeftover.CurrentValue));
         }
 
         return new ConsistencyReport

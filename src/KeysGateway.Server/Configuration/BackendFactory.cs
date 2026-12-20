@@ -48,14 +48,53 @@ internal static class BackendFactory
             {
                 errors.Add(ServerMessages.ConfigProblem.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.AzureCredential)), ex.Message));
             }
+
+            CheckAzureCertificateFile(name, backend, errors, warnings: null);
         }
 
         ValidateStore(where, backend.Store, production, errors);
         ValidateProtector(where, backend.Protector, production, environment, errors);
     }
 
+    /// <summary>
+    /// Checks the certificate file (with its private key) of a <c>ClientCertificate</c> Azure credential as pepper files
+    /// are checked: readable, not empty, not too large, and on Linux and macOS not open to the group or others (a warning).
+    /// Does nothing for other credential kinds and backends.
+    /// </summary>
+    /// <param name="name">The backend name.</param>
+    /// <param name="backend">The backend configuration.</param>
+    /// <param name="errors">Receives the problems.</param>
+    /// <param name="warnings">Receives the exposure warning, or <see langword="null"/> to skip it (validation only).</param>
+    public static void CheckAzureCertificateFile(string name, BackendConfiguration backend, List<string> errors, List<string>? warnings)
+    {
+        AzureCredentialConfiguration c = backend.AzureCredential;
+        if ((backend.Store.Type != "AzureKeyVaultSecrets" && backend.Protector.Type != "AzureKeyVaultKey")
+            || !string.Equals(c.Kind?.Trim(), AzureCredentialKinds.ClientCertificate, StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(c.CertificatePath))
+        {
+            return;
+        }
+
+        string setting = GatewayComposer.Setting(GatewayComposer.Setting("Backends:" + name, nameof(BackendConfiguration.AzureCredential)), nameof(AzureCredentialConfiguration.CertificatePath));
+        if (!SecretFiles.CheckPrivateFile(c.CertificatePath, out string? problem, out bool exposed, out string? ownerWarning))
+        {
+            errors.Add(ServerMessages.ConfigProblem.Filled(setting, problem ?? string.Empty));
+            return;
+        }
+
+        if (exposed && warnings is not null)
+        {
+            warnings.Add(ServerMessages.ConfigProblem.Filled(setting, ServerMessages.CertificateKeyFileReadableByOthers.Filled(c.CertificatePath)));
+        }
+
+        if (ownerWarning is not null && warnings is not null)
+        {
+            warnings.Add(ServerMessages.ConfigProblem.Filled(setting, ownerWarning));
+        }
+    }
+
     public static async Task<(IMaterialStore? Store, IKeyProtector? Protector)> BuildAsync(
-        string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
+        string name, BackendConfiguration backend, bool production, Func<string, string?> environment, List<string> errors, List<IDisposable> disposables, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, ISet<string>? retryable, CancellationToken ct)
     {
         string where = "Backends:" + name;
         TokenCredential? azureCredential = null;
@@ -76,6 +115,11 @@ internal static class BackendFactory
         catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or UriFormatException or IOException or UnauthorizedAccessException)
         {
             errors.Add(ServerMessages.ConfigProblem.Filled(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), ex.Message));
+        }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or StorageUnavailableException)
+        {
+            // A corrupt material.db is a start-up error with a clear message, not a crash with a stack trace.
+            GatewayComposer.AddStoreOpenProblem(GatewayComposer.Setting(where, nameof(BackendConfiguration.Store)), ex, errors, retryable);
         }
 
         if (store is IDisposable disposableStore)
@@ -151,7 +195,8 @@ internal static class BackendFactory
 
     private static async Task<IMaterialStore?> BuildSqliteMaterialAsync(string where, MaterialStoreConfiguration s, List<SqliteMaterialBackup> backups, ILoggerFactory loggers, CancellationToken ct)
     {
-        string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.GetFullPath(s.BackupDirectory);
+        // Without its trailing separator, as Path.GetDirectoryName gives the folder of each backup file.
+        string? backupDir = string.IsNullOrWhiteSpace(s.BackupDirectory) ? null : System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(s.BackupDirectory));
         SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = s.Path!, Logger = loggers.CreateLogger<SqliteMaterialStore>() }, ct).ConfigureAwait(false);
         if (backupDir is not null)
         {

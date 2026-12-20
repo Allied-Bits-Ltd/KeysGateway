@@ -23,8 +23,9 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/rpmdb"
 rpmq() { rpm --dbpath "$work/rpmdb" "$@"; }
 
-# Names that must never be in a package (symbols, configuration, key material).
-denied_re='(\.pdb|\.pem|\.pfx|\.key|\.snk|\.env|/appsettings\.json)$'
+# Names that must never be in a package (symbols, configuration, key material, the licence key generator library, test
+# signing material); the same names as Get-KgDeniedPatterns in setup/Common/KgBuild.psm1.
+denied_re='(\.pdb|\.pem|\.pfx|\.p12|\.key|\.snk|\.env|/appsettings\.json|/AlliedBits\.LicenseKeyLib\.Generation[^/]*|/testsigner[^/]*)$'
 expected_files='./opt/keysgateway/KeysGateway.Server
 ./opt/keysgateway/build-manifest.json
 ./usr/bin/keysgateway
@@ -85,10 +86,12 @@ check_unit() { # <root of an extracted package>
         'ExecStart=/opt/keysgateway/KeysGateway.Server --contentRoot /etc/keysgateway --KeysGateway:Vault:TokenPepperFile=%d/token-pepper --KeysGateway:Kmip:CredentialPepperFile=%d/token-pepper' \
         'LoadCredential=token-pepper:/etc/keysgateway/secrets/token-pepper' 'WorkingDirectory=/var/lib/keysgateway' \
         'StateDirectory=keysgateway' 'StateDirectoryMode=0700' 'UMask=0077' 'Restart=on-failure' 'RestartSec=10' \
-        'RestartPreventExitStatus=1 243' 'TimeoutStartSec=180' \
+        'RestartPreventExitStatus=1 243' 'TimeoutStartSec=180' 'LimitCORE=0' \
         'AssertPathExists=/etc/keysgateway/appsettings.json' 'AssertPathExists=/etc/keysgateway/secrets/token-pepper' \
         'ReadWritePaths=/var/lib/keysgateway' 'CapabilityBoundingSet=' 'NoNewPrivileges=yes' \
-        'ProtectSystem=strict'; do
+        'ProtectSystem=strict' 'PrivateDevices=yes' 'ProtectControlGroups=yes' 'ProtectClock=yes' 'ProtectHostname=yes' \
+        'RestrictNamespaces=yes' 'RestrictRealtime=yes' 'RestrictSUIDSGID=yes' 'ProtectProc=invisible' 'RemoveIPC=yes' \
+        'SystemCallArchitectures=native' 'SystemCallFilter=@system-service' 'SystemCallErrorNumber=EPERM'; do
         grep -qxF "$line" "$unit" || fail "unit lacks '$line'"
     done
     pass "unit settings checked"

@@ -27,6 +27,23 @@ public sealed class AzureLoggingTests : IDisposable
     public void Dispose() => logs.Dispose();
 
     [Fact]
+    public async Task A_purge_refused_by_purge_protection_is_a_warning_with_the_recoverable_date()
+    {
+        FakeSecretClient client = new() { PurgeProtection = true };
+        AzureKeyVaultSecretsMaterialStore store = new(
+            new AzureKeyVaultSecretsStoreOptions { VaultUri = FakeSecretClient.Vault, Prefix = "kg", Logger = logs.CreateLogger("secrets") },
+            client);
+        MaterialRecordId id = MaterialRecordId.New();
+        await store.PutAsync(Partition, id, new ProtectedRecord(1, Encoding.ASCII.GetBytes(PayloadSecret)), Ct);
+        DateTimeOffset? recoverable = await store.ScheduleDeletionAsync(Partition, id, DeletionMode.Purge, Ct);
+
+        CollectingLoggerFactory.LogEntry warning = Assert.Single(logs.Entries, e => e.EventId == 8120);
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Contains(recoverable!.Value.ToString("O", System.Globalization.CultureInfo.InvariantCulture), warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(PayloadSecret, warning.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Secret_store_calls_and_decisions_are_logged_without_secret_values()
     {
         FakeSecretClient client = new();
@@ -137,6 +154,100 @@ public sealed class AzureLoggingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_new_current_version_of_a_versionless_key_is_a_warning_with_both_versions()
+    {
+        // Someone who can create or import a key version chooses the KEK of new DEKs.
+        using FakeKeyVault vault = new();
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionlessKeyId, Logger = logs.CreateLogger("keys") },
+            vault.Client(FakeKeyVault.VersionlessKeyId),
+            new FakeKeyClient(vault),
+            vault.Client);
+        byte[] dek = Encoding.ASCII.GetBytes(DekSecret);
+        string oldVersion = vault.CurrentVersion;
+        _ = await protector.CheckHealthAsync(Ct);
+        _ = await protector.CheckHealthAsync(Ct);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 8160);
+
+        string newVersion = vault.Import(new string('c', 32));
+        _ = await protector.CheckHealthAsync(Ct);
+        _ = await protector.CheckHealthAsync(Ct);
+        WrappedKey wrapped = await protector.WrapAsync(dek, Context, Ct);
+
+        CollectingLoggerFactory.LogEntry warning = Assert.Single(logs.Entries, e => e.EventId == 8160);
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Contains($"from {oldVersion} to {newVersion}", warning.Message, StringComparison.Ordinal);
+        Assert.Contains(newVersion, wrapped.KeyId, StringComparison.Ordinal);
+        AssertAbsent(logs.Entries, DekSecret);
+        AssertAbsent(logs.Entries, Convert.ToBase64String(wrapped.Ciphertext.Span));
+    }
+
+    [Fact]
+    public async Task A_new_version_seen_before_the_first_health_check_is_compared_with_the_last_wrap()
+    {
+        using FakeKeyVault vault = new();
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionlessKeyId, Logger = logs.CreateLogger("keys") },
+            vault.Client(FakeKeyVault.VersionlessKeyId),
+            new FakeKeyClient(vault),
+            vault.Client);
+        string oldVersion = vault.CurrentVersion;
+        _ = await protector.WrapAsync(Encoding.ASCII.GetBytes(DekSecret), Context, Ct);
+        string newVersion = vault.Rotate();
+
+        _ = await protector.CheckHealthAsync(Ct);
+
+        CollectingLoggerFactory.LogEntry warning = Assert.Single(logs.Entries, e => e.EventId == 8160);
+        Assert.Contains($"from {oldVersion} to {newVersion}", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_pinned_key_logs_no_version_change_and_refuses_a_wrap_under_another_version()
+    {
+        using FakeKeyVault vault = new();
+        string pinned = vault.CurrentVersion;
+        AzureKeyVaultKeyProtector protector = new(
+            new AzureKeyVaultKeyProtectorOptions { KeyId = FakeKeyVault.VersionedKeyId(pinned), Logger = logs.CreateLogger("keys") },
+            vault.Client(FakeKeyVault.VersionlessKeyId), // a client that follows the current version
+            new FakeKeyClient(vault),
+            vault.Client);
+        _ = await protector.CheckHealthAsync(Ct);
+        string other = vault.Rotate();
+        _ = await protector.CheckHealthAsync(Ct);
+
+        await Assert.ThrowsAsync<CryptographicException>(() => protector.WrapAsync(Encoding.ASCII.GetBytes(DekSecret), Context, Ct));
+
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 8160);
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == 8161);
+        Assert.Equal(LogLevel.Warning, refused.Level);
+        Assert.Contains(other, refused.Message, StringComparison.Ordinal);
+        Assert.Contains(pinned, refused.Message, StringComparison.Ordinal);
+        AssertAbsent(logs.Entries, DekSecret);
+    }
+
+    [Fact]
+    public async Task A_disabled_secret_is_recognized_by_its_error_code_and_logged_as_disabled()
+    {
+        // The inner error code SecretDisabled, not the message text, identifies it.
+        FakeSecretClient client = new();
+        AzureKeyVaultSecretsMaterialStore store = new(
+            new AzureKeyVaultSecretsStoreOptions { VaultUri = FakeSecretClient.Vault, Prefix = "kg", Logger = logs.CreateLogger("secrets") },
+            client);
+        MaterialRecordId id = MaterialRecordId.New();
+        await store.PutAsync(Partition, id, new ProtectedRecord(1, Encoding.ASCII.GetBytes(PayloadSecret)), Ct);
+        client.Disable($"kg-pg-a-{id.Value}");
+
+        Assert.Null(await store.GetAsync(Partition, id, Ct));
+
+        CollectingLoggerFactory.LogEntry refused = Assert.Single(logs.Entries, e => e.EventId == 8112);
+        Assert.Contains("disabled", refused.Message, StringComparison.Ordinal);
+        CollectingLoggerFactory.LogEntry failed = Assert.Single(logs.Entries, e => e.EventId == 8101 && e.Message.Contains("HTTP 403", StringComparison.Ordinal));
+        Assert.Contains("HTTP 403, error code Forbidden", failed.Message, StringComparison.Ordinal);
+        AssertAbsent(logs.Entries, PayloadSecret);
+        AssertAbsent(logs.Entries, "not allowed on a disabled secret");
+    }
+
+    [Fact]
     public void The_chosen_credential_is_logged_without_secrets()
     {
         _ = AzureCredentialFactory.Create(AzureCredentialKinds.ManagedIdentity, clientId: "00000000-0000-0000-0000-000000000001", logger: logs.CreateLogger("credential"));
@@ -152,7 +263,7 @@ public sealed class AzureLoggingTests : IDisposable
     {
         foreach (CollectingLoggerFactory.LogEntry entry in entries)
         {
-            Assert.DoesNotContain(value, entry.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(value, entry.Text, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

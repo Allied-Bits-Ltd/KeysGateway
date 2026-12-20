@@ -8,6 +8,7 @@ This guide is for people who deploy, configure and operate KeysGateway, and for 
 | [Deployment](deployment.md) | compare the deployment methods, run the server as a service or a container, prepare certificates and cloud permissions |
 | [Installation](installation.md) | install the XCOPY package, the Windows installer or the Linux packages, and upgrade or remove them |
 | [Building the packages](building.md) | build, sign and test the release packages yourself |
+| [Live cloud tests](testing.md) | run the opt-in tests against real Azure Key Vault |
 | [Configuration reference](configuration.md) | look up a setting, its default, its validation and whether it reloads |
 | [Security](security.md) | understand the trust boundaries and harden a production deployment |
 | [Clients](clients.md) | connect pg_tde, another KMIP client or a Vault client |

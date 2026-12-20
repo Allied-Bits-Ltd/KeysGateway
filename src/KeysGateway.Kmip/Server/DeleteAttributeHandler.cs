@@ -50,7 +50,7 @@ public sealed class DeleteAttributeHandler(ManagedObjectService service) : IKmip
         TtlvItem? removed = null;
         ManagedObject Change(ManagedObject obj)
         {
-            KmipAttributeSet.CheckModifiable(name, obj, version);
+            KmipAttributeSet.CheckDeletable(name, obj, version);
             KmipAttributeSet set = KmipAttributeSet.Load(obj);
             if (all)
             {

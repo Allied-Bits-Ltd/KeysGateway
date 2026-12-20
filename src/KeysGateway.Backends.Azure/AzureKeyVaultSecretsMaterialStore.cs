@@ -31,7 +31,7 @@ namespace KeysGateway.Backends.Azure;
 /// <para><b>Deletion:</b> Key Vault soft delete applies the vault's fixed retention period (7 to 90 days, set at vault
 /// creation). The requested window cannot change it; the returned date is the vault's scheduled purge date.</para>
 /// <para><b>Deadlines:</b> each operation runs under <see cref="AzureKeyVaultSecretsStoreOptions.OperationTimeout"/>,
-/// which bounds the SDK's own retries. <see cref="ListAsync"/> (offline rebuild only) enumerates the whole vault and is
+/// which bounds the SDK's own retries. <see cref="ListAsync"/> (admin commands, and the reconciler's leftover sweep once after the start and then daily) enumerates the whole vault and is
 /// bounded per request by the SDK network timeout instead.</para>
 /// </remarks>
 public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackendHealthCheck
@@ -52,6 +52,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     internal const string TagNamespace = "kg-ns";
     internal const string TagFormat = "kg-format";
     internal const string TagDestroyed = "kg-destroyed";
+    internal const string DisabledSecretCode = "SecretDisabled"; // fixed text: Key Vault inner error code
 
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
 
@@ -196,9 +197,9 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
     /// deleted record returns the same date.</para>
     /// <para><see cref="DeletionKind.Purge"/>: soft-deletes, waits for the deletion to complete, then purges. If the vault
     /// has purge protection (or the identity lacks purge permission), the record stays soft-deleted until the retention
-    /// period ends and <see cref="StorageConflictException"/> is thrown.</para>
+    /// period ends: the vault's scheduled purge date is returned (as for <see cref="DeletionKind.Window"/>) and a warning
+    /// is logged, so that the caller never records recoverable material as gone.</para>
     /// </remarks>
-    /// <exception cref="StorageConflictException">Purge was requested but is not permitted.</exception>
     public async Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
     {
         switch (mode.Kind)
@@ -233,7 +234,14 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
                     return deleted.ScheduledPurgeDate;
                 }
 
-                await PurgeAsync(name, token).ConfigureAwait(false);
+                if (!await PurgeAsync(name, token).ConfigureAwait(false))
+                {
+                    // Purge protection: the secret is soft-deleted and stays recoverable until the vault purges it.
+                    // Report that date instead of claiming the material is gone.
+                    logger.LogAzureSecretPurgeRefused(name, deleted.ScheduledPurgeDate?.ToString("O", CultureInfo.InvariantCulture) ?? "?");
+                    return deleted.ScheduledPurgeDate ?? DateTimeOffset.MaxValue;
+                }
+
                 return (DateTimeOffset?)timeProvider.GetUtcNow();
             },
             timeout,
@@ -295,7 +303,7 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
                 if (secret is null)
                 {
                     logger.LogAzureSecretMarkDestroyed(name, "disabled");
-                    throw new StorageConflictException(AzureMessages.StoreDisabledCannotTag.CurrentValue);
+                    throw new StorageConflictException(AzureMessages.StoreDisabledCannotTag.CurrentValue, StorageConflictReason.Refused);
                 }
 
                 if (IsDestroyed(secret.Properties.Tags))
@@ -403,8 +411,16 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         return new SecretClient(options.VaultUri, credential, clientOptions);
     }
 
-    private static bool IsDisabledSecret(RequestFailedException exception)
-        => exception.Status == 403 && exception.Message.Contains("disabled", StringComparison.OrdinalIgnoreCase); // fixed text: matches the text Azure returns
+    /// <summary>
+    /// Recognizes Key Vault's refusal to read a disabled secret: HTTP 403 with the inner error code
+    /// <c>SecretDisabled</c> (the outer code is the generic <c>Forbidden</c>). The message text is not used: other 403
+    /// answers, such as "public network access is disabled", also contain the word, and must stay access failures.
+    /// </summary>
+    /// <param name="exception">The exception of a GetSecret call.</param>
+    /// <returns><see langword="true"/> if the secret is disabled.</returns>
+    internal static bool IsDisabledSecret(RequestFailedException exception)
+        => exception.Status == 403
+            && string.Equals(AzureErrors.InnerErrorCode(exception), DisabledSecretCode, StringComparison.OrdinalIgnoreCase);
 
     private static string DescribeTags(IDictionary<string, string>? tags)
         => tags is null ? string.Empty : string.Join(",", tags.OrderBy(t => t.Key, StringComparer.Ordinal).Select(t => t.Key + "=" + t.Value));
@@ -570,24 +586,27 @@ public sealed class AzureKeyVaultSecretsMaterialStore : IMaterialStore, IBackend
         return (await operation.WaitForCompletionAsync(PollInterval, token).ConfigureAwait(false)).Value;
     }
 
-    private async Task PurgeAsync(string name, CancellationToken token)
+    // Returns false when the vault refuses the purge (purge protection, or no purge permission).
+    private async Task<bool> PurgeAsync(string name, CancellationToken token)
     {
         try
         {
             _ = await AzureErrors.CallAsync(logger, "PurgeDeletedSecret", name, () => client.PurgeDeletedSecretAsync(name, token), AzureErrors.StatusOf).ConfigureAwait(false);
             logger.LogAzureSecretPurge(name, "done");
+            return true;
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
         {
             // Already purged by an earlier attempt or by the service.
             logger.LogAzureSecretPurge(name, "already-purged");
+            return true;
         }
-#pragma warning disable MA0054 // The SDK exception embeds the raw response; only the status is kept (see AzureErrors).
         catch (RequestFailedException ex) when (ex.Status == 403)
         {
             logger.LogAzureSecretPurge(name, "refused");
-            throw new StorageConflictException(AzureMessages.StorePurgeRefused.CurrentValue);
+            return false;
         }
+#pragma warning disable MA0054 // The SDK exception embeds the raw response; only the status is kept (see AzureErrors).
         catch (RequestFailedException ex) when (ex.Status == 409)
         {
             logger.LogAzureSecretPurge(name, "in-progress");

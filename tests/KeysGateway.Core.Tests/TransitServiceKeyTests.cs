@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 
 using KeysGateway.Core.Kv;
+using KeysGateway.Core.Objects;
 using KeysGateway.Core.Protection;
 using KeysGateway.Core.Security;
 using KeysGateway.Core.Storage.InMemory;
@@ -542,6 +543,174 @@ public sealed class TransitServiceKeyTests
         Assert.Equal(LogLevel.Warning, deferred.Level);
         AssertMentions(deferred, "transit", nameof(StorageUnavailableException));
         Assert.Equal(4, (await env.RecordsAsync()).Count); // the orphan stays until it is cleaned up
+
+        // It is tagged as destroyed, so that a metadata rebuild skips it, and left to the reconciler.
+        MaterialRecordInfo orphan = Assert.Single(await env.RecordsAsync(), r => r.IsDestroyed);
+        AssertMentions(Assert.Single(logs.Entries, e => e.EventId == 1610), "transit", orphan.Id.Value);
+        AssertMentions(Assert.Single(logs.Entries, e => e.EventId == 1612), orphan.Id.Value, "(purge-failed)");
+    }
+
+    [Fact]
+    public async Task Rotate_DocumentWriteFails_PurgesTheUnreferencedRecord()
+    {
+        // The write of the key document fails without taking effect: the new version's record is referenced by nothing
+        // and is purged, so that a retry's record for the same version has no competitor.
+        using CollectingLoggerFactory logs = new();
+        FailingMetadataStore metadata = new(new InMemoryMetadataStore());
+        using Env env = new(logs.CreateLogger<TransitService>(), metadata: metadata);
+        await env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct);
+        metadata.FailNextReplace();
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct));
+
+        Assert.Single(await env.RecordsAsync());
+        CollectingLoggerFactory.LogEntry failed = Assert.Single(logs.Entries, e => e.EventId == 1606);
+        Assert.Equal(LogLevel.Warning, failed.Level);
+        AssertMentions(failed, "rotate", "transit/orders", nameof(StorageUnavailableException), "version 2", "unreferenced");
+        AssertMentions(Assert.Single(logs.Entries, e => e.EventId == 1532), "write-failed");
+
+        TransitKeyInfo retried = await env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct);
+        Assert.Equal(2, retried.LatestVersion);
+        Assert.Equal(2, (await env.RecordsAsync()).Count);
+        await AssertNoKeyBytesAsync(env, logs);
+    }
+
+    [Fact]
+    public async Task Create_DocumentWriteFails_TheCheckInsertsTheDocumentAndKeepsTheRecord()
+    {
+        // The key document is still missing after the failed insert. Purging the record at once was unsafe (the insert
+        // could still arrive), so the check inserts the document itself: the key exists, as if the write had taken effect.
+        using CollectingLoggerFactory logs = new();
+        FailingMetadataStore metadata = new(new InMemoryMetadataStore());
+        using Env env = new(logs.CreateLogger<TransitService>(), metadata: metadata);
+        await env.Transit.CreateKeyAsync(env.Client, env.Mount, "first", new TransitKeySettings(), Ct); // creates the root key
+        metadata.FailNextInsert();
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct));
+
+        Assert.Equal(2, (await env.RecordsAsync()).Count);
+        AssertMentions(Assert.Single(logs.Entries, e => e.EventId == 1606), "create", "version 1", ": committed");
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 1532);
+        Assert.Equal(1, (await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct))!.LatestVersion);
+    }
+
+    [Fact]
+    public async Task Rotate_DocumentWriteFailsAfterTakingEffect_KeepsTheCommittedRecord()
+    {
+        // A timeout can hide a write that the store applied: the record is then a committed version and must stay.
+        using CollectingLoggerFactory logs = new();
+        FailingMetadataStore metadata = new(new InMemoryMetadataStore());
+        using Env env = new(logs.CreateLogger<TransitService>(), metadata: metadata);
+        await env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct);
+        metadata.FailNextReplace(afterWrite: true);
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct));
+
+        Assert.Equal(2, (await env.RecordsAsync()).Count);
+        Assert.Equal(2, (await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct))!.LatestVersion);
+        AssertMentions(Assert.Single(logs.Entries, e => e.EventId == 1606), "version 2", ": referenced");
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 1532);
+
+        using KeyMaterial plaintext = KeyMaterial.CopyFrom(Encoding.UTF8.GetBytes("payload"));
+        TransitItemResult encrypted = Assert.Single(await env.Transit.EncryptAsync(env.Client, env.Mount, "orders", [new TransitItem { Plaintext = plaintext }], null, Ct));
+        Assert.StartsWith("vault:v2:", encrypted.Ciphertext, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Rotate_DocumentWriteFailsAndCannotBeChecked_KeepsTheRecord()
+    {
+        // When the document cannot be read back, nobody knows whether the version was committed: the record stays.
+        using CollectingLoggerFactory logs = new();
+        FailingMetadataStore metadata = new(new InMemoryMetadataStore());
+        using Env env = new(logs.CreateLogger<TransitService>(), metadata: metadata);
+        await env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct);
+        metadata.FailNextReplace();
+        metadata.OnFailure = () => metadata.FailReads = true;
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct));
+
+        metadata.FailReads = false;
+        Assert.Equal(2, (await env.RecordsAsync()).Count);
+        AssertMentions(Assert.Single(logs.Entries, e => e.EventId == 1606), "version 2", ": unknown");
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 1532);
+    }
+
+    [Fact]
+    public async Task KeyLookup_FindsTheLiveGenerationBeyond10000Generations_WithFewReads()
+    {
+        // Each delete and re-create of a name adds a generation. The lookup read every generation and stopped at 10,000,
+        // so a key created after that was never found again.
+        const int Ended = 10_049;
+        FailingMetadataStore metadata = new(new InMemoryMetadataStore());
+        using Env env = new(metadata: metadata);
+        await env.Transit.CreateKeyAsync(env.Client, env.Mount, "first", new TransitKeySettings(), Ct); // creates the root key
+        GatewayNamespace ns = env.Fixture.Registry.GetNamespace(env.Fixture.Namespace);
+        using (NamespaceKeys keys = (await NamespaceKeyring.LoadExistingAsync(ns, Ct))!)
+        {
+            string hash = MetadataLayout.TransitNameHash(keys, env.Mount.Path, "orders");
+            for (int g = 1; g <= Ended; g++)
+            {
+                MetaKey key = MetadataLayout.TransitKeyKey(ns.Id, hash, g);
+                TransitKeyDocument ended = new() { Revision = 2, Mount = env.Mount.Path, Name = "orders", Generation = g, Type = "aes256-gcm96", Deleted = true };
+                Assert.NotNull(await metadata.TryInsertAsync(key, MetadataLayout.TransitDocument(keys, key, ended), Ct));
+            }
+        }
+
+        metadata.ResetReads();
+        Assert.Null(await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct));
+        Assert.InRange(metadata.Reads, 1, 40);
+
+        Assert.True(await env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct));
+        Assert.Equal(2, (await env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct)).LatestVersion);
+
+        metadata.ResetReads();
+        TransitKeyInfo? info = await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct);
+        Assert.Equal(2, info!.LatestVersion);
+        Assert.InRange(metadata.Reads, 1, 40);
+
+        using (NamespaceKeys keys = (await NamespaceKeyring.LoadExistingAsync(ns, Ct))!)
+        {
+            MetaKey live = MetadataLayout.TransitKeyKey(ns.Id, MetadataLayout.TransitNameHash(keys, env.Mount.Path, "orders"), Ended + 1);
+            Assert.NotNull(await metadata.GetAsync(live, Ct));
+        }
+
+        using KeyMaterial plaintext = KeyMaterial.CopyFrom(Encoding.UTF8.GetBytes("payload"));
+        TransitItemResult encrypted = Assert.Single(await env.Transit.EncryptAsync(env.Client, env.Mount, "orders", [new TransitItem { Plaintext = plaintext }], null, Ct));
+        TransitItemResult decrypted = Assert.Single(await env.Transit.DecryptAsync(env.Client, env.Mount, "orders", [new TransitItem { Ciphertext = encrypted.Ciphertext }], Ct));
+        using (decrypted.Plaintext)
+        {
+            Assert.Equal("payload", Encoding.UTF8.GetString(decrypted.Plaintext!.Span));
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public async Task KeyLookup_FindsTheLiveGenerationAfterDeletes(int generations)
+    {
+        Env env = new(destroy: true);
+        using (env)
+        {
+            for (int g = 1; g < generations; g++)
+            {
+                await env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct);
+                await env.Transit.ConfigureKeyAsync(env.Client, env.Mount, "orders", new TransitKeyConfigChange { DeletionAllowed = true }, Ct);
+                await env.Transit.DeleteKeyAsync(env.Client, env.Mount, "orders", Ct);
+                Assert.Null(await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct));
+            }
+
+            Assert.True(await env.Transit.CreateKeyAsync(env.Client, env.Mount, "orders", new TransitKeySettings(), Ct));
+            for (int i = 0; i < generations; i++)
+            {
+                await env.Transit.RotateKeyAsync(env.Client, env.Mount, "orders", Ct);
+            }
+
+            Assert.Equal(generations + 1, (await env.Transit.ReadKeyAsync(env.Client, env.Mount, "orders", Ct))!.LatestVersion);
+        }
     }
 
     private static void AssertMentions(CollectingLoggerFactory.LogEntry entry, params string[] parts)
@@ -577,14 +746,15 @@ public sealed class TransitServiceKeyTests
 
     private sealed class Env : IDisposable
     {
-        public Env(ILogger<TransitService>? logger = null, IMetadataStore? metadata = null, IMaterialStore? material = null, int? maxVersions = null)
+        public Env(ILogger<TransitService>? logger = null, IMetadataStore? metadata = null, IMaterialStore? material = null, int? maxVersions = null, bool destroy = false)
         {
-            Fixture = new ServiceFixture(metadata: metadata, material: material);
+            NamespaceOptions? options = destroy ? new NamespaceOptions { AllowDestroy = true, DestroyPolicy = new DestroyPolicy(DestroyMode.Purge, 0, 7) } : null;
+            Fixture = new ServiceFixture(options, metadata: metadata, material: material);
             Transit = new TransitService(Fixture.Registry, Fixture.Clock, logger ?? NullLogger<TransitService>.Instance)
             {
                 MaxVersions = maxVersions ?? TransitService.DefaultMaxVersions,
             };
-            Client = Fixture.Client with { Permissions = All };
+            Client = Fixture.Client with { Permissions = destroy ? All | GatewayPermissions.Destroy : All };
         }
 
         public ServiceFixture Fixture { get; }

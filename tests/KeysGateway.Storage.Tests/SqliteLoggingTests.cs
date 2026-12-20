@@ -3,6 +3,7 @@ using System.Text;
 using KeysGateway.Storage.Sqlite;
 using KeysGateway.TestUtilities;
 
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 
 namespace KeysGateway.Storage.Tests;
@@ -101,6 +102,196 @@ public sealed class SqliteLoggingTests : IDisposable
         Assert.Contains(entries, e => e.EventId == 7221 && e.Message.Contains("pending-deletion", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 7220 && e.Message.Contains(PayloadSecret.Length + " bytes", StringComparison.Ordinal));
         AssertNoSecrets(entries);
+    }
+
+    [Fact]
+    public async Task Backup_records_are_traced_by_statement_and_path()
+    {
+        ILogger logger = logs.CreateLogger("material");
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = Path.Combine(directory, "records.db"), Logger = logger }, Ct);
+        string older = Path.Combine(directory, "material-local-20261130T100000Z.db");
+        string newer = Path.Combine(directory, "material-local-20261130T110000Z.db");
+        DateTimeOffset at = new(2026, 11, 30, 10, 0, 0, TimeSpan.Zero);
+        await store.RecordBackupAsync(older, at, Ct);
+        await store.RecordBackupAsync(newer, at.AddHours(1), Ct);
+        Assert.Equal([newer, older], (await store.ListBackupsAsync(Ct)).Select(r => r.Path));
+        await store.ForgetBackupAsync(older, Ct);
+        Assert.Equal(newer, Assert.Single(await store.ListBackupsAsync(Ct)).Path);
+
+        Assert.Contains(logs.Entries, e => e.EventId == 7226 && e.Level == LogLevel.Trace && e.Message.Contains("record backup record " + older, StringComparison.Ordinal));
+        Assert.Contains(logs.Entries, e => e.EventId == 7226 && e.Message.Contains("forget backup record " + older + ": 1 rows", StringComparison.Ordinal));
+        Assert.Contains(logs.Entries, e => e.EventId == 7227 && e.Message.Contains("2 records", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Backups_are_listed_in_the_order_they_were_recorded_whatever_their_time()
+    {
+        // A clock that once ran ahead dated a backup in the future. Ordered by time it would stay the newest, and every
+        // later backup would be the first that retention deletes.
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = Path.Combine(directory, "order.db") }, Ct);
+        DateTimeOffset now = new(2026, 11, 30, 10, 0, 0, TimeSpan.Zero);
+        string ahead = Path.Combine(directory, "material-local-20271130T100000Z.db");
+        string next = Path.Combine(directory, "material-local-20261130T110000Z.db");
+        string last = Path.Combine(directory, "material-local-20261130T120000Z.db");
+        await store.RecordBackupAsync(ahead, now.AddYears(1), Ct);
+        await store.RecordBackupAsync(next, now.AddHours(1), Ct);
+        await store.RecordBackupAsync(last, now.AddHours(2), Ct);
+
+        IReadOnlyList<SqliteBackupRecord> listed = await store.ListBackupsAsync(Ct);
+        Assert.Equal([last, next, ahead], listed.Select(r => r.Path));
+        Assert.Equal([3L, 2L, 1L], listed.Select(r => r.Sequence));
+    }
+
+    [Fact]
+    public async Task Backup_records_of_an_earlier_database_get_a_sequence_and_stay_older_than_new_ones()
+    {
+        // A database written before the records had a sequence number: the column is added when the store opens.
+        string path = Path.Combine(directory, "earlier.db");
+        string old = Path.Combine(directory, "material-local-20991231T235959Z.db");
+        await using (SqliteConnection earlier = new(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+        {
+            await earlier.OpenAsync(Ct);
+            await using SqliteCommand create = earlier.CreateCommand();
+            create.CommandText = "CREATE TABLE kg_backup (path TEXT NOT NULL COLLATE BINARY PRIMARY KEY, created INTEGER NOT NULL) WITHOUT ROWID;"
+                + "INSERT INTO kg_backup (path, created) VALUES ($path, 4102444799);";
+            create.Parameters.AddWithValue("$path", old);
+            await create.ExecuteNonQueryAsync(Ct);
+        }
+
+        ILogger logger = logs.CreateLogger("material");
+        using (SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path, Logger = logger }, Ct))
+        {
+            string fresh = Path.Combine(directory, "material-local-20261130T100000Z.db");
+            await store.RecordBackupAsync(fresh, new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero), Ct);
+            Assert.Equal([fresh, old], (await store.ListBackupsAsync(Ct)).Select(r => r.Path));
+        }
+
+        CollectingLoggerFactory.LogEntry upgraded = Assert.Single(logs.Entries, e => e.EventId == 7228);
+        Assert.Equal(LogLevel.Debug, upgraded.Level);
+        Assert.Contains(path, upgraded.Message, StringComparison.Ordinal);
+        Assert.Contains("the 1 backups", upgraded.Message, StringComparison.Ordinal);
+
+        // Opened again, the column is there: no second upgrade.
+        using (SqliteMaterialStore again = await SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path, Logger = logger }, Ct))
+        {
+            Assert.Equal(2, (await again.ListBackupsAsync(Ct)).Count);
+        }
+
+        Assert.Single(logs.Entries, e => e.EventId == 7228);
+    }
+
+    [Fact]
+    public async Task Two_processes_upgrading_an_earlier_database_at_once_add_the_sequence_only_once()
+    {
+        // An earlier database (no sequence column), already in WAL mode like every database the store wrote.
+        string path = Path.Combine(directory, "concurrent.db");
+        string connectionString = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
+        await using (SqliteConnection earlier = new(connectionString))
+        {
+            await earlier.OpenAsync(Ct);
+            await using SqliteCommand create = earlier.CreateCommand();
+            create.CommandText = "PRAGMA journal_mode=WAL;"
+                + "CREATE TABLE kg_material (ns TEXT NOT NULL COLLATE BINARY, id TEXT NOT NULL COLLATE BINARY, format INTEGER NOT NULL, payload BLOB NOT NULL, created INTEGER NOT NULL, destroyed INTEGER NOT NULL DEFAULT 0, delete_after INTEGER NULL, PRIMARY KEY (ns, id)) WITHOUT ROWID;"
+                + "CREATE TABLE kg_backup (path TEXT NOT NULL COLLATE BINARY PRIMARY KEY, created INTEGER NOT NULL) WITHOUT ROWID;";
+            await create.ExecuteNonQueryAsync(Ct);
+        }
+
+        // The other process is in the middle of its upgrade: it holds the write lock and has added the column, not yet
+        // committed. This store reads the committed schema (no column), then waits for the lock.
+        await using SqliteConnection other = new(connectionString);
+        await other.OpenAsync(Ct);
+        SqliteTransaction upgrade = (SqliteTransaction)await other.BeginTransactionAsync(Ct);
+        await using (SqliteCommand add = other.CreateCommand())
+        {
+            add.Transaction = upgrade;
+            add.CommandText = "ALTER TABLE kg_backup ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;";
+            await add.ExecuteNonQueryAsync(Ct);
+        }
+
+        ILogger logger = logs.CreateLogger("material");
+        Task<SqliteMaterialStore> opening = Task.Run(
+            () => SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 30_000, Logger = logger }, Ct),
+            Ct);
+        await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+        Assert.False(opening.IsCompleted);
+        await upgrade.CommitAsync(Ct);
+        await upgrade.DisposeAsync();
+
+        // The store sees the column under the lock and does not add it again ("duplicate column name" before).
+        using SqliteMaterialStore store = await opening.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        string fresh = Path.Combine(directory, "material-local-20261130T100000Z.db");
+        await store.RecordBackupAsync(fresh, new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero), Ct);
+        Assert.Equal([fresh], (await store.ListBackupsAsync(Ct)).Select(r => r.Path));
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 7228);
+    }
+
+    [Fact]
+    public async Task Stores_opening_an_earlier_database_concurrently_all_open_and_upgrade_it_once()
+    {
+        string path = Path.Combine(directory, "parallel.db");
+        await using (SqliteConnection earlier = new(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+        {
+            await earlier.OpenAsync(Ct);
+            await using SqliteCommand create = earlier.CreateCommand();
+            create.CommandText = "CREATE TABLE kg_backup (path TEXT NOT NULL COLLATE BINARY PRIMARY KEY, created INTEGER NOT NULL) WITHOUT ROWID;";
+            await create.ExecuteNonQueryAsync(Ct);
+        }
+
+        ILogger logger = logs.CreateLogger("material");
+        using ManualResetEventSlim start = new();
+        Task<SqliteMaterialStore>[] opening = Enumerable.Range(0, 8).Select(_ => Task.Run(
+            () =>
+            {
+                start.Wait(Ct);
+                return SqliteMaterialStore.OpenAsync(new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 30_000, Logger = logger }, Ct);
+            },
+            Ct)).ToArray();
+        start.Set();
+        SqliteMaterialStore[] stores = await Task.WhenAll(opening);
+        foreach (SqliteMaterialStore store in stores)
+        {
+            store.Dispose();
+        }
+
+        Assert.Single(logs.Entries, e => e.EventId == 7228);
+    }
+
+    [Fact]
+    public async Task A_checkpoint_blocked_by_a_reader_is_logged_and_completed_at_the_next_pass()
+    {
+        ILogger logger = logs.CreateLogger("material");
+        string path = Path.Combine(directory, "checkpoint.db");
+        byte[] marker = Encoding.ASCII.GetBytes(PayloadSecret);
+        using SqliteMaterialStore store = await SqliteMaterialStore.OpenAsync(
+            new SqliteMetadataStoreOptions { Path = path, BusyTimeoutMilliseconds = 100, Logger = logger }, Ct);
+        MaterialRecordId id = MaterialRecordId.New();
+        await store.PutAsync(MaterialPart, id, new ProtectedRecord(1, marker), Ct);
+
+        // Another connection reads the database inside a transaction, so the log cannot be truncated.
+        await using (Microsoft.Data.Sqlite.SqliteConnection reader = new($"Data Source={path};Pooling=False"))
+        {
+            await reader.OpenAsync(Ct);
+            await using Microsoft.Data.Sqlite.SqliteCommand read = reader.CreateCommand();
+            read.CommandText = "BEGIN; SELECT count(*) FROM kg_material;";
+            _ = await read.ExecuteScalarAsync(Ct);
+
+            await store.ScheduleDeletionAsync(MaterialPart, id, DeletionMode.Purge, Ct);
+            CollectingLoggerFactory.LogEntry busy = Assert.Single(logs.Entries, e => e.EventId == 7225);
+            Assert.Equal(LogLevel.Debug, busy.Level);
+            Assert.Contains("checkpoint.db", busy.Message, StringComparison.Ordinal);
+            Assert.Contains("after purge", busy.Message, StringComparison.Ordinal);
+            Assert.True(await SqliteMaterialStoreTests.ContainsAsync(path + "-wal", marker));
+        }
+
+        // The next pass retries, even without expired records.
+        Assert.Equal(0, await store.PurgeExpiredAsync(Ct));
+        CollectingLoggerFactory.LogEntry done = Assert.Single(logs.Entries, e => e.EventId == 7224);
+        Assert.Equal(LogLevel.Debug, done.Level);
+        Assert.Contains("after expired", done.Message, StringComparison.Ordinal);
+        Assert.False(await SqliteMaterialStoreTests.ContainsAsync(path + "-wal", marker));
+        Assert.False(await SqliteMaterialStoreTests.ContainsAsync(path, marker));
+        AssertNoSecrets(logs.Entries);
     }
 
     [Fact]
@@ -209,10 +400,10 @@ public sealed class SqliteLoggingTests : IDisposable
         string payloadBase64 = Convert.ToBase64String(Encoding.ASCII.GetBytes(PayloadSecret));
         foreach (CollectingLoggerFactory.LogEntry entry in entries)
         {
-            Assert.DoesNotContain(BodySecret, entry.Message, StringComparison.Ordinal);
-            Assert.DoesNotContain(IndexSecret, entry.Message, StringComparison.Ordinal);
-            Assert.DoesNotContain(PayloadSecret, entry.Message, StringComparison.Ordinal);
-            Assert.DoesNotContain(payloadBase64, entry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(BodySecret, entry.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain(IndexSecret, entry.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain(PayloadSecret, entry.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain(payloadBase64, entry.Text, StringComparison.Ordinal);
         }
     }
 }

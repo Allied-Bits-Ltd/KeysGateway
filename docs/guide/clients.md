@@ -79,7 +79,7 @@ A rule needs at least one criterion, and no criterion may be blank. `Permissions
 | Permission | KMIP operations | Vault requests |
 |---|---|---|
 | `Read` | Get | read a secret version |
-| `ReadMetadata` | Get Attributes, Get Attribute List | read secret metadata |
+| `ReadMetadata` | Get Attributes, Get Attribute List | read secret metadata and `<mount>/config` |
 | `Locate` | Locate | LIST |
 | `Create` | Register, Create | write a secret version |
 | `ModifyAttributes` | Add, Modify, Delete and Set Attribute | write secret metadata |
@@ -131,8 +131,8 @@ See [cli.md](cli.md) for the exact output.
   [Transit](#transit-encryption-as-a-service)) at a path. `WriteOnce` (the default) refuses a second write to a path whose latest version
   exists and is not destroyed, also after a soft delete. Use it for database keys, which must never change. `Versioned`
   gives standard Vault semantics.
-- A token may use every mount of its namespace, KV and Transit mounts alike, or only the mounts listed in its `Mounts`.
-  List the mounts in every token.
+- A token may use only the mounts listed in its `Mounts`. An empty list means every KV mount of its namespace, but no
+  Transit mount: a Transit mount must be named. List the mounts in every token.
 - Paths resolve to the mount with the longest matching prefix. A pg_tde mount path such as `tde/data/global-key`
   therefore works with a mount named `tde`.
 - `X-Vault-Namespace` is supported: its value is put in front of the request path before the mount is looked up, and
@@ -550,8 +550,9 @@ Other engine behaviour:
 - Asynchronous requests and critical message extensions are refused.
 - ID Placeholder is supported.
 - Changeable attributes: Name, Object Group, Contact Information, Description, Comment, Application Specific
-  Information, Alternative Name, Link, Object Group Member, and custom `x-` and `y-` attributes. The `x-kg-` prefix is
-  reserved. At most 128 such attributes per object, each value at most 4,096 bytes.
+  Information, Alternative Name, Link, Object Group Member, and custom `x-` attributes. The `x-kg-` prefix (in any case)
+  is reserved for the gateway and `y-` for servers; clients cannot set either. At most 128 such attributes per object,
+  each value at most 4,096 bytes.
 - The Activation Date can change while an object is Pre-Active, and the Deactivation Date while it is Pre-Active or
   Active. A passed Activation Date makes a Pre-Active object Active; a passed Deactivation Date makes it Deactivated.
 
@@ -593,7 +594,7 @@ All paths are under `/v1/`.
 | `auth/token/renew-self` | POST, PUT | yes |
 | `sys/mounts`, `sys/mounts/<mount>` | GET | yes |
 | `sys/internal/ui/mounts`, `sys/internal/ui/mounts/<path>` | GET | yes |
-| `<mount>/config` | GET | yes |
+| `<mount>/config` | GET | yes, with `ReadMetadata` |
 | `<mount>/data/<path>` | GET (`?version=`), POST and PUT (`options.cas`), PATCH (`application/merge-patch+json`), DELETE | yes |
 | `<mount>/metadata/<path>` | GET, POST and PUT (`max_versions`, `cas_required`, `custom_metadata`), DELETE | yes |
 | `<mount>/metadata/<folder>/` | LIST, or GET with `?list=true` | yes |
@@ -691,7 +692,18 @@ Add a Transit mount and give the application a token that may encrypt and decryp
 | delete a key | `Destroy`, with `AllowDestroy` on the namespace and `deletion_allowed` set on the key |
 
 Let an administrator create and rotate the keys, so that the applications need `TransitClient` and nothing else. A key
-is created with `vault write -f transit/keys/<name>`; its type is `aes256-gcm96`.
+is created with `vault write -f transit/keys/<name>`; its type is `aes256-gcm96`. Key names are ASCII letters, digits
+and `_`, with `-` and `.` allowed inside the name, as in Vault.
+
+`rewrap` needs `Decrypt` as well as `Encrypt`, because the gateway decrypts each ciphertext before it encrypts it again.
+A token for a job that only rewraps can therefore also call `decrypt` and read the plaintext. Give such a job its own
+token, and keep that token as safe as a decrypting client's.
+
+Each encryption with an `aes256-gcm96` key uses a random 96-bit nonce. That is safe for about 2^32 (4 billion)
+encryptions with one key version; beyond that, the chance of a repeated nonce, which breaks AES-GCM, grows too large.
+Rotate a key that encrypts at a high rate well before one version reaches that count. The gateway refuses
+`auto_rotate_period`, so rotate by hand or from a scheduled job (`vault write -f transit/keys/<name>/rotate`, which
+needs `Lifecycle`). Old versions still decrypt, and `rewrap` moves ciphertexts to the latest version.
 
 The gateway reads requests as Vault does, so clients that send more or less than the documentation shows still work:
 POST or PUT, no body on create and rotate, `key_version` as a number or a string, `null` fields, any or no `Content-Type`,
@@ -834,6 +846,9 @@ Transit errors use the same format and, for the requests the gateway serves, Vau
 | 403 | `permission denied` | a missing permission, also an `encrypt` that would have to create the key without `Create` |
 
 A batch with a failed item gets 400 (a rewrap batch gets 200), with a `batch_results` entry for every item and an `error`
-in each failed one; `partial_failure_response_code` in the request sets the status when only some items fail.
+in each failed one; `partial_failure_response_code` in the request sets the status when only some items fail. As in
+Vault, it applies to encrypt and decrypt batches only; a value outside 200 to 599, and 204, 205 and 304, which cannot
+carry the batch results, are ignored and the status stays 400 (Vault takes 1 to 599). The audit event records what happened, not the chosen status: `outcome=success` when any item
+succeeded, with the status and the item counts in its detail (`detail="429 items=10 failed=3"`).
 
 For pg_tde's own messages and what to do about them, see [troubleshooting.md](troubleshooting.md).

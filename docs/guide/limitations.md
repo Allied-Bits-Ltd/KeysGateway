@@ -67,6 +67,13 @@ refused with Invalid Field.
 
 - **Batches:** ordered, with Stop (default) or Continue. Undo is refused. At most 64 batch items per request; larger
   requests get Invalid Message.
+- **ID Placeholder:** as KMIP 2.1 section 6.1 says, only an operation that succeeds sets it. With Continue, a failed
+  item leaves the placeholder of an earlier item in place, and a later item without a Unique Identifier acts on that
+  object. Give the Unique Identifier explicitly in batches that continue after errors.
+- **Tolerant parsing:** request fields that the gateway does not use are ignored rather than refused: further
+  payload fields and Template-Attribute children beyond the first, unknown Storage Status Mask bits, the Name Type of a
+  Name filter, a key-block Algorithm or Length of the wrong type, and the 2.0 Ephemeral flag. When Locate gets the
+  same single-valued filter (Object Type, State, Cryptographic Algorithm or Length) twice, the last one counts.
 - **Asynchronous requests** and server-to-client operations are not supported.
 - **Critical message extensions** are refused.
 - **Header credentials:** only Username and Password, and only for client rules that require one. Other credential types
@@ -85,13 +92,22 @@ refused with Invalid Field.
   Registered.
 - **Material is immutable.** There is no Re-key or other operation that changes an object's bytes.
 - **Changeable attributes:** Name, Object Group, Contact Information, Description, Comment, Application Specific
-  Information, Alternative Name, Link, Object Group Member, and vendor attributes (`x-`, `y-`). The Activation Date can be
+  Information, Alternative Name, Link, Object Group Member, and custom `x-` attributes. The Activation Date can be
   changed while Pre-Active and the Deactivation Date while Pre-Active or Active (needs `ModifyAttributes` and
   `Lifecycle`). Every other attribute is read-only or refused with Feature Not Supported.
-- **Reserved attributes:** clients cannot set attributes whose names start with `x-kg-`.
-- **Limits per object:** 16 names of at most 1,024 characters each; 128 protocol attributes of at most 4 KiB each.
+- **Reserved attributes:** clients cannot set attributes whose names start with `x-kg-` (in any case) or `y-`.
+- **Limits per object:** 16 names and 64 object groups of at most 1,024 characters each; 128 protocol attributes of at
+  most 4 KiB each.
 - **Locate** filters on Name, Object Type, Object Group, State, Cryptographic Algorithm and Cryptographic Length only.
-  Filtering on Object Group Member, dates or any other attribute is refused. At most 1,000 results per request.
+  Filtering on Object Group Member, dates or any other attribute is refused. At most 1,000 results per request. At most
+  4 Locate operations without a Name filter per request (each reads every matching object); further ones get Feature
+  Not Supported.
+- **Names of destroyed objects stay in the name index.** A name can be re-used after its object is destroyed (or after
+  the object removed the name): the new object gets the name at the next "generation" of the name's index entry. The
+  entry of the destroyed object stays, so that Locate with a Destroyed state filter still finds it by name. What you
+  see: each re-use adds a generation, and Locate by name, Register and Create with that name read every generation of
+  it, so they get slower when one name was re-used very often (thousands of times). After 10,000 generations a name
+  cannot be given to a new object ("The name has too many generations"); use a new name.
 - **Query** reports operations, object types and server information. Query functions for features the gateway does not
   have (profiles, capabilities, attestation, RNGs, extensions and others) return no items.
 
@@ -135,10 +151,14 @@ Not implemented:
 - **Transit beyond encryption with `aes256-gcm96` keys:** no other key types (RSA, ECDSA, Ed25519, ChaCha20, HMAC keys),
   no derived or convergent keys, no automatic rotation, and none of the endpoints `hmac`, `sign`, `verify`, `hash`,
   `random`, `export`, `backup`, `restore`, `trim`, `cache-config` and `keys/<name>/import`.
-- **Policies, leases, response wrapping, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
+- **Policies, leases, the KV v1 engine, subkeys, `PATCH metadata/`, `POST config`.**
+- **Response wrapping:** a request with `X-Vault-Wrap-TTL` or `X-Vault-Wrap-Format` (for example `vault kv get
+  -wrap-ttl=5m`) gets 400 `response wrapping is not supported`, on KV and Transit paths alike, never the plain secret
+  or data key.
 - **Mount management:** mounts come from the configuration (`Vault:Mounts`); they cannot be enabled, tuned or disabled
   through the API.
-- **`delete_version_after`** is reported as `0s` and not applied.
+- **`delete_version_after`** is reported as `0s`. Setting it to anything but `0s` (or 0) gets 400.
+- **`cas_required`** applies to `PATCH` too: a patch without `options.cas` is refused where check-and-set is required.
 - **Actor attribution** (`created_by`, `deleted_by`, `last_updated_by` in metadata) is not reported.
 - **Per-token KV path-prefix constraints** are not implemented; a token's scope is a list of mounts.
 - **HTTPS client certificates** on the Vault endpoint are not supported.
@@ -156,7 +176,8 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 
 - **Features not implemented** are refused with 400 and a short reason, where Vault accepts them: key types other than
   `aes256-gcm96`, `derived`, `exportable`, `allow_plaintext_backup`, a non-zero `auto_rotate_period` (also in
-  `keys/<name>/config`), a `nonce`, a non-empty `associated_data`, and an encrypt that would auto-create a derived key
+  `keys/<name>/config`), a `nonce`, a non-empty `associated_data` or `padding_scheme` (in the body or in any
+  `batch_input` item), and an encrypt that would auto-create a derived key
   (a context in its first item). Endpoints the gateway does not serve (`hmac`, `sign`, `export`, `backup` and the others)
   answer 404 `unsupported path`.
 - **Ciphertext versions** must be written as Vault writes them: `vault:v0:` and versions with leading zeros
@@ -168,6 +189,11 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
   and a `nonce` on a key that does not use one.
 - **A request with both `type` and `key_size`** is checked for `key_size` first, so the error text can differ from
   Vault's.
+- **Key names** must match Vault's name pattern: ASCII letters, digits and `_`, with `-` and `.` allowed inside the
+  name. A create with any other name (a space, a quote, `=`) answers 404 `unsupported path`, as Vault's router does,
+  and `encrypt` does not create such a key. A key with such a name that a pre-release build created can still be read,
+  used, rotated, configured and deleted, where Vault would refuse every request to it. Move its data to a key with a
+  valid name and delete it.
 - **A request body with a duplicated field name** (in the body or in a batch item) is refused with 400 `invalid value in
   request body`, where Vault uses the last value.
 - **Key information** has neither Vault's `key_usages` and `latest_version_type` nor OpenBao's `soft_deleted`.
@@ -181,7 +207,13 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 
 ## Destroy and deletion
 
-- **Versions removed by `max_versions`** are purged at once, without a backend recovery window.
+- **Versions removed by `max_versions`** leave the secret at once, but their material follows the namespace's destroy
+  policy, as for a Vault destroy: with `Grace` it is kept for the grace period, with `Immediate` it is deleted with the
+  backend's recovery window, and only with `Purge` is it purged at once. `AllowDestroy` and the `Destroy` permission
+  do not apply to this trimming, so a token that may write to a `Versioned` mount (or set `max_versions` with
+  `ModifyAttributes`) can remove older versions from the secret. Use `WriteOnce` mounts for keys that must never be
+  lost, and a `Grace` policy where an administrator must be able to recover them. At most 100 trimmed versions of
+  one secret wait out the grace period; beyond that the oldest are deleted at once with the backend's recovery window.
 - **Backend windows** are fixed by the backend: Secrets Manager 7 to 30 days; Key Vault uses the vault's soft-delete
   retention (7 to 90 days). With `Grace` or `Immediate`, destroyed material is recoverable by cloud administrators until
   the window ends.
@@ -208,11 +240,28 @@ The Transit engine was compared request by request with HashiCorp Vault 2.2.2 an
 - **Metadata rebuild is lossy.** `admin rebuild-metadata` restores objects, names, KV versions and Transit key versions
   as they were created. Later changes (Activate, added names, Object Group changes, KV soft deletes, custom metadata,
   `max_versions`, the Transit settings `min_decryption_version`, `min_encryption_version` and `deletion_allowed`) are lost.
+  Because `min_decryption_version` is back at 1, retired Transit key versions decrypt again until you set it again; the
+  rebuild report lists every key concerned under `Warnings`.
 - **Rebuild and deleted Transit keys.** Each Transit key version record carries the generation of its key (a deleted key
   and a later key with the same name are different generations). When the records of a deleted key were never retired,
   a rebuild restores only the newest generation of each name and reports the earlier generations' records as conflicts;
   they remain in the material store as orphans. If the newest generation was itself deleted and retired, an earlier
   generation whose records were never retired comes back.
+- **Metadata rebuild trusts the material store.** Between competing records it decides by their contents (creation
+  time, KV or Transit version, Transit generation) and reports each choice; someone who can write the store and
+  encrypt under the KEK can forge records that win. Someone who can only write the store, with no KEK right, can put
+  back a purged record or remove a destroyed tag, and the rebuild cannot tell such a record from one that was never
+  removed. See [operations.md](operations.md#metadata-rebuild).
+- **Records left by failed writes.** When a KV write, a Transit create or a rotation fails in the metadata store and the
+  gateway cannot tell whether the write took effect, it keeps the new record and lets the reconciler decide later. This
+  list is kept in memory, so after a restart such a record stays until you delete it; `admin check` reports it as
+  `MATERIAL_ORPHANED`, and a metadata rebuild could restore it as a competing record of its version. A record that the
+  gateway had already tagged as destroyed (its write could no longer take effect, but its purge failed) does not stay:
+  the reconciler's daily sweep finds it in the material store and requests its deletion, and `admin check` reports it
+  as `MATERIAL_LEFTOVER` until then.
+- **Version numbers.** A KV secret can reach version 1,073,741,824 and a Transit key version 1,000; later writes and
+  rotations are refused. A metadata rebuild refuses records with higher numbers, and Transit generations above
+  536,870,912, as failed verification.
 
 ## Security residuals
 
@@ -236,12 +285,17 @@ These values are not configurable in 1.0:
 | KMIP batch items per request | 64 |
 | KMIP response size | 4 MiB |
 | KMIP request size | 1 MiB |
-| KMIP handshakes in progress | 64 in total, 8 per source address |
+| KMIP handshakes in progress | 256 in total, 8 per source address (IPv6: per /64 network); 64 of them reserved for addresses of clients that authenticated in the last 24 hours (at most 4,096 addresses, of which 3,072 established) |
+| KMIP time until the whole ClientHello has arrived | 5 seconds |
+| KMIP ClientHello size | 16 KiB, in at most 32 KiB of TLS records; a larger one is refused |
 | KMIP handshake timeout | 10 seconds |
 | KMIP message read timeout | 30 seconds |
 | Vault request body | 1 MiB |
 | Locate results per request | 1,000 |
 | Names per object | 16, each at most 1,024 characters |
+| Object groups per object | 64, each at most 1,024 characters. An object stored with more by an earlier release keeps them and can lose them, but gains none until it is below the limit |
+| Symmetric key material | AES keys, and Symmetric Keys without a Cryptographic Algorithm, have 16, 24 or 32 bytes; a Symmetric Key cannot have an asymmetric algorithm (RSA, DSA, EC, ...) |
+| Custom attribute names | clients may set `x-` names; `x-kg-` (in any case) is reserved for the gateway and `y-` for servers. Such attributes stored by an earlier release are still returned and can be deleted, but not added or changed |
 | Provisional registration timeout | 15 minutes |
 | Plaintext cache TTL | at most 5 minutes |
 | Certificate and CA file polling for reload | 30 seconds |

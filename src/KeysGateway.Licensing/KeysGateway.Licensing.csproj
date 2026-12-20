@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KeysGateway.Licensing</RootNamespace>
+    <Description>KeysGateway licence key validation.</Description>
+    <IsPackable>false</IsPackable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="AlliedBits.LicenseKeyLib" />
+    <PackageReference Include="AlliedBits.Tlumach" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KeysGateway.Licensing.Tests" />
+    <InternalsVisibleTo Include="KeysGateway.Server.Tests" />
+  </ItemGroup>
+  <Import Project="ReleaseDate.targets" />
+</Project>

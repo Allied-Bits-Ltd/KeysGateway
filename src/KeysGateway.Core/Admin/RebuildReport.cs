@@ -27,6 +27,20 @@ public sealed record RebuildReport
     /// <summary>Gets ambiguities that were resolved or that left an item out; each needs review.</summary>
     public IReadOnlyList<RebuildIssue> Conflicts { get; init; } = [];
 
+    /// <summary>
+    /// Gets the choices made between competing material records from their contents alone (creation time, KV version).
+    /// They are expected after a KEK re-wrap or for KV secrets with several versions, but someone who can write the
+    /// material store and encrypt under the KEK can forge such records; review each one.
+    /// </summary>
+    public IReadOnlyList<RebuildDecision> Decisions { get; init; } = [];
+
+    /// <summary>
+    /// Gets what the operator must set again before switching to the rebuilt store, by item. Each recovered Transit key with
+    /// more than one version is listed: its <c>min_decryption_version</c> is back at 1, so versions that were retired
+    /// decrypt again.
+    /// </summary>
+    public IReadOnlyList<RebuildIssue> Warnings { get; init; } = [];
+
     /// <summary>Gets the recovered managed objects.</summary>
     public IReadOnlyList<RecoveredObject> Objects { get; init; } = [];
 

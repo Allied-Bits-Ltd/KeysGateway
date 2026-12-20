@@ -3,7 +3,11 @@ using System.Text;
 using KeysGateway.Core.Kv;
 using KeysGateway.Core.Objects;
 using KeysGateway.Core.Security;
+using KeysGateway.Core.Storage.InMemory;
+using KeysGateway.Storage;
+using KeysGateway.TestUtilities;
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace KeysGateway.Core.Tests;
@@ -189,14 +193,46 @@ public sealed class KvServiceTests
 
     private static byte[] Json(string value) => Encoding.UTF8.GetBytes("{\"value\":\"" + value + "\"}");
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_version_list_write_purges_its_record_unless_it_took_effect(bool tookEffect)
+    {
+        // The material record is stored before the version list. When the list's write fails without taking effect, the
+        // record is referenced by nothing and is purged, so that a retry's record for the same version has no competitor;
+        // when the write took effect (a timeout that hid it), the record is a committed version and is kept.
+        using CollectingLoggerFactory logs = new();
+        FailingMetadataStore metadata = new(new InMemoryMetadataStore());
+        using Env env = new(KvWritePolicy.Versioned, metadata: metadata, logger: logs.CreateLogger<KvService>());
+        await env.Kv.WriteAsync(env.Client, env.Mount, "app/db", Json("v1"), null, Ct);
+        metadata.FailNextReplace(afterWrite: tookEffect);
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => env.Kv.WriteAsync(env.Client, env.Mount, "app/db", Json("s3cr3t-v2"), null, Ct));
+
+        CollectingLoggerFactory.LogEntry failed = Assert.Single(logs.Entries, e => e.EventId == 1608);
+        Assert.Equal(LogLevel.Warning, failed.Level);
+        Assert.Contains(nameof(StorageUnavailableException), failed.Message, StringComparison.Ordinal);
+        Assert.Contains("version 2", failed.Message, StringComparison.Ordinal);
+        Assert.Contains(tookEffect ? ": referenced" : ": unreferenced", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(tookEffect ? 2 : 1, (await env.RecordsAsync()).Count);
+        Assert.Equal(tookEffect ? 0 : 1, logs.Entries.Count(e => e.EventId == 1148 && e.Message.Contains("write-failed", StringComparison.Ordinal)));
+
+        // The retry writes version 2 (or 3, when the failed write took effect), and every version reads back.
+        KvVersionMetadata retried = await env.Kv.WriteAsync(env.Client, env.Mount, "app/db", Json("s3cr3t-v2"), null, Ct);
+        Assert.Equal(tookEffect ? 3 : 2, retried.Version);
+        using KvReadResult? latest = await env.Kv.ReadAsync(env.Client, env.Mount, "app/db", null, Ct);
+        Assert.True(latest!.Data!.FixedTimeEquals(Json("s3cr3t-v2")));
+        Assert.DoesNotContain(logs.Entries, e => e.Text.Contains("s3cr3t", StringComparison.Ordinal));
+    }
+
     private sealed class Env : IDisposable
     {
         private readonly ServiceFixture fixture;
 
-        public Env(KvWritePolicy policy, int maxVersions = 0, bool allowDestroy = false)
+        public Env(KvWritePolicy policy, int maxVersions = 0, bool allowDestroy = false, IMetadataStore? metadata = null, ILogger<KvService>? logger = null)
         {
-            fixture = new ServiceFixture(new NamespaceOptions { AllowDestroy = allowDestroy });
-            Kv = new KvService(fixture.Registry, fixture.Clock, NullLogger<KvService>.Instance);
+            fixture = new ServiceFixture(new NamespaceOptions { AllowDestroy = allowDestroy }, metadata);
+            Kv = new KvService(fixture.Registry, fixture.Clock, logger ?? NullLogger<KvService>.Instance);
             Mount = new KvMount("secret", fixture.Namespace, policy) { MaxVersions = maxVersions };
             Client = fixture.Client with { Permissions = GatewayPermissions.DatabaseClient | GatewayPermissions.Lifecycle };
         }
@@ -206,6 +242,17 @@ public sealed class KvServiceTests
         public KvMount Mount { get; }
 
         public GatewayPrincipal Client { get; }
+
+        public async Task<List<MaterialRecordInfo>> RecordsAsync()
+        {
+            List<MaterialRecordInfo> list = [];
+            await foreach (MaterialRecordInfo info in fixture.Material.ListAsync(new MaterialPartition(fixture.Namespace), Ct))
+            {
+                list.Add(info);
+            }
+
+            return list;
+        }
 
         public void Dispose()
         {

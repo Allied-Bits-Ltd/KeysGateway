@@ -37,7 +37,15 @@ public sealed class CollectingLoggerFactory : ILoggerFactory
     /// <param name="Level">The level.</param>
     /// <param name="EventId">The event identifier.</param>
     /// <param name="Message">The formatted message.</param>
-    public sealed record LogEntry(string Category, LogLevel Level, int EventId, string Message);
+    /// <param name="Exception">
+    /// The text of the exception passed to the logger (<see cref="Exception.ToString"/>, inner exceptions included), or
+    /// <see langword="null"/>. The gateway's log outputs write this text, so secret-absence assertions must cover it.
+    /// </param>
+    public sealed record LogEntry(string Category, LogLevel Level, int EventId, string Message, string? Exception = null)
+    {
+        /// <summary>Gets everything a log output could write for this entry: the message and the exception text.</summary>
+        public string Text => Exception is null ? Message : Message + Environment.NewLine + Exception;
+    }
 
     private sealed class Collector(string category, ConcurrentQueue<LogEntry> entries) : ILogger
     {
@@ -47,6 +55,6 @@ public sealed class CollectingLoggerFactory : ILoggerFactory
         public bool IsEnabled(LogLevel logLevel) => true;
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            => entries.Enqueue(new LogEntry(category, logLevel, eventId.Id, formatter(state, exception)));
+            => entries.Enqueue(new LogEntry(category, logLevel, eventId.Id, formatter(state, exception), exception?.ToString()));
     }
 }

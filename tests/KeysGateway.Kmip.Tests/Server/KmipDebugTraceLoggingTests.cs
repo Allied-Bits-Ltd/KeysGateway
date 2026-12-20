@@ -168,7 +168,7 @@ public sealed class KmipDebugTraceLoggingTests
 
     private static void AssertNoSecrets(IReadOnlyList<CollectingLoggerFactory.LogEntry> entries)
     {
-        string all = string.Join("\n", entries.Select(e => e.Message));
+        string all = string.Join("\n", entries.Select(e => e.Text));
         Assert.DoesNotContain(Convert.ToHexString(Key), all, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(Convert.ToBase64String(Key), all, StringComparison.Ordinal);
         Assert.DoesNotContain(Password, all, StringComparison.Ordinal);

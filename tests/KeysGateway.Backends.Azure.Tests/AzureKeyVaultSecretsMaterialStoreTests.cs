@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 
 using KeysGateway.Backends.Azure.Tests.Fakes;
 using KeysGateway.Health;
@@ -104,6 +105,41 @@ public sealed class AzureKeyVaultSecretsMaterialStoreTests
         await Assert.ThrowsAsync<StorageConflictException>(() => store.PutAsync(Partition, disabled, new ProtectedRecord(1, new byte[] { 1, 2, 3 }), Ct));
     }
 
+    [Theory]
+    [InlineData("Public network access is disabled and request is not from a trusted service nor via an approved private link.", "ForbiddenByConnection")]
+    [InlineData("Operation get is not allowed on a disabled secret.", null)]
+    [InlineData("The user does not have secrets get permission; the secret is not disabled.", "ForbiddenByPolicy")]
+    public async Task A_403_without_the_SecretDisabled_code_is_access_denied_even_when_it_mentions_disabled(string message, string? innerCode)
+    {
+        // The message text used to decide; a denied read then looked like a disabled secret.
+        FakeSecretClient client = new();
+        AzureKeyVaultSecretsMaterialStore store = Store(client);
+        MaterialRecordId id = MaterialRecordId.New();
+        await store.PutAsync(Partition, id, new ProtectedRecord(1, new byte[] { 1, 2, 3 }), Ct);
+        client.Faults.FailWith = () => FakeResponse.Error(403, "Forbidden", message, innerCode);
+
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => store.GetAsync(Partition, id, Ct));
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => store.MarkDestroyedAsync(Partition, id, Ct));
+        await Assert.ThrowsAsync<StorageUnavailableException>(() => store.PutAsync(Partition, id, new ProtectedRecord(1, new byte[] { 1, 2, 3 }), Ct));
+    }
+
+    [Theory]
+    [InlineData("{\"error\":{\"code\":\"Forbidden\",\"message\":\"x\",\"innererror\":{\"code\":\"SecretDisabled\"}}}", "SecretDisabled")]
+    [InlineData("{\"error\":{\"code\":\"Forbidden\",\"message\":\"x\",\"innererror\":{\"code\":\"Secret<Disabled>\\n\"}}}", "SecretDisabled")]
+    [InlineData("{\"error\":{\"code\":\"Forbidden\",\"message\":\"x\"}}", null)]
+    [InlineData("{\"error\":{\"code\":\"Forbidden\",\"innererror\":\"SecretDisabled\"}}", null)]
+    [InlineData("[1,2]", null)]
+    [InlineData("not json", null)]
+    [InlineData("", null)]
+    public void The_inner_error_code_is_read_from_the_response_body_only(string body, string? expected)
+    {
+        using FakeResponse response = new(403) { ContentStream = new MemoryStream(Encoding.UTF8.GetBytes(body)) };
+        global::Azure.RequestFailedException ex = new(response);
+
+        Assert.Equal(expected, AzureErrors.InnerErrorCode(ex));
+        Assert.Equal(expected is not null, AzureKeyVaultSecretsMaterialStore.IsDisabledSecret(ex));
+    }
+
     [Fact]
     public async Task Get_refuses_a_secret_that_is_not_a_material_record()
     {
@@ -183,7 +219,7 @@ public sealed class AzureKeyVaultSecretsMaterialStoreTests
     }
 
     [Fact]
-    public async Task Purge_with_purge_protection_is_refused_and_the_record_stays_recoverable()
+    public async Task Purge_with_purge_protection_reports_the_record_as_recoverable_until_the_purge_date()
     {
         FakeSecretClient client = new() { PurgeProtection = true };
         AzureKeyVaultSecretsMaterialStore store = Store(client);
@@ -191,10 +227,12 @@ public sealed class AzureKeyVaultSecretsMaterialStoreTests
         byte[] payload = RandomNumberGenerator.GetBytes(32);
         await store.PutAsync(Partition, id, new ProtectedRecord(1, payload), Ct);
 
-        StorageConflictException ex = await Assert.ThrowsAsync<StorageConflictException>(() => store.ScheduleDeletionAsync(Partition, id, DeletionMode.Purge, Ct));
+        // The refused purge used to surface as a conflict that the core recorded as
+        // "material gone". The store now reports the date until which the soft-deleted secret stays recoverable.
+        DateTimeOffset? recoverable = await store.ScheduleDeletionAsync(Partition, id, DeletionMode.Purge, Ct);
 
-        Assert.Contains("purge protection", ex.Message, StringComparison.OrdinalIgnoreCase);
-        AssertNoSecretBytes(ex, payload);
+        Assert.NotNull(recoverable);
+        Assert.True(recoverable > DateTimeOffset.UtcNow);
         Assert.True(Assert.Single(await ListAsync(store, Partition)).IsPendingDeletion);
         Assert.True(await store.CancelDeletionAsync(Partition, id, Ct));
     }

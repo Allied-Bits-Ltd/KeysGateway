@@ -14,6 +14,11 @@ internal sealed class FakeKeyClient(FakeKeyVault vault) : KeyClient
             throw new RequestFailedException(404, "Key not found.", "KeyNotFound", null);
         }
 
-        return Response.FromValue(vault.Key(), FakeResponse.Ok);
+        if (!string.IsNullOrEmpty(version) && !vault.HasVersion(version))
+        {
+            throw new RequestFailedException(404, "Key version not found.", "KeyNotFound", null);
+        }
+
+        return Response.FromValue(vault.Key(version), FakeResponse.Ok);
     }
 }

@@ -46,7 +46,9 @@ namespace KeysGateway.Backends.Aws;
 /// <see cref="StorageUnavailableException"/> with a message that names only the operation and the AWS error code.
 /// Every call is bounded by <see cref="AwsSecretsManagerStoreOptions.OperationTimeout"/>.</para>
 /// <para><b>Consistency.</b> Secrets Manager is eventually consistent and <c>ListSecrets</c> may lag by up to five
-/// minutes; <see cref="ListAsync"/> is used only by the offline metadata-rebuild tool.</para>
+/// minutes. <see cref="ListAsync"/> is used by the admin commands (<c>check</c>, <c>rebuild-metadata</c>) and by the
+/// reconciler's leftover sweep, once after the start and then daily per namespace; a record that the listing has not
+/// caught up with yet is only found by a later sweep, and a check error from the lag makes the sweep retry within an hour.</para>
 /// </remarks>
 public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHealthCheck, IDisposable
 {
@@ -206,16 +208,18 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             {
                 exists = true;
             }
-            catch (InvalidRequestException ex)
+            catch (InvalidRequestException)
             {
                 // The name is held by a secret scheduled for deletion (or the request is otherwise refused).
                 logger.LogAwsSmPutRefused(name, "scheduled-for-deletion");
-                throw new StorageConflictException(AwsMessages.SmRecordScheduledForDeletion.CurrentValue, ex);
+#pragma warning disable MA0054 // The SDK exception can embed the raw request or response; only its classification is kept (see AwsErrors.Unavailable).
+                throw new StorageConflictException(AwsMessages.SmRecordScheduledForDeletion.CurrentValue);
+#pragma warning restore MA0054
             }
             catch (ResourceNotFoundException ex)
             {
                 logger.LogAwsSmPutRefused(name, "kms-key-missing");
-                throw new StorageUnavailableException(AwsMessages.SmCreateResourceMissing.Filled("CreateSecret", nameof(AwsSecretsManagerStoreOptions.KmsKeyId)), ex);
+                throw AwsErrors.Unavailable(AwsMessages.SmCreateResourceMissing.Filled("CreateSecret", nameof(AwsSecretsManagerStoreOptions.KmsKeyId)), ex);
             }
         }
 
@@ -253,7 +257,9 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
     /// <remarks>
     /// A window shorter than 7 days is raised to 7 and a longer one than 30 is lowered to 30 (Secrets Manager limits).
     /// Scheduling a record that is already scheduled returns <see langword="null"/> (date unknown) and leaves the
-    /// existing schedule in place.
+    /// existing schedule in place. Any other refusal of <c>DeleteSecret</c> (the record is not scheduled afterwards, as
+    /// <c>DescribeSecret</c> shows) throws <see cref="StorageConflictException"/> with
+    /// <see cref="StorageConflictReason.Refused"/>.
     /// </remarks>
     public async Task<DateTimeOffset?> ScheduleDeletionAsync(MaterialPartition partition, MaterialRecordId id, DeletionMode mode, CancellationToken cancellationToken)
     {
@@ -291,13 +297,37 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         }
         catch (InvalidRequestException ex)
         {
+            // Secrets Manager answers InvalidRequestException both for a secret already scheduled for deletion and for
+            // other refusals (a replicated secret, for example): only a confirmed schedule counts as done.
+            DescribeSecretRequest describe = new() { SecretId = request.SecretId };
+            DescribeSecretResponse described;
+            try
+            {
+                described = await CallAsync("DescribeSecret", describe, request.SecretId, t => client.DescribeSecretAsync(describe, t), cancellationToken).ConfigureAwait(false);
+            }
+            catch (ResourceNotFoundException)
+            {
+                logger.LogAwsSmDeletionSkipped(request.SecretId, mode.Kind.ToString(), "not-found");
+                return null;
+            }
+
+#pragma warning disable MA0054 // The SDK exception can embed the raw request or response; only its classification is kept (see AwsErrors.Unavailable).
+            if (described.DeletedDate is null)
+            {
+                string code = AwsErrors.SafeCode(ex);
+                logger.LogAwsSmDeletionRefused(request.SecretId, mode.Kind.ToString(), code);
+                throw new StorageConflictException(AwsMessages.SmDeletionRefused.Filled(code), StorageConflictReason.Refused);
+            }
+
             logger.LogAwsSmDeletionSkipped(request.SecretId, mode.Kind.ToString(), "already-scheduled");
             if (mode.Kind == DeletionKind.Window)
             {
                 return null; // already scheduled for deletion
             }
 
-            throw new StorageConflictException(AwsMessages.SmPurgeWhileScheduled.CurrentValue, ex);
+            // The secret is scheduled for deletion and stays recoverable until then: not gone.
+            throw new StorageConflictException(AwsMessages.SmPurgeWhileScheduled.CurrentValue, StorageConflictReason.Refused);
+#pragma warning restore MA0054
         }
     }
 
@@ -427,9 +457,22 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             // Nothing to tag: the record does not exist (any more).
             logger.LogAwsSmMarkDestroyedMissing(request.SecretId);
         }
-        catch (InvalidRequestException ex)
+        catch (InvalidRequestException)
         {
-            throw new StorageConflictException(AwsMessages.SmTagWhileScheduled.CurrentValue, ex);
+            // Secrets Manager refuses tags on a secret scheduled for deletion. Such a record is already on its way out
+            // (for example, an earlier pass scheduled it and then lost the save of its metadata), so there is nothing
+            // left to mark; anything else is a real refusal.
+            DescribeSecretRequest describe = new() { SecretId = request.SecretId };
+            DescribeSecretResponse described = await CallAsync("DescribeSecret", describe, request.SecretId, t => client.DescribeSecretAsync(describe, t), cancellationToken).ConfigureAwait(false);
+            if (described.DeletedDate is not null)
+            {
+                logger.LogAwsSmMarkDestroyedScheduled(request.SecretId);
+                return;
+            }
+
+#pragma warning disable MA0054 // The SDK exception can embed the raw request or response; only its classification is kept (see AwsErrors.Unavailable).
+            throw new StorageConflictException(AwsMessages.SmTagWhileScheduled.CurrentValue, StorageConflictReason.Refused);
+#pragma warning restore MA0054
         }
     }
 
@@ -484,6 +527,11 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
             await CallAsync("ListSecrets", request, options.Prefix + "/", t => client.ListSecretsAsync(request, t), cancellationToken).ConfigureAwait(false);
             health = new BackendHealth(BackendHealthStatus.Healthy, component, []);
         }
+        catch (StorageUnavailableException ex) when (AwsErrors.WasAccessDenied(ex))
+        {
+            // The store's safety checks cannot run without ListSecrets: fail closed, as the Azure store does.
+            health = new BackendHealth(BackendHealthStatus.Unsafe, component, [ex.Message]);
+        }
         catch (StorageUnavailableException ex)
         {
             health = new BackendHealth(BackendHealthStatus.Degraded, component, [ex.Message]);
@@ -535,11 +583,20 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         Validate(options);
         AmazonSecretsManagerConfig config = new()
         {
+            // AWS_ENDPOINT_URL(_SECRETS_MANAGER) or endpoint_url in the shared config file must not redirect requests
+            // that carry wrapped keys and ciphertext. Tests and emulators pass a client of their own.
+            IgnoreConfiguredEndpointUrls = true,
             RegionEndpoint = RegionEndpoint.GetBySystemName(options.Region),
             Timeout = TimeSpan.FromSeconds(Math.Min(SdkRequestTimeoutSeconds, options.OperationTimeout.TotalSeconds)),
             MaxErrorRetry = options.MaxErrorRetry,
         };
-        return credentials is null ? new AmazonSecretsManagerClient(config) : new AmazonSecretsManagerClient(credentials, config);
+        if (credentials is null)
+        {
+            AwsConfiguredEndpoints.ThrowIfConfigured();
+            return new AmazonSecretsManagerClient(config);
+        }
+
+        return new AmazonSecretsManagerClient(credentials, config);
     }
 
     private static byte[] Encode(ProtectedRecord record)
@@ -574,7 +631,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         string message = ex is DecryptionFailureException or EncryptionFailureException
             ? AwsMessages.SmKmsKeyFailure.Filled(operation)
             : AwsErrors.Describe(Service, operation, ex);
-        return new StorageUnavailableException(message, ex);
+        return AwsErrors.Unavailable(message, ex);
     }
 
     /// <summary>Describes a response for Trace logs; the secret value only as a length.</summary>
@@ -584,6 +641,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         GetSecretValueResponse r => Invariant($"ARN={r.ARN}, VersionId={r.VersionId}, VersionStages=[{string.Join(",", r.VersionStages ?? [])}], SecretBinaryLength={r.SecretBinary?.Length ?? 0}, CreatedDate={r.CreatedDate:O}"), // fixed text: AWS field names
         DeleteSecretResponse r => Invariant($"ARN={r.ARN}, DeletionDate={r.DeletionDate:O}"), // fixed text: AWS field names
         RestoreSecretResponse r => Invariant($"ARN={r.ARN}"), // fixed text: AWS field names
+        DescribeSecretResponse r => Invariant($"ARN={r.ARN}, DeletedDate={r.DeletedDate:O}"), // fixed text: AWS field names
         UpdateSecretVersionStageResponse r => Invariant($"ARN={r.ARN}"), // fixed text: AWS field names
         ListSecretsResponse r => Invariant($"Entries={r.SecretList?.Count ?? 0}, NextTokenSet={!string.IsNullOrEmpty(r.NextToken)}"), // fixed text: AWS field names
         _ => response.GetType().Name,
@@ -701,7 +759,9 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         catch (Exception ex) when (AwsErrors.IsTransport(ex))
         {
             logger.LogAwsCallUnreachable(Service, operation, target, ex.GetType().Name, AwsErrors.ElapsedMs(start));
-            throw new StorageUnavailableException(AwsMessages.ServiceUnreachable.Filled(Service, operation), ex);
+#pragma warning disable MA0054 // The SDK exception can embed the raw request or response; only its classification is kept (see AwsErrors.Unavailable).
+            throw new StorageUnavailableException(AwsMessages.ServiceUnreachable.Filled(Service, operation));
+#pragma warning restore MA0054
         }
     }
 
@@ -712,6 +772,7 @@ public sealed class AwsSecretsManagerMaterialStore : IMaterialStore, IBackendHea
         GetSecretValueRequest r => Invariant($"SecretId={r.SecretId}, VersionStage={r.VersionStage}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
         DeleteSecretRequest r => Invariant($"SecretId={r.SecretId}, RecoveryWindowInDays={r.RecoveryWindowInDays}, ForceDeleteWithoutRecovery={r.ForceDeleteWithoutRecovery}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
         RestoreSecretRequest r => Invariant($"SecretId={r.SecretId}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
+        DescribeSecretRequest r => Invariant($"SecretId={r.SecretId}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
         UpdateSecretVersionStageRequest r => Invariant($"SecretId={r.SecretId}, VersionStage={r.VersionStage}, MoveToVersionId={r.MoveToVersionId}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
         TagResourceRequest r => Invariant($"SecretId={r.SecretId}, Tags=[{DescribeTags(r.Tags)}], MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names
         ListSecretsRequest r => Invariant($"Filters=[{string.Join("; ", (r.Filters ?? []).Select(f => f.Key + "=" + string.Join("|", f.Values ?? [])))}], MaxResults={r.MaxResults}, IncludePlannedDeletion={r.IncludePlannedDeletion}, NextTokenSet={!string.IsNullOrEmpty(r.NextToken)}, MaxErrorRetry={options.MaxErrorRetry}"), // fixed text: AWS parameter names

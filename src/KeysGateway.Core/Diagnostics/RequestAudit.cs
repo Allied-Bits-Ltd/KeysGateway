@@ -39,5 +39,13 @@ public sealed class RequestAudit
     /// <param name="outcome">The outcome category.</param>
     /// <param name="detail">The protocol-level result (for example a KMIP result reason or an HTTP status).</param>
     public void Record(string protocol, string principal, string remote, string ns, string operation, string target, string outcome, string detail)
-        => logger.LogRequestAudit(protocol, principal, remote, ns, operation, target, outcome, detail);
+        => logger.LogRequestAudit(
+            AuditValue.Format(outcome),
+            AuditValue.Format(detail),
+            AuditValue.Format(protocol),
+            AuditValue.Format(principal),
+            AuditValue.Format(remote),
+            AuditValue.Format(ns),
+            AuditValue.Format(operation),
+            AuditValue.Format(target));
 }

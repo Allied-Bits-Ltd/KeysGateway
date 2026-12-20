@@ -167,7 +167,7 @@ public sealed class GatewayComposerTests : IDisposable
         config.Vault.Mounts.Add(new MountConfiguration { Path = "shared", Namespace = "pg-a", Type = type == "Transit" ? "Kv" : "Transit" });
         config.Vault.Mounts.Add(new MountConfiguration { Path = "shared/", Namespace = "pg-a", Type = type });
         GatewayConfigurationException ex = await Assert.ThrowsAsync<GatewayConfigurationException>(() => GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct));
-        Assert.Contains(ex.Errors, e => e.Contains("cannot share a path", StringComparison.Ordinal));
+        Assert.Contains(ex.Errors, e => e.Contains("the name 'shared' is used more than once", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -210,7 +210,7 @@ public sealed class GatewayComposerTests : IDisposable
         GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, env.GetValueOrDefault, Ct);
 
         Assert.Equal(Enumerable.Repeat((byte)7, 32).ToArray(), runtime.Vault!.TokenPepper);
-        string warning = Assert.Single(runtime.Warnings);
+        string warning = Assert.Single(runtime.Warnings, w => !w.Contains("Development mode", StringComparison.Ordinal));
         Assert.Contains(file, warning, StringComparison.Ordinal);
         Assert.Contains("KEYSGATEWAY_TOKEN_PEPPER", warning, StringComparison.Ordinal);
         Assert.DoesNotContain("not base64", warning, StringComparison.Ordinal);
@@ -230,7 +230,7 @@ public sealed class GatewayComposerTests : IDisposable
 
         GatewayRuntime runtime = await GatewayComposer.BuildAsync(config, _ => null, Ct);
 
-        Assert.Empty(runtime.Warnings);
+        Assert.DoesNotContain(runtime.Warnings, w => !w.Contains("Development mode", StringComparison.Ordinal)); // only the Development-mode warning
         Dispose(runtime);
     }
 
@@ -410,6 +410,24 @@ public sealed class GatewayComposerTests : IDisposable
     }
 
     [Fact]
+    public void An_unreadable_azure_client_certificate_file_is_a_configuration_error()
+    {
+        // The private-key file is checked like a pepper file.
+        string missing = Path.Combine(Path.GetTempPath(), "kg-missing-" + Guid.NewGuid().ToString("N") + ".pem");
+        GatewayConfiguration config = Config("Production", "https://127.0.0.1:0");
+        config.Backends["dev"] = new BackendConfiguration
+        {
+            Store = new MaterialStoreConfiguration { Type = "AzureKeyVaultSecrets", VaultUri = "https://placeholder.vault.azure.net/" },
+            Protector = new ProtectorConfiguration { Type = "AzureKeyVaultKey", KeyId = "https://placeholder.vault.azure.net/keys/kek" },
+            AzureCredential = new AzureCredentialConfiguration { Kind = "ClientCertificate", TenantId = "tenant", ClientId = "client", CertificatePath = missing },
+        };
+
+        IReadOnlyList<string> errors = GatewayComposer.Validate(config, env.GetValueOrDefault);
+
+        Assert.Contains(errors, e => e.Contains("AzureCredential:CertificatePath", StringComparison.Ordinal) && e.Contains(missing, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Missing_cloud_settings_are_reported()
     {
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
@@ -435,6 +453,7 @@ public sealed class GatewayComposerTests : IDisposable
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
         config.Backends["dev"].Protector.DevelopmentKeyEnvironmentVariable = "KG_DEV_KEY";
         config.Vault.Tokens[0].TokenHash = tokenHash;
+        config.Vault.Tokens.Add(new TokenConfiguration { Name = "named", Namespace = "pg-a", TokenHash = new string('d', 64), Mounts = { "tde" } });
         config.Kmip.ClientRules.Add(new ClientRuleConfiguration { Name = "cred", Namespace = "pg-a", SubjectCommonName = "app-1", CredentialUsername = "app", CredentialPasswordHash = passwordHash });
         using CollectingLoggerFactory logs = new();
 
@@ -450,7 +469,13 @@ public sealed class GatewayComposerTests : IDisposable
         Assert.Contains(entries, e => e.EventId == 5313 && e.Message.Contains("KG_DEV_KEY", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 5317 && e.Message.Contains("CredentialUsername", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.EventId == 5320 && e.Message.Contains("Vault token pg", StringComparison.Ordinal));
-        string all = string.Join("\n", entries.Select(e => e.Message));
+
+        // An empty Mounts list gives every KV mount and no Transit mount: "*" read as every mount.
+        CollectingLoggerFactory.LogEntry allMounts = Assert.Single(entries, e => e.EventId == 5320 && e.Message.StartsWith("Vault token pg:", StringComparison.Ordinal));
+        Assert.EndsWith("mounts all KV mounts of the namespace, no Transit mount", allMounts.Message, StringComparison.Ordinal);
+        CollectingLoggerFactory.LogEntry named = Assert.Single(entries, e => e.EventId == 5320 && e.Message.StartsWith("Vault token named:", StringComparison.Ordinal));
+        Assert.EndsWith("mounts tde", named.Message, StringComparison.Ordinal);
+        string all = string.Join("\n", entries.Select(e => e.Text));
         Assert.DoesNotContain(pepper, all, StringComparison.Ordinal);
         Assert.DoesNotContain(developmentKey, all, StringComparison.Ordinal);
         Assert.DoesNotContain(tokenHash, all, StringComparison.Ordinal);

@@ -123,7 +123,7 @@ if [ "$1" -ge 1 ]; then
 else
     dropin=/etc/systemd/system/keysgateway.service.d/data-dir.conf
     echo "KeysGateway was removed. These were kept; delete them yourself when they are no longer needed:"
-    echo "  configuration, certificates and token pepper: /etc/keysgateway"
+    echo "  configuration, certificates, token pepper and license key (license.key): /etc/keysgateway"
     echo "  data: /var/lib/keysgateway"
     if [ -f "$dropin" ]; then
         sed -n 's/^ReadWritePaths=\(.*\)$/  data (custom directory): \1/p' "$dropin"

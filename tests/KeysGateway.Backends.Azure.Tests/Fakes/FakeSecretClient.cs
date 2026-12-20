@@ -77,7 +77,8 @@ internal sealed class FakeSecretClient : SecretClient
 
             if (!stored.Enabled)
             {
-                throw new RequestFailedException(403, "Operation get is not allowed on a disabled secret.", "Forbidden", null);
+                // Key Vault: {"error":{"code":"Forbidden","message":"...","innererror":{"code":"SecretDisabled"}}}
+                throw FakeResponse.Error(403, "Forbidden", "Operation get is not allowed on a disabled secret.", "SecretDisabled");
             }
 
             return Response.FromValue(ToSecret(stored), FakeResponse.Ok);

@@ -32,6 +32,8 @@ namespace KeysGateway.Kmip.Server;
 /// </remarks>
 public sealed class KmipEngine
 {
+    private const string InvalidTarget = "(not an object identifier)"; // fixed text: machine-readable audit value
+
     private static readonly KmipVersion[] Supported = [new(1, 0), new(1, 1), new(1, 2), new(1, 3), new(1, 4), new(2, 0)];
 
     /// <summary>Request-payload structures that exist only in KMIP 1.x.</summary>
@@ -402,12 +404,13 @@ public sealed class KmipEngine
         _ => RequestOutcome.Rejected,
     };
 
-    // The object an item is about: the request's Unique Identifier, or the one a Register/Create response returns.
+    // The object an item is about: the request's Unique Identifier, or the one a Register/Create response returns. Only
+    // a well-formed object identifier is recorded: the client's text could be up to a message long.
     private static string TargetOf(TtlvItem item, TtlvItem? result)
     {
         if (item.Find(KmipTag.RequestPayload)?.Find(KmipTag.UniqueIdentifier) is { Type: TtlvType.TextString } requested)
         {
-            return requested.TextValue;
+            return ObjectId.TryParse(requested.TextValue, out ObjectId id) ? id.Value : InvalidTarget;
         }
 
         return result?.Find(KmipTag.ResponsePayload)?.Find(KmipTag.UniqueIdentifier) is { Type: TtlvType.TextString } returned ? returned.TextValue : string.Empty;
@@ -524,10 +527,22 @@ public sealed class KmipEngine
     {
         TtlvItem? operation = item.Find(KmipTag.Operation);
         TtlvItem? batchId = item.Find(KmipTag.UniqueBatchItemID);
-        if (item.FindAll(KmipTag.MessageExtension).Any(e => e.Find(KmipTag.CriticalityIndicator) is { BooleanValue: true }))
+        // Everything before the handler's try must not throw: an exception here would replace the whole response after
+        // earlier items ran. Typed accessors are used only after a type check.
+        foreach (TtlvItem extension in item.FindAll(KmipTag.MessageExtension))
         {
-            KmipResultReason extensionReason = context.Version.IsV2 ? KmipResultReason.UnknownMessageExtension : KmipResultReason.FeatureNotSupported;
-            return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, extensionReason, KmipMessages.CriticalMessageExtensionNotSupported.GetValue(MessageLanguages.Protocol));
+            TtlvItem? critical = extension.Find(KmipTag.CriticalityIndicator);
+            if (critical is not null && critical.Type != TtlvType.Boolean)
+            {
+                logger.LogOperationRejected(operation is { Type: TtlvType.Enumeration } ? ((KmipOperation)operation.EnumerationValue).ToString() : "?", KmipMessages.RejectedInvalidField.CurrentValue);
+                return FailedItem(operation is { Type: TtlvType.Enumeration } ? operation : null, batchId, KmipResultStatus.OperationFailed, KmipResultReason.InvalidField, KmipMessages.FieldInvalidTypeOrValue.GetValue(MessageLanguages.Protocol));
+            }
+
+            if (critical is { BooleanValue: true })
+            {
+                KmipResultReason extensionReason = context.Version.IsV2 ? KmipResultReason.UnknownMessageExtension : KmipResultReason.FeatureNotSupported;
+                return FailedItem(operation is { Type: TtlvType.Enumeration } ? operation : null, batchId, KmipResultStatus.OperationFailed, extensionReason, KmipMessages.CriticalMessageExtensionNotSupported.GetValue(MessageLanguages.Protocol));
+            }
         }
 
         if (operation is not { Type: TtlvType.Enumeration })
@@ -590,7 +605,7 @@ public sealed class KmipEngine
         }
         catch (StorageUnavailableException ex)
         {
-            logger.LogBackendUnavailable(ex, op);
+            logger.LogBackendUnavailable(op, ex.Message); // never the exception object: inner exceptions can carry SDK text
             return FailedItem(operation, batchId, KmipResultStatus.OperationFailed, KmipResultReason.GeneralFailure, KmipMessages.BackendTemporarilyUnavailable.GetValue(MessageLanguages.Protocol));
         }
         catch (Exception ex) when (ex is InvalidOperationException or CryptographicException or FormatException or OverflowException)

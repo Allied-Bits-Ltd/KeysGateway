@@ -10,6 +10,17 @@ internal sealed class FakeResponse(int status) : Response
 {
     public static FakeResponse Ok { get; } = new(200);
 
+    /// <summary>Creates the exception the SDK raises for an error response with a JSON body, as Key Vault sends it.</summary>
+    public static RequestFailedException Error(int status, string code, string message, string? innerCode = null)
+    {
+        string inner = innerCode is null ? string.Empty : $",\"innererror\":{{\"code\":\"{innerCode}\"}}";
+        string json = $"{{\"error\":{{\"code\":\"{code}\",\"message\":\"{message}\"{inner}}}}}";
+#pragma warning disable CA2000 // The exception keeps the response, as the SDK's own does.
+        FakeResponse response = new(status) { ContentStream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json)) };
+#pragma warning restore CA2000
+        return new RequestFailedException(response);
+    }
+
     public override int Status => status;
 
     public override string ReasonPhrase => string.Empty;

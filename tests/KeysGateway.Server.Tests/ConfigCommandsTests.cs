@@ -58,6 +58,15 @@ public sealed class ConfigCommandsTests : IDisposable
 
         GatewayConfiguration config = Load(OutFile);
         Assert.Equal(backendArguments.Contains("development") ? "Development" : "Production", config.Mode);
+        foreach (BackendConfiguration backend in config.Backends.Values)
+        {
+            // The certificate file of a ClientCertificate credential is checked like a pepper file.
+            if (backend.AzureCredential.CertificatePath is { Length: > 0 } certificate)
+            {
+                File.WriteAllText(certificate, "-----BEGIN PRIVATE KEY-----");
+            }
+        }
+
         IReadOnlyList<string> errors = GatewayComposer.Validate(config, env.GetValueOrDefault);
         Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
         Assert.Equal(PepperFile, config.Vault.TokenPepperFile);

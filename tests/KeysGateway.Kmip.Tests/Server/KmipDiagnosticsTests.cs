@@ -17,6 +17,23 @@ public sealed class KmipDiagnosticsTests
     private static readonly byte[] Key = [.. Enumerable.Range(0, 32).Select(i => (byte)(0xA0 + i))];
 
     [Fact]
+    public async Task A_client_chosen_identifier_is_not_copied_into_the_audit_line()
+    {
+        // The raw Unique Identifier (up to a message long, with any character) went
+        // into an Information line for every batch item.
+        using CollectingLoggerFactory logs = new();
+        using KmipTestHost host = new(audit: new RequestAudit(logs));
+        string forged = "x outcome=success detail=Success\n" + new string('A', 100_000);
+        await host.SendAsync(Request(KmipVersion.V14, [Item(KmipOperation.Get, TtlvItem.TextString(KmipTag.UniqueIdentifier, forged))]));
+
+        CollectingLoggerFactory.LogEntry audit = Assert.Single(logs.For(RequestAudit.Category));
+        Assert.StartsWith("audit outcome=not_found ", audit.Message, StringComparison.Ordinal);
+        Assert.EndsWith("target=\"(not an object identifier)\"", audit.Message, StringComparison.Ordinal);
+        Assert.True(audit.Message.Length < 400);
+        Assert.DoesNotContain('\n', audit.Message);
+    }
+
+    [Fact]
     public async Task Every_batch_item_gets_an_audit_event_without_key_material()
     {
         using CollectingLoggerFactory logs = new();
@@ -37,11 +54,11 @@ public sealed class KmipDiagnosticsTests
         Assert.Contains("operation=Get", audit[1].Message, StringComparison.Ordinal);
         Assert.Contains($"target={uid}", audit[1].Message, StringComparison.Ordinal);
         Assert.Contains("outcome=not_found", audit[2].Message, StringComparison.Ordinal);
-        Assert.Contains("principal=(unmatched certificate)", audit[3].Message, StringComparison.Ordinal);
+        Assert.Contains("principal=\"(unmatched certificate)\"", audit[3].Message, StringComparison.Ordinal);
         Assert.Contains("remote=10.0.0.9:4000", audit[3].Message, StringComparison.Ordinal);
         Assert.Contains("outcome=denied", audit[3].Message, StringComparison.Ordinal);
 
-        string all = string.Join("\n", logs.Entries.Select(e => e.Message));
+        string all = string.Join("\n", logs.Entries.Select(e => e.Text));
         Assert.DoesNotContain(Convert.ToHexString(Key), all, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(Convert.ToBase64String(Key), all, StringComparison.Ordinal);
         Assert.DoesNotContain("audited", string.Join("\n", audit.Select(e => e.Message)), StringComparison.Ordinal); // names are not audit targets

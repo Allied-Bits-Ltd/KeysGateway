@@ -33,6 +33,7 @@ public sealed class VaultApiTests : IAsyncLifetime
     private readonly string adminToken = VaultTokens.Create();
     private readonly string scopedToken = VaultTokens.Create();
     private readonly string transitToken = VaultTokens.Create();
+    private readonly string bothToken = VaultTokens.Create();
     private readonly DevelopmentKeyProtector protector = new();
     private WebApplication app = null!;
     private HttpClient http = null!;
@@ -62,6 +63,10 @@ public sealed class VaultApiTests : IAsyncLifetime
         VaultTokenEntry transitScoped = new() { Name = "transit", TokenHash = VaultTokens.Hash(Pepper, transitToken), Namespace = ns };
         transitScoped.Mounts.Add("transit");
         options.Tokens.Add(transitScoped);
+        VaultTokenEntry both = new() { Name = "both", TokenHash = VaultTokens.Hash(Pepper, bothToken), Namespace = ns };
+        both.Mounts.Add("tde");
+        both.Mounts.Add("transit");
+        options.Tokens.Add(both);
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -130,7 +135,7 @@ public sealed class VaultApiTests : IAsyncLifetime
     [Fact]
     public async Task SysMounts_ListsTransitMount()
     {
-        (HttpStatusCode status, JsonElement body) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", pgToken);
+        (HttpStatusCode status, JsonElement body) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", bothToken);
         Assert.Equal(HttpStatusCode.OK, status);
         JsonElement transit = body.GetProperty("data").GetProperty("transit/");
         Assert.Equal("transit", transit.GetProperty("type").GetString());
@@ -139,8 +144,13 @@ public sealed class VaultApiTests : IAsyncLifetime
         Assert.StartsWith("transit_", transit.GetProperty("accessor").GetString(), StringComparison.Ordinal);
         Assert.Equal("kv", body.GetProperty("data").GetProperty("tde/").GetProperty("type").GetString());
 
-        (_, JsonElement ui) = await SendAsync(HttpMethod.Get, "/v1/sys/internal/ui/mounts", pgToken);
+        (_, JsonElement ui) = await SendAsync(HttpMethod.Get, "/v1/sys/internal/ui/mounts", bothToken);
         Assert.Equal("transit", ui.GetProperty("data").GetProperty("secret").GetProperty("transit/").GetProperty("type").GetString());
+
+        // A token with an empty mount list sees every KV mount but no Transit mount, which must be named.
+        (_, JsonElement unscoped) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", pgToken);
+        Assert.False(unscoped.GetProperty("data").TryGetProperty("transit/", out _));
+        Assert.True(unscoped.GetProperty("data").TryGetProperty("secret/", out _));
 
         // A token scoped to a KV mount does not see the Transit mount; one that names it sees only that.
         (_, JsonElement scopedBody) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts", scopedToken);
@@ -152,17 +162,18 @@ public sealed class VaultApiTests : IAsyncLifetime
     [Fact]
     public async Task SysMountsPath_TransitMount()
     {
-        (HttpStatusCode status, JsonElement info) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", pgToken);
+        (HttpStatusCode status, JsonElement info) = await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", bothToken);
         Assert.Equal(HttpStatusCode.OK, status);
         Assert.Equal("transit", info.GetProperty("data").GetProperty("type").GetString());
         Assert.Equal(JsonValueKind.Null, info.GetProperty("data").GetProperty("options").ValueKind);
         Assert.Equal("transit", info.GetProperty("type").GetString());
 
-        (HttpStatusCode uiStatus, JsonElement ui) = await SendAsync(HttpMethod.Get, "/v1/sys/internal/ui/mounts/transit/keys/k", pgToken);
+        (HttpStatusCode uiStatus, JsonElement ui) = await SendAsync(HttpMethod.Get, "/v1/sys/internal/ui/mounts/transit/keys/k", bothToken);
         Assert.Equal(HttpStatusCode.OK, uiStatus);
         Assert.Equal("transit/", ui.GetProperty("data").GetProperty("path").GetString());
         Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", transitToken)).Status);
         Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", scopedToken)).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Get, "/v1/sys/mounts/transit", pgToken)).Status);
     }
 
     [Fact]
@@ -170,7 +181,9 @@ public sealed class VaultApiTests : IAsyncLifetime
     {
         VaultTokenAuthenticator authenticator = app.Services.GetRequiredService<VaultTokenAuthenticator>();
         VaultApiOptions options = app.Services.GetRequiredService<VaultApiOptions>();
-        Assert.Equal(["transit"], authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "pg-tde")).Select(m => m.Path));
+        Assert.Empty(authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "pg-tde"))); // an empty list covers KV mounts only
+        Assert.Equal(3, authenticator.MountsFor(options.Tokens.Single(t => t.Name == "pg-tde")).Count());
+        Assert.Equal(["transit"], authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "both")).Select(m => m.Path));
         Assert.Equal(["transit"], authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "transit")).Select(m => m.Path));
         Assert.Empty(authenticator.TransitMountsFor(options.Tokens.Single(t => t.Name == "scoped")));
         Assert.Empty(authenticator.MountsFor(options.Tokens.Single(t => t.Name == "transit")));
@@ -419,6 +432,14 @@ public sealed class VaultApiTests : IAsyncLifetime
         Assert.Empty(body.GetProperty("data").EnumerateObject());
     }
 
+    [Theory]
+    [InlineData(1_048_576L, 4097)] // a declared 1 MiB body gets no 1 MiB buffer before its bytes arrive
+    [InlineData(100L, 101)]
+    [InlineData(null, 4097)]
+    [InlineData(0L, 1)]
+    public void The_body_buffer_starts_small_whatever_the_client_declares(long? contentLength, int expected)
+        => Assert.Equal(expected, VaultHttp.InitialBodyCapacity(contentLength, 1024 * 1024));
+
     [Fact]
     public async Task An_oversized_body_is_413()
     {
@@ -426,10 +447,81 @@ public sealed class VaultApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await SendAsync(HttpMethod.Post, "/v1/secret/data/big", adminToken, body)).Status);
     }
 
+    [Theory]
+    [InlineData("X-Vault-Wrap-TTL", "5m")]
+    [InlineData("X-Vault-Wrap-Format", "base64")]
+    public async Task Response_wrapping_is_refused_instead_of_answered_with_the_plain_secret(string header, string value)
+    {
+        // The client asked for a wrapping token; returning the secret would print it.
+        const string Secret = "d3JhcC1tZS1zZWNyZXQ=";
+        await SendAsync(HttpMethod.Post, "/v1/secret/data/wrapped", adminToken, $"{{\"data\":{{\"key\":\"{Secret}\"}}}}");
+        foreach (string path in (string[])["/v1/secret/data/wrapped", "/v1/sys/mounts", "/v1/auth/token/lookup-self"])
+        {
+            (HttpStatusCode status, JsonElement body) = await SendAsync(HttpMethod.Get, path, adminToken, header: (header, value));
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Equal("response wrapping is not supported", body.GetProperty("errors")[0].GetString());
+            Assert.DoesNotContain(Secret, body.GetRawText(), StringComparison.Ordinal);
+        }
+
+        // Without a valid token the answer stays 403, as before.
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(HttpMethod.Get, "/v1/secret/data/wrapped", null, header: (header, value))).Status);
+    }
+
+    [Fact]
+    public async Task A_non_zero_delete_version_after_is_refused()
+    {
+        // Automatic deletion of versions is not implemented, so it must not be accepted silently.
+        foreach (string value in (string[])["\"3h\"", "10", "\"1s\""])
+        {
+            (HttpStatusCode status, JsonElement body) = await SendAsync(HttpMethod.Post, "/v1/secret/metadata/dva", adminToken, "{\"delete_version_after\":" + value + "}");
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Contains("delete_version_after", body.GetProperty("errors")[0].GetString(), StringComparison.Ordinal);
+        }
+
+        foreach (string value in (string[])["\"0s\"", "0", "null"])
+        {
+            Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Post, "/v1/secret/metadata/dva", adminToken, "{\"delete_version_after\":" + value + "}")).Status);
+        }
+    }
+
+    [Fact]
+    public async Task Patch_without_cas_is_refused_when_the_secret_requires_cas()
+    {
+        // PATCH must not bypass cas_required by using the version it has just read.
+        const string Path = "/v1/secret/data/casreq";
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, Path, adminToken, "{\"data\":{\"a\":\"1\"}}")).Status);
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(HttpMethod.Post, "/v1/secret/metadata/casreq", adminToken, "{\"cas_required\":true}")).Status);
+
+        (HttpStatusCode refused, JsonElement error) = await SendAsync(HttpMethod.Patch, Path, adminToken, "{\"data\":{\"a\":\"2\"}}", contentType: "application/merge-patch+json");
+        Assert.Equal(HttpStatusCode.BadRequest, refused);
+        Assert.Equal("check-and-set parameter required for this call", error.GetProperty("errors")[0].GetString());
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Patch, Path, adminToken, "{\"data\":{\"a\":\"2\"},\"options\":{\"cas\":1}}", contentType: "application/merge-patch+json")).Status);
+
+        // Without cas_required, a token that may read and write (but not read metadata) can still patch without cas.
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Post, "/v1/secret/data/plainpatch", pgToken, "{\"data\":{\"a\":\"1\"}}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Patch, "/v1/secret/data/plainpatch", pgToken, "{\"data\":{\"a\":\"2\"}}", contentType: "application/merge-patch+json")).Status);
+    }
+
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("undelete")]
+    public async Task An_empty_version_list_is_refused(string area)
+    {
+        // An empty list used to act on the latest version.
+        await SendAsync(HttpMethod.Post, "/v1/secret/data/emptyv", adminToken, "{\"data\":{\"a\":\"1\"}}");
+        Assert.Equal(HttpStatusCode.BadRequest, (await SendAsync(HttpMethod.Post, $"/v1/secret/{area}/emptyv", adminToken, "{\"versions\":[]}")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(HttpMethod.Get, "/v1/secret/data/emptyv", adminToken)).Status);
+    }
+
     private async Task<(HttpStatusCode Status, JsonElement Body)> SendAsync(
-        HttpMethod method, string path, string? token, string? body = null, string? vaultNamespace = null, string contentType = "application/json")
+        HttpMethod method, string path, string? token, string? body = null, string? vaultNamespace = null, string contentType = "application/json", (string Name, string Value)? header = null)
     {
         using HttpRequestMessage request = new(method, path);
+        if (header is { } h)
+        {
+            request.Headers.Add(h.Name, h.Value);
+        }
+
         if (token is not null)
         {
             request.Headers.Add("X-Vault-Token", token);

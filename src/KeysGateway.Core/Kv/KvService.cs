@@ -23,12 +23,23 @@ namespace KeysGateway.Core.Kv;
 /// <remarks>
 /// <para>Each KV path is a MAC-protected container document in the metadata store, holding the version list and
 /// settings. Each version's data is an immutable, envelope-encrypted material record. A write stores the new record and
-/// then advances the container by compare-and-swap, so concurrent writers and check-and-set behave exactly once.</para>
+/// then advances the container by compare-and-swap, so concurrent writers and check-and-set behave exactly once. The
+/// record of a lost race is purged at once; after a container write that failed with an error, only once a fence has made
+/// sure that the write cannot take effect any more (see <see cref="LeftoverFence"/>).</para>
 /// <para>Deleting a secret's metadata ends the container's generation; a later write starts a new generation.</para>
 /// </remarks>
 public sealed class KvService : IDisposable
 {
+    /// <summary>
+    /// The highest version number a secret can reach; a write beyond it is refused, so that the number never overflows.
+    /// A metadata rebuild refuses records with a higher version.
+    /// </summary>
+    internal const int MaxVersionNumber = 1 << 30;
+
     private const int DefaultMaxVersions = 10;
+
+    // The most trimmed versions a container keeps while their material waits for the destroy policy's grace period.
+    internal const int MaxTrimmedPending = 100;
     private const int MaxGenerations = 10000;
     private const int MaxCasAttempts = 32;
     private const int QueryPageSize = 500;
@@ -41,12 +52,15 @@ public sealed class KvService : IDisposable
     private const string OpDeleteMetadata = "delete-metadata";
     private const string OpUpdateMetadata = "update-metadata";
     private const string OpList = "list";
+    private const string OpReadConfig = "read-config";
+    private const string Engine = "kv";
 
     private readonly INamespaceRegistry registry;
     private readonly TimeProvider time;
     private readonly ILogger<KvService> logger;
     private readonly NamespaceKeyring keyring;
     private readonly PlaintextCache? plaintextCache;
+    private readonly LeftoverQueue leftovers = new();
 
     /// <summary>Initializes a new instance of the <see cref="KvService"/> class.</summary>
     /// <param name="registry">The namespace registry.</param>
@@ -60,6 +74,16 @@ public sealed class KvService : IDisposable
         this.logger = logger;
         this.plaintextCache = plaintextCache;
         keyring = new NamespaceKeyring(time, logger);
+    }
+
+    /// <summary>
+    /// Gets the most material records that failed writes may leave to the reconciler at a time (see
+    /// <see cref="LeftoverQueue"/>); beyond it a record is not tracked.
+    /// </summary>
+    internal int LeftoverCapacity
+    {
+        get => leftovers.Capacity;
+        init => leftovers = new LeftoverQueue(value);
     }
 
     /// <summary>Reads a version of a secret.</summary>
@@ -113,10 +137,26 @@ public sealed class KvService : IDisposable
     /// <returns>The new version's metadata.</returns>
     public Task<KvVersionMetadata> WriteAsync(
         GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int? cas, CancellationToken cancellationToken)
-        => RunAsync(OpWrite, principal, mount, path, () => WriteCoreAsync(principal, mount, path, data, cas, cancellationToken));
+        => RunAsync(OpWrite, principal, mount, path, () => WriteCoreAsync(principal, mount, path, data, cas, casFromClient: true, cancellationToken));
+
+    /// <summary>
+    /// Writes a new version of a secret with a check-and-set value the caller chose itself (a PATCH applies its change to
+    /// the version it read). Where check-and-set is required, such a value does not count as the client's own.
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <param name="path">The secret path.</param>
+    /// <param name="data">The secret data.</param>
+    /// <param name="cas">The check-and-set value.</param>
+    /// <param name="casFromClient">Whether the client gave <paramref name="cas"/> (options.cas).</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The new version's metadata.</returns>
+    public Task<KvVersionMetadata> WriteAsync(
+        GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int cas, bool casFromClient, CancellationToken cancellationToken)
+        => RunAsync(OpWrite, principal, mount, path, () => WriteCoreAsync(principal, mount, path, data, cas, casFromClient, cancellationToken));
 
     private async Task<KvVersionMetadata> WriteCoreAsync(
-        GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int? cas, CancellationToken cancellationToken)
+        GatewayPrincipal principal, KvMount mount, string path, ReadOnlyMemory<byte> data, int? cas, bool casFromClient, CancellationToken cancellationToken)
     {
         Context ctx = await OpenAsync(principal, mount, path, GatewayPermissions.Create, OpWrite, cancellationToken).ConfigureAwait(false);
         if (data.IsEmpty)
@@ -128,7 +168,11 @@ public sealed class KvService : IDisposable
         {
             (KvContainer? container, ETag tag, int nextGeneration) = await LoadLiveAsync(ctx, cancellationToken).ConfigureAwait(false);
             int current = container?.CurrentVersion ?? 0;
-            CheckWriteAllowed(ctx, container, cas);
+            CheckWriteAllowed(ctx, container, cas, casFromClient);
+            if (current >= MaxVersionNumber)
+            {
+                throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.KvVersionLimitReached.Filled(c, MaxVersionNumber)));
+            }
 
             DateTimeOffset now = time.GetUtcNow();
             int newVersion = current + 1;
@@ -156,28 +200,40 @@ public sealed class KvService : IDisposable
                 updated = container with { Revision = container.Revision + 1, CurrentVersion = newVersion, Updated = now, Versions = versions };
             }
 
-            (updated, List<KvStoredVersion> trimmed) = Trim(updated, mount);
+            (updated, List<KvStoredVersion> trimmed) = Trim(updated, mount, ctx.Ns.Options.DestroyPolicy, now);
             if (trimmed.Count > 0)
             {
-                logger.LogKvVersionsTrimmed(mount.Path, ctx.Path, trimmed.Count, updated.Versions.Count);
+                logger.LogKvVersionsTrimmed(mount.Path, ctx.Path, trimmed.Count, updated.Versions.Count, ctx.Ns.Options.DestroyPolicy.Mode.ToString());
             }
 
             MetaKey key = ContainerKey(ctx, updated.Generation);
             MetaDocument doc = Document(ctx, key, updated);
-            ETag? result = container is null
-                ? await ctx.Ns.Metadata.TryInsertAsync(key, doc, cancellationToken).ConfigureAwait(false)
-                : await ctx.Ns.Metadata.TryReplaceAsync(key, doc, tag, cancellationToken).ConfigureAwait(false);
+            ETag? result;
+            try
+            {
+                result = container is null
+                    ? await ctx.Ns.Metadata.TryInsertAsync(key, doc, cancellationToken).ConfigureAwait(false)
+                    : await ctx.Ns.Metadata.TryReplaceAsync(key, doc, tag, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is StorageUnavailableException or StorageConflictException or TimeoutException or OperationCanceledException)
+            {
+                await DiscardAfterFailedWriteAsync(ctx, key, updated, container is null ? doc : null, stored, ex).ConfigureAwait(false);
+                throw;
+            }
+
             if (result is null)
             {
                 // Another writer won; discard our record and retry against the new state.
                 logger.LogKvCasRetry(OpWrite, mount.Path, ctx.Path, attempt + 1);
-                await PurgeQuietlyAsync(ctx, stored.RecordId, "lost-race", cancellationToken).ConfigureAwait(false);
+                await DiscardAsync(ctx.Ns, mount.Path, key, stored.RecordId, "lost-race").ConfigureAwait(false);
                 continue;
             }
 
-            foreach (KvStoredVersion old in trimmed)
+            if (trimmed.Count > 0)
             {
-                await PurgeQuietlyAsync(ctx, old.RecordId, "trimmed", cancellationToken).ConfigureAwait(false);
+                // Trimmed versions follow the namespace's destroy policy, like a Destroy: their plaintext is
+                // dropped now; their material is tagged and deleted when the policy says, never purged at once.
+                await RetireNowAsync(ctx, key, trimmed, cancellationToken).ConfigureAwait(false);
             }
 
             logger.LogKvWritten(mount.Path, newVersion, principal.Id);
@@ -451,6 +507,26 @@ public sealed class KvService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Checks that a principal may read the settings of a mount (Vault's <c>{mount}/config</c>): it needs the
+    /// <see cref="GatewayPermissions.ReadMetadata"/> permission and the mount's namespace, as for a secret's metadata.
+    /// </summary>
+    /// <param name="principal">The principal.</param>
+    /// <param name="mount">The mount.</param>
+    /// <exception cref="GatewayException">The principal may not read the mount's settings (<see cref="GatewayError.PermissionDenied"/>).</exception>
+    public void AuthorizeMountConfig(GatewayPrincipal principal, KvMount mount)
+    {
+        try
+        {
+            Authorize(principal, mount, GatewayPermissions.ReadMetadata, OpReadConfig);
+        }
+        catch (GatewayException ex)
+        {
+            logger.LogKvOperationRefused(OpReadConfig, principal?.Id, mount?.Path, string.Empty, ex.Error, ex.Message);
+            throw;
+        }
+    }
+
     /// <summary>Validates and normalizes a KV path: segments separated by '/', no empty, '.' or '..' segments, no control characters.</summary>
     /// <param name="path">The path.</param>
     /// <param name="allowEmpty">Whether the empty path (mount root) is allowed.</param>
@@ -495,12 +571,12 @@ public sealed class KvService : IDisposable
 
     private static string FolderHash(Context ctx, string folder) => MetadataLayout.KvFolderHash(ctx.Keys, ctx.Mount.Path, folder);
 
-    private void CheckWriteAllowed(Context ctx, KvContainer? container, int? cas)
+    private void CheckWriteAllowed(Context ctx, KvContainer? container, int? cas, bool casFromClient)
     {
         KvMount mount = ctx.Mount;
         int current = container?.CurrentVersion ?? 0;
         bool casRequired = mount.CasRequired || container?.CasRequired == true;
-        if (casRequired && cas is null)
+        if (casRequired && (cas is null || !casFromClient))
         {
             logger.LogKvCasMissing(mount.Path, ctx.Path, mount.CasRequired, container?.CasRequired == true);
             throw Invalid("check-and-set parameter required for this call"); // fixed text: Vault-compatible error that clients match on
@@ -526,7 +602,9 @@ public sealed class KvService : IDisposable
         }
     }
 
-    private static (KvContainer Container, List<KvStoredVersion> Trimmed) Trim(KvContainer container, KvMount mount)
+    // Drops the oldest versions beyond max_versions. They leave the secret at once; versions whose material still needs
+    // retiring move to Trimmed, destroyed under the namespace's destroy policy. Returns the newly trimmed versions.
+    private static (KvContainer Container, List<KvStoredVersion> Trimmed) Trim(KvContainer container, KvMount mount, DestroyPolicy policy, DateTimeOffset now)
     {
         int max = DefaultMaxVersions;
         if (container.MaxVersions > 0)
@@ -543,8 +621,20 @@ public sealed class KvService : IDisposable
             return (container, []);
         }
 
-        List<KvStoredVersion> trimmed = [.. container.Versions.Take(container.Versions.Count - max)];
-        return (container with { Versions = [.. container.Versions.Skip(container.Versions.Count - max)] }, trimmed);
+        List<KvStoredVersion> trimmed = [.. container.Versions.Take(container.Versions.Count - max).Select(v => DestroyVersion(policy, v, now))];
+        List<KvStoredVersion> retiring = [.. container.Trimmed, .. trimmed.Where(v => v.RetirementPending)];
+
+        // Bound the document: beyond MaxTrimmedPending versions still in their grace period, the oldest ones are due now
+        // and handed to the backend with its recovery window, so frequent writes cannot grow the container without limit.
+        for (int i = 0; i < retiring.Count - MaxTrimmedPending; i++)
+        {
+            if (retiring[i].MaterialDeletionDate is { } due && due > now)
+            {
+                retiring[i] = retiring[i] with { MaterialDeletionDate = now };
+            }
+        }
+
+        return (container with { Versions = [.. container.Versions.Skip(container.Versions.Count - max)], Trimmed = retiring }, trimmed);
     }
 
     private static MetaDocument Document(Context ctx, MetaKey key, KvContainer container) => MetadataLayout.KvDocument(ctx.Keys, key, container);
@@ -626,8 +716,7 @@ public sealed class KvService : IDisposable
         throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.KvTooManyConcurrentChanges.GetValue(c)));
     }
 
-    private async Task<Context> OpenAsync(
-        GatewayPrincipal principal, KvMount mount, string path, GatewayPermissions permission, string operation, CancellationToken ct, bool allowEmptyPath = false)
+    private void Authorize(GatewayPrincipal principal, KvMount mount, GatewayPermissions permission, string operation)
     {
         ArgumentNullException.ThrowIfNull(principal);
         ArgumentNullException.ThrowIfNull(mount);
@@ -642,7 +731,12 @@ public sealed class KvService : IDisposable
             logger.LogKvNamespaceMismatch(operation, principal.Id, principal.Namespace.Value, mount.Path, mount.Namespace.Value);
             throw new GatewayException(GatewayError.PermissionDenied, "permission denied"); // fixed text: Vault-compatible error that clients match on
         }
+    }
 
+    private async Task<Context> OpenAsync(
+        GatewayPrincipal principal, KvMount mount, string path, GatewayPermissions permission, string operation, CancellationToken ct, bool allowEmptyPath = false)
+    {
+        Authorize(principal, mount, permission, operation);
         string normalized = NormalizePath(path, allowEmptyPath);
         GatewayNamespace ns = registry.GetNamespace(mount.Namespace);
         logger.LogKvOperationStarted(operation, principal.Id, mount.Path, ns.Id.Value, normalized, ns.Protector.Capabilities.ProviderName, ns.Material.Capabilities.ProviderName);
@@ -744,6 +838,7 @@ public sealed class KvService : IDisposable
             logger.LogKvPlaintextCacheMiss(ctx.Mount.Path, ctx.Path, stored.Version, recordId.Value);
         }
 
+        long cacheGeneration = plaintextCache?.Generation ?? 0;
         ProtectedRecord record = await ctx.Ns.Material.GetAsync(new MaterialPartition(ctx.Ns.Id), recordId, ct).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvMaterialMissing.GetValue(c)));
         EnvelopeHeader expected = new(ctx.Ns.Id.Value, stored.Uid, stored.RecordId, ManagedObjectKind.KvSecretVersion, string.Empty, stored.Length);
@@ -755,7 +850,7 @@ public sealed class KvService : IDisposable
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.KvVersionIntegrityFailed.GetValue(c)));
         }
 
-        plaintextCache?.Put(ctx.Ns.Id, recordId.Value, material.Span);
+        plaintextCache?.Put(ctx.Ns.Id, recordId.Value, material.Span, cacheGeneration);
         return material;
     }
 
@@ -800,7 +895,8 @@ public sealed class KvService : IDisposable
 
     /// <summary>
     /// Tags the material of destroyed KV versions as destroyed and requests backend deletion when the namespace's destroy
-    /// policy says so, including versions whose retirement failed earlier. Idempotent; safe to run from several instances.
+    /// policy says so, including versions whose retirement failed earlier. First it settles the material records that
+    /// failed writes of this instance left behind. Idempotent; safe to run from several instances.
     /// </summary>
     /// <param name="namespaceId">The namespace.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
@@ -809,6 +905,7 @@ public sealed class KvService : IDisposable
     {
         GatewayNamespace ns = registry.GetNamespace(namespaceId);
         NamespaceKeys keys = await keyring.GetAsync(ns, cancellationToken).ConfigureAwait(false);
+        await SettleLeftoversAsync(ns, keys).ConfigureAwait(false);
         Dictionary<string, string> filter = new(StringComparer.Ordinal) { ["kvretire"] = "1" };
         List<MetaEntry> pending = [];
         string? after = null;
@@ -832,7 +929,18 @@ public sealed class KvService : IDisposable
         int advanced = 0;
         foreach (MetaEntry entry in pending)
         {
-            KvContainer container = SignedDocuments.Verify<KvContainer>(keys, entry.Key, entry.Document.Body);
+            KvContainer container;
+            try
+            {
+                container = SignedDocuments.Verify<KvContainer>(keys, entry.Key, entry.Document.Body);
+            }
+            catch (GatewayException ex) when (ex.Error == GatewayError.IntegrityFailure)
+            {
+                // One corrupt document must not stop the retirement of the others.
+                logger.LogObjectReconcileSkippedInvalid(entry.Key.Key, ns.Id.Value);
+                continue;
+            }
+
             advanced += await AdvanceRetirementAsync(ns, keys, entry.Key, container, entry.ETag, cancellationToken).ConfigureAwait(false);
         }
 
@@ -851,6 +959,33 @@ public sealed class KvService : IDisposable
         List<KvStoredVersion> versions = new(container.Versions.Count);
         foreach (KvStoredVersion v in container.Versions)
         {
+            KvStoredVersion next = await AdvanceIfPendingAsync(v).ConfigureAwait(false);
+            versions.Add(next);
+        }
+
+        // Trimmed versions leave the container once their deletion has been requested.
+        List<KvStoredVersion> trimmed = new(container.Trimmed.Count);
+        foreach (KvStoredVersion v in container.Trimmed)
+        {
+            KvStoredVersion next = await AdvanceIfPendingAsync(v).ConfigureAwait(false);
+            if (next.RetirementPending)
+            {
+                trimmed.Add(next);
+            }
+        }
+
+        if (advanced == 0)
+        {
+            return 0;
+        }
+
+        KvContainer updated = container with { Revision = container.Revision + 1, Versions = versions, Trimmed = trimmed };
+        bool saved = await ns.Metadata.TryReplaceAsync(key, MetadataLayout.KvDocument(keys, key, updated), tag, ct).ConfigureAwait(false) is not null;
+        logger.LogKvRetirementSaved(container.Mount, advanced, saved ? "saved" : "lost-race");
+        return saved ? advanced : 0;
+
+        async Task<KvStoredVersion> AdvanceIfPendingAsync(KvStoredVersion v)
+        {
             KvStoredVersion next = v;
             if (v.RetirementPending)
             {
@@ -862,6 +997,11 @@ public sealed class KvService : IDisposable
                 {
                     logger.LogKvRetireFailed(container.Mount, ex.GetType().Name);
                 }
+                catch (StorageConflictException ex)
+                {
+                    // Refused by the backend while the record still exists: retried on the next pass.
+                    logger.LogKvRetireFailed(container.Mount, ex.Reason.ToString());
+                }
             }
 
             if (next != v)
@@ -869,18 +1009,8 @@ public sealed class KvService : IDisposable
                 advanced++;
             }
 
-            versions.Add(next);
+            return next;
         }
-
-        if (advanced == 0)
-        {
-            return 0;
-        }
-
-        KvContainer updated = container with { Revision = container.Revision + 1, Versions = versions };
-        bool saved = await ns.Metadata.TryReplaceAsync(key, MetadataLayout.KvDocument(keys, key, updated), tag, ct).ConfigureAwait(false) is not null;
-        logger.LogKvRetirementSaved(container.Mount, advanced, saved ? "saved" : "lost-race");
-        return saved ? advanced : 0;
     }
 
     private async Task<KvStoredVersion> AdvanceVersionAsync(
@@ -913,7 +1043,7 @@ public sealed class KvService : IDisposable
                 logger.LogKvMaterialDeletionNotDue(mount, v.Version, id.Value, Timestamp(next.MaterialDeletionDate));
             }
         }
-        catch (StorageConflictException)
+        catch (StorageConflictException ex) when (ex.Reason != StorageConflictReason.Refused)
         {
             next = next with { MaterialDestroyTagged = true, MaterialDeletionRequested = true }; // already gone
             logger.LogKvMaterialAlreadyGone(mount, v.Version, id.Value);
@@ -922,23 +1052,176 @@ public sealed class KvService : IDisposable
         return next;
     }
 
-    private async Task PurgeQuietlyAsync(Context ctx, string recordId, string reason, CancellationToken ct)
+    // The write of the container failed with an error rather than a lost compare-and-swap, so it may or may not have
+    // taken effect, and may even take effect later (a COMMIT that reached the database before the connection broke). The
+    // fence (see LeftoverFence) settles that: a record the container references is a committed version and is kept; a
+    // record it does not reference is purged only after the fence made sure that the failed write can no longer take
+    // effect. For a new secret, a container that is still missing is inserted by the fence, so the version exists after
+    // all. When the fence fails, nobody knows: the record is kept and left to the reconciler, which tries again later.
+    private async Task DiscardAfterFailedWriteAsync(
+        Context ctx, MetaKey key, KvContainer intended, MetaDocument? insert, KvStoredVersion stored, Exception error)
+    {
+        RecordFate fate = await LeftoverFence.ResolveAsync(
+            ctx.Ns.Metadata, key, insert, insertReferences: true, e => References(ctx.Keys, e, stored.RecordId), logger, Engine, ctx.Mount.Path, stored.RecordId)
+            .ConfigureAwait(false);
+        logger.LogKvContainerWriteFailed(ctx.Mount.Path, error.GetType().Name, stored.RecordId, stored.Version, Outcome(fate));
+        if (fate == RecordFate.Unreferenced)
+        {
+            await DiscardAsync(ctx.Ns, ctx.Mount.Path, key, stored.RecordId, "write-failed").ConfigureAwait(false);
+        }
+        else if (fate == RecordFate.Unknown)
+        {
+            // Should the container still be missing when the reconciler looks, it closes the generation (as a deletion of
+            // the metadata does), so that the failed insert cannot take effect any more.
+            KvContainer closed = intended with { Revision = 1, MetadataDeleted = true, CurrentVersion = 0, Versions = [], Trimmed = [] };
+            Queue(new Leftover(ctx.Ns.Id, ctx.Mount.Path, key, stored.RecordId, Document(ctx, key, closed), Fenced: false), "unknown");
+        }
+    }
+
+    private static string Outcome(RecordFate fate) => fate switch
+    {
+        RecordFate.Referenced => "referenced",
+        RecordFate.Committed => "committed",
+        RecordFate.Unreferenced => "unreferenced",
+        _ => "unknown",
+    };
+
+    // A version that a later write trimmed is still referenced: its material follows the destroy policy.
+    private static bool References(NamespaceKeys keys, MetaEntry entry, string recordId)
+    {
+        KvContainer container = SignedDocuments.Verify<KvContainer>(keys, entry.Key, entry.Document.Body);
+        return container.Versions.Concat(container.Trimmed).Any(v => string.Equals(v.RecordId, recordId, StringComparison.Ordinal));
+    }
+
+    // Discards a record that no container references and that no write can reference any more. When it cannot be purged
+    // now, it is tagged as destroyed (so that a metadata rebuild skips it) and left to the reconciler.
+    private async Task DiscardAsync(GatewayNamespace ns, string mount, MetaKey key, string recordId, string reason)
+    {
+        if (!await TryPurgeAsync(ns, mount, recordId, reason).ConfigureAwait(false))
+        {
+            Queue(new Leftover(ns.Id, mount, key, recordId, Closed: null, Fenced: true), "purge-failed");
+        }
+    }
+
+    // Purges an unreferenced record, never with the caller's token: a cancelled request must not leave it behind. When the
+    // purge fails, tags it as destroyed, as a Destroy does. Returns whether the record is gone.
+    private async Task<bool> TryPurgeAsync(GatewayNamespace ns, string mount, string recordId, string reason)
     {
         if (!MaterialRecordId.TryParse(recordId, out MaterialRecordId id))
+        {
+            return true;
+        }
+
+        plaintextCache?.Remove(ns.Id, id.Value);
+        MaterialPartition partition = new(ns.Id);
+        try
+        {
+            await ns.Material.ScheduleDeletionAsync(partition, id, DeletionMode.Purge, CancellationToken.None).ConfigureAwait(false);
+            logger.LogKvRecordDiscarded(mount, id.Value, reason);
+            return true;
+        }
+        catch (StorageConflictException ex) when (ex.Reason != StorageConflictReason.Refused)
+        {
+            logger.LogKvRecordDiscarded(mount, id.Value, reason); // already gone
+            return true;
+        }
+        catch (Exception ex) when (ex is StorageConflictException or StorageUnavailableException or TimeoutException or OperationCanceledException)
+        {
+            logger.LogKvRetireFailed(mount, ex.GetType().Name);
+        }
+
+        try
+        {
+            await ns.Material.MarkDestroyedAsync(partition, id, CancellationToken.None).ConfigureAwait(false);
+            logger.LogLeftoverTagged(Engine, mount, id.Value);
+        }
+        catch (Exception ex) when (ex is StorageConflictException or StorageUnavailableException or TimeoutException or OperationCanceledException)
+        {
+            logger.LogLeftoverTagFailed(Engine, mount, id.Value, ex.GetType().Name);
+        }
+
+        return false;
+    }
+
+    private void Queue(Leftover leftover, string reason)
+    {
+        if (leftovers.TryAdd(leftover))
+        {
+            logger.LogLeftoverQueued(Engine, leftover.Mount, leftover.RecordId, reason, leftovers.Count);
+        }
+        else
+        {
+            logger.LogLeftoverQueueFull(Engine, leftover.Mount, leftovers.Capacity, leftover.RecordId);
+        }
+    }
+
+    // Settles the records that a failed write or a failed purge left behind in this namespace (see Queue): fences and
+    // purges them, or keeps them for the next run. The reconciler calls it through RetireDestroyedMaterialAsync, so a
+    // record is settled one reconciler interval after the failure at the latest, once the stores work again.
+    private async Task SettleLeftoversAsync(GatewayNamespace ns, NamespaceKeys keys)
+    {
+        List<Leftover> pending = leftovers.TakeAll(ns.Id);
+        if (pending.Count == 0)
         {
             return;
         }
 
-        plaintextCache?.Remove(ctx.Ns.Id, id.Value);
+        int settled = 0;
+        int next = 0;
         try
         {
-            await ctx.Ns.Material.ScheduleDeletionAsync(new MaterialPartition(ctx.Ns.Id), id, DeletionMode.Purge, ct).ConfigureAwait(false);
-            logger.LogKvRecordDiscarded(ctx.Mount.Path, id.Value, reason);
+            for (; next < pending.Count; next++)
+            {
+                Leftover leftover = pending[next];
+                bool fenced = leftover.Fenced;
+                if (!fenced)
+                {
+                    RecordFate fate = await LeftoverFence.ResolveAsync(
+                        ns.Metadata, leftover.Key, leftover.Closed, insertReferences: false, e => References(keys, e, leftover.RecordId), logger, Engine, leftover.Mount, leftover.RecordId)
+                        .ConfigureAwait(false);
+                    if (fate is RecordFate.Referenced or RecordFate.Committed)
+                    {
+                        logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "referenced");
+                        settled++;
+                        continue;
+                    }
+
+                    fenced = fate == RecordFate.Unreferenced;
+                }
+
+                if (fenced && await TryPurgeAsync(ns, leftover.Mount, leftover.RecordId, "reconciler").ConfigureAwait(false))
+                {
+                    logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "purged");
+                    settled++;
+                    continue;
+                }
+
+                logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "kept");
+                if (!leftovers.TryAdd(leftover with { Fenced = fenced }))
+                {
+                    logger.LogLeftoverQueueFull(Engine, leftover.Mount, leftovers.Capacity, leftover.RecordId);
+                }
+            }
         }
-        catch (Exception ex) when (ex is StorageConflictException or StorageUnavailableException)
+        finally
         {
-            logger.LogKvRetireFailed(ctx.Mount.Path, ex.GetType().Name);
+            // An unexpected error stopped the run: the record being checked and those not yet checked wait for the
+            // next run instead of being forgotten. The caller reports the error.
+            for (int i = next; i < pending.Count; i++)
+            {
+                Leftover leftover = pending[i];
+                if (leftovers.TryRestore(leftover))
+                {
+                    logger.LogLeftoverResolved(Engine, leftover.Mount, leftover.RecordId, "kept");
+                }
+                else
+                {
+                    logger.LogLeftoverQueueFull(Engine, leftover.Mount, leftovers.Capacity, leftover.RecordId);
+                }
+            }
         }
+
+        logger.LogLeftoverPass(Engine, ns.Id.Value, pending.Count, settled);
     }
 
     private sealed record Context(GatewayNamespace Ns, NamespaceKeys Keys, KvMount Mount, string Path, string PathHash);

@@ -73,12 +73,25 @@ internal sealed class ServiceFixture : IDisposable
         Protector.Dispose();
     }
 
+    // A manual clock. Advance moves the wall clock and the monotonic clock (GetTimestamp) together; SetWallClock moves only
+    // the wall clock, as when the system clock is set.
     internal sealed class ManualClock(DateTimeOffset start) : TimeProvider
     {
         private DateTimeOffset now = start;
+        private long elapsed;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
         public override DateTimeOffset GetUtcNow() => now;
 
-        public void Advance(TimeSpan by) => now += by;
+        public override long GetTimestamp() => elapsed;
+
+        public void Advance(TimeSpan by)
+        {
+            now += by;
+            elapsed += by.Ticks;
+        }
+
+        public void SetWallClock(DateTimeOffset value) => now = value;
     }
 }

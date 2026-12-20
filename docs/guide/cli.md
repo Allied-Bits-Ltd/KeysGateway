@@ -12,6 +12,7 @@ entry point is `dotnet /app/KeysGateway.Server.dll`, so the same arguments follo
 | `KeysGateway.Server kmip-credential create <username>` | create a password and hash for a KMIP header credential |
 | `KeysGateway.Server config init --out <file> ...` | write a starter configuration from non-secret inputs |
 | `KeysGateway.Server config validate` | check the configuration offline, as the server does at start-up |
+| `KeysGateway.Server license check` | check the license key file and show what it grants |
 | `KeysGateway.Server admin <command>` | offline administration: `backup`, `check`, `rebuild-metadata`, `help` |
 
 All examples use placeholders. Never paste real tokens, peppers or keys into shell history or tickets.
@@ -46,8 +47,10 @@ is logged as a warning. An unreachable backend is logged as a warning in both mo
 
 | Exit code | Meaning |
 |---|---|
-| 0 | stopped normally |
-| 1 | invalid configuration; the problems are written to standard error |
+| 0 | stopped normally, also when a stop signal arrives while the gateway is starting (event 6063) |
+| 1 | invalid configuration (also a SQLite database that is corrupt or not a database); the problems are written to standard error and logged as event 6033. A restart cannot fix it, so the packaged systemd unit does not restart on it (`RestartPreventExitStatus`). Also a listener that may not bind its port (`access-denied`, event 6060): a port below 1024 without the right to bind it, or a port the system reserved |
+| 70 | a background service of the gateway failed and stopped it (see the log), also during start-up, for example the KMIP listener when another process uses its port (event 6063), or ended by an unexpected cancellation while the gateway was running (event 6062); the packaged systemd unit and the Windows service recovery actions restart the gateway |
+| 75 | the gateway could not start for a reason that a later start may not meet: a SQLite database that is busy or locked by another process, an I/O error, a full disk, or an unexpected exception (reported by its type only); a listener port that another process uses (`address-in-use`) or an address that is not on this machine yet (`address-not-available`), event 6060; the packaged systemd unit restarts the gateway, as for 70 |
 
 An invalid configuration prints:
 
@@ -56,6 +59,22 @@ Invalid KeysGateway configuration:
   - <problem>
   - <problem>
 ```
+
+When every problem is one that a later start may not meet (exit code 75), the first line is
+`KeysGateway could not start; a later start may succeed once the cause is gone:` instead. A SQLite store that cannot be
+opened is reported as `<setting>: cannot open the SQLite database: SQLite error <code> (<description>)`, for example
+`Backends:local:Store: cannot open the SQLite database: SQLite error 26 (file is not a database)`; never with a stack
+trace.
+
+When a listener cannot start, the gateway writes one line to standard error and logs it as event 6060 (Critical),
+without a stack trace:
+
+```text
+KeysGateway could not start (address-in-use, IOException): Failed to bind to address http://127.0.0.1:8200: address already in use. The process ends with exit code 75.
+```
+
+The reason is `address-in-use`, `address-not-available`, `access-denied`, `socket-error`, `io-error` or `unexpected`.
+The address and the system's error text are shown for socket and I/O errors only; for other exceptions only the type.
 
 See [troubleshooting.md](troubleshooting.md#start-up-configuration-errors) for the messages.
 
@@ -235,6 +254,47 @@ bytes) when the gateway starts; the command says so, and `config validate` repor
 | 0 | the file was written |
 | 2 | usage error: an unknown option, a missing or repeated option or value, a missing backend option, a development backend in Production mode, a missing `--acknowledge-single-copy`, or an existing file without `--force`; nothing is written |
 
+## license check
+
+```text
+KeysGateway.Server license check [--contentRoot <dir>] [--KeysGateway:License:KeyFile <file>]
+```
+
+Checks the license key file as the server does at start-up (the file at `KeysGateway:License:KeyFile`, by default
+`license.key` in the content root) and prints what it grants: the licensee, the license type, the seats, the major
+versions, the updates and the term. The key itself is never printed. The command opens no database, starts no host and
+writes no log events.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the key is valid; the description is printed |
+| 1 | there is no key file |
+| 2 | usage error: an unknown command or argument |
+| 3 | the key is refused, or the file cannot be used (unreadable, empty, too large); the reason is printed on standard error |
+
+With no key file, the command prints "No license key found. The product may be used only for evaluation or under a
+non-commercial license" on standard output and exits with 1: that is the normal state of a noncommercial or trial
+installation, not an error of the command. A refusal prints the reason, the outcome's detail code and, for a file that
+cannot be used, the exception type; the reasons are the same as in [If a key is refused](installation.md#if-a-key-is-refused), in the server's own words.
+Like the server, the command only reports: nothing is enforced.
+
+On Linux, run it as `sudo keysgateway license check`. The wrapper `keysgateway` adds `--contentRoot /etc/keysgateway`
+and runs the command as the calling user, and `/etc/keysgateway/license.key` is readable by root and the group
+`keysgateway` only, so an unprivileged user gets the reason "The license key file could not be read ..." (exit code 3,
+the outcome is "unreadable") although the key is in place. Use `sudo`, or the account of the service. In a container,
+run the command in the image with the configuration mounted ([Deployment](deployment.md#license-key)).
+
+On Windows, the content root is the current directory unless `--contentRoot` is given, so in the installation folder
+the command looks for `license.key` there and says "No license key found" although the service has a key. For an
+installation made with the Windows installer, give the configuration folder, in an elevated Command Prompt (the folder
+is readable by SYSTEM, Administrators and the service only):
+
+```bat
+"C:\Program Files\KeysGateway\KeysGateway.Server.exe" license check --contentRoot "%ProgramData%\KeysGateway\config"
+```
+
+In PowerShell write the folder as `"$env:ProgramData\KeysGateway\config"`.
+
 ## config validate
 
 ```text
@@ -273,14 +333,17 @@ Host options are `--contentRoot`, `--environment`, `--applicationName`, and any 
 `--KeysGateway:MetadataStores:primary:Path`. Each takes the next argument as its value. All other arguments belong to
 the command.
 
-Reports go to standard output. Problems and log messages go to standard error.
+Reports go to standard output. Problems and log messages go to standard error. Log messages also go to syslog and
+the Event Log as the configuration sets them up for the gateway, but never to the gateway's log file (`Logging:File`):
+the running gateway keeps that file open, and a second writer could corrupt or roll it. The start and the outcome of
+each command are Information events 5380 and 5381 (see [operations.md](operations.md#logs-and-event-ids)).
 
 | Exit code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the command failed, or `check` found errors |
+| 1 | the command failed, or `check` found errors; also a database that is busy or locked by another process, which a later run may find free |
 | 2 | usage or configuration error |
-| 3 | done, but review the result: `check` found warnings only, or `rebuild-metadata` had failed records or conflicts |
+| 3 | done, but review the result: `check` found warnings only, or `rebuild-metadata` had failed records, conflicts or warnings |
 
 Usage errors print the problem, for example `Unknown admin command '<name>'.`, `Unknown option '<option>'.`,
 `Option '<option>' needs a value.`, `Option '<option>' is required.`, `Option '<option>' is given more than once.` or
@@ -383,8 +446,9 @@ Next: review the report, run 'admin check' with MetadataStores:<name>:Path point
 
 Refusals (exit code 2): `The target is a configured metadata store; rebuild into a new file.` and
 `The target file '<path>' already exists; rebuild into a new file.` A failure during the rebuild prints
-`The rebuild failed: <message>` and exits with 1. Exit code 3 means records failed verification or name conflicts were
-resolved.
+`The rebuild failed: <message>` and exits with 1. Exit code 3 means records failed verification, name conflicts were
+resolved, or Transit keys were restored with `min_decryption_version` 1 (a line names how many; the report lists them
+under `Warnings`).
 
 ## Examples
 

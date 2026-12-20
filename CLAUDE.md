@@ -17,6 +17,9 @@ hashes, passwords, peppers, cloud credentials, or a part, prefix, hash or encodi
 - Log a **length** instead (`32-byte data key`, `489-byte record`).
 - **Identifiers are fine:** object IDs, namespace names, KV paths, principal and rule names, key IDs and ARNs,
   certificate subjects and thumbprints, configuration paths, SQL statement names.
+- **One deliberate exception:** the root-key check value (event 1010, `RootKeyCheck`). It is an HKDF output of the root
+  key under its own label, reveals nothing usable about the key, and is what an operator must copy into the
+  configuration to pin the root key.
 - **Exceptions from cloud SDKs** can embed raw requests and responses. Log the exception type, the HTTP status and
   the service error code, never the SDK exception's message or the exception object itself.
 - The same rule applies to exception messages, test output and configuration examples (use placeholders).
@@ -60,7 +63,7 @@ generator turns them into `ILogger` extension methods. The full rules are in
   durations, and `bool`.
 - Event IDs come from the project's range in [Operations](docs/guide/operations.md#logs-and-event-ids): Core
   1000–1999, KMIP 2000–3999, Vault 4000–4999, Server 5000–6999, Abstractions 7000–7099, Storage.Sql 7100–7199,
-  Storage.Sqlite 7200–7299, AWS 8000–8099, Azure 8100–8199, audit (Core) 9000–9099. `LocalizationTests` checks the range and that each ID is unique.
+  Storage.Sqlite 7200–7299, Licensing 7300–7399, AWS 8000–8099, Azure 8100–8199, audit (Core) 9000–9099. `LocalizationTests` checks the range and that each ID is unique.
 - Add every new event to [operations.md](docs/guide/operations.md): to the event table for Information and above,
   to the "Debug and Trace events" tables for the rest.
 - Configuration paths, codes and identifiers go into placeholders, never into the translated text.

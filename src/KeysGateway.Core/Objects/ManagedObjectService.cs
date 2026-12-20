@@ -39,7 +39,16 @@ public sealed partial class ManagedObjectService : IDisposable
     private const string DecisionRefused = "refused";
     private const string AbandonDuplicateName = "duplicate-name";
     private const string AbandonTooLarge = "too-large";
+
+    // The smallest recovery window for the material of abandoned registrations, whatever the destroy policy asks for:
+    // a rolled-back Provisional document must not make a committed key unrecoverable at once.
+    private const int MinAbandonedRecoveryDays = 7;
     private const string AbandonTimeout = "timeout";
+    private const string TakeOverAbandoned = "abandoned";
+    private const string TakeOverMissing = "missing";
+
+    // Algorithm names (KMIP Cryptographic Algorithm) of key pairs, which a Symmetric Key cannot have.
+    private static readonly HashSet<string> AsymmetricAlgorithms = new(["RSA", "DSA", "ECDSA", "DH", "ECDH", "ECMQV", "EC", "SM2", "GOSTR34102012"], StringComparer.OrdinalIgnoreCase); // fixed text: KMIP enumeration names
 
     private readonly INamespaceRegistry registry;
     private readonly TimeProvider time;
@@ -109,16 +118,19 @@ public sealed partial class ManagedObjectService : IDisposable
         ETag? tag = await ns.Metadata.TryInsertAsync(objKey, Document(nsKeys, objKey, provisional), cancellationToken).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.IdentifierCollision.GetValue(c)));
 
-        // Claim every name; on a duplicate, abandon this registration.
+        // Claim every name; on a duplicate, abandon this registration. After each claim, look again for another holder:
+        // one that claimed concurrently may have been missed by the claim's own walk.
         List<int> generations = [];
         try
         {
             foreach (string name in request.Names)
             {
-                generations.Add(await ClaimNameAsync(ns, nsKeys, name, uid.Value, now, cancellationToken).ConfigureAwait(false));
+                int generation = await ClaimNameAsync(ns, nsKeys, name, uid.Value, now, cancellationToken).ConfigureAwait(false);
+                generations.Add(generation);
+                await EnsureSoleHolderAsync(ns, nsKeys, name, uid.Value, generation, now, cancellationToken).ConfigureAwait(false);
             }
         }
-        catch (GatewayException ex) when (ex.Error == GatewayError.DuplicateName)
+        catch (GatewayException ex) when (ex.Error is GatewayError.DuplicateName or GatewayError.Conflict)
         {
             await TryAbandonAsync(ns, nsKeys, objKey, provisional, tag.Value, now, AbandonDuplicateName, cancellationToken).ConfigureAwait(false);
             throw;
@@ -153,7 +165,9 @@ public sealed partial class ManagedObjectService : IDisposable
         };
         if (await ns.Metadata.TryReplaceAsync(objKey, Document(nsKeys, objKey, committed), tag.Value, cancellationToken).ConfigureAwait(false) is null)
         {
-            // Only the reconciler may change a Provisional document; it does so after the timeout.
+            // Only the reconciler (or a later registration claiming a name) may change a Provisional document; it marks
+            // it abandoned after the timeout. The material stored above then belongs to no object: purge it.
+            await PurgeAbandonedMaterialAsync(ns, provisional, cancellationToken).ConfigureAwait(false);
             throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.RegistrationInterrupted.GetValue(c)));
         }
 
@@ -327,6 +341,7 @@ public sealed partial class ManagedObjectService : IDisposable
             logger.LogObjectPlaintextCacheMiss(obj.Uid, recordId.Value);
         }
 
+        long cacheGeneration = plaintextCache?.Generation ?? 0;
         ProtectedRecord record = await ns.Material.GetAsync(new MaterialPartition(ns.Id), recordId, cancellationToken).ConfigureAwait(false)
             ?? throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMaterialMissing.GetValue(c)));
         (_, KeyMaterial material) = await EnvelopeRecord.UnprotectAsync(record, Header(ns, obj, recordId.Value), ns.Protector, logger, cancellationToken).ConfigureAwait(false);
@@ -336,7 +351,7 @@ public sealed partial class ManagedObjectService : IDisposable
             throw new GatewayException(GatewayError.IntegrityFailure, new LocalizedMessage(c => CoreMessages.ObjectMaterialIntegrityFailed.GetValue(c)));
         }
 
-        plaintextCache?.Put(ns.Id, recordId.Value, material.Span);
+        plaintextCache?.Put(ns.Id, recordId.Value, material.Span, cacheGeneration);
 
         logger.LogObjectMaterialRead(obj.Uid, ns.Id.Value, principal.Id);
         return new ManagedObjectWithMaterial(obj, material);
@@ -379,7 +394,26 @@ public sealed partial class ManagedObjectService : IDisposable
         int abandoned = 0;
         foreach (MetaEntry entry in stale)
         {
-            ManagedObject obj = SignedDocuments.Verify<ManagedObject>(nsKeys, entry.Key, entry.Document.Body);
+            ManagedObject obj;
+            try
+            {
+                obj = SignedDocuments.Verify<ManagedObject>(nsKeys, entry.Key, entry.Document.Body);
+            }
+            catch (GatewayException ex) when (ex.Error == GatewayError.IntegrityFailure)
+            {
+                // One corrupt or forged document must not stop the reconciler for the rest of the namespace.
+                logger.LogObjectReconcileSkippedInvalid(entry.Key.Key, ns.Id.Value);
+                continue;
+            }
+
+            // The status filter ran on index rows, which the document MAC does not cover: only the verified document
+            // decides. A Committed object listed as Provisional means the index was changed outside the gateway.
+            if (obj.Status != ObjectStatus.Provisional)
+            {
+                logger.LogObjectIndexMismatch(obj.Uid, ns.Id.Value, nameof(ObjectStatus.Provisional), obj.Status.ToString());
+                continue;
+            }
+
             if (now - obj.LastChange < ns.Options.ProvisionalTimeout)
             {
                 continue;
@@ -388,18 +422,7 @@ public sealed partial class ManagedObjectService : IDisposable
             if (await TryAbandonAsync(ns, nsKeys, entry.Key, obj, entry.ETag, now, AbandonTimeout, cancellationToken).ConfigureAwait(false))
             {
                 abandoned++;
-                if (MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId))
-                {
-                    try
-                    {
-                        await ns.Material.ScheduleDeletionAsync(new MaterialPartition(ns.Id), recordId, DeletionMode.Purge, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (StorageConflictException)
-                    {
-                        // The material was never stored or is already gone.
-                        logger.LogObjectMaterialAlreadyGone(recordId.Value, obj.Uid);
-                    }
-                }
+                await PurgeAbandonedMaterialAsync(ns, obj, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -493,6 +516,11 @@ public sealed partial class ManagedObjectService : IDisposable
             throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TooManyNames.GetValue(c)));
         }
 
+        if (request.Groups.Count > ns.Options.MaxGroupsPerObject)
+        {
+            throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.TooManyGroups.Filled(c, ns.Options.MaxGroupsPerObject)));
+        }
+
         if (request.Names.Distinct(StringComparer.Ordinal).Count() != request.Names.Count)
         {
             throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.DuplicateNamesInRequest.GetValue(c)));
@@ -510,12 +538,45 @@ public sealed partial class ManagedObjectService : IDisposable
         {
             throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.CryptographicLengthMismatch.GetValue(c)));
         }
+
+        if (request.Kind == ManagedObjectKind.SymmetricKey)
+        {
+            // A symmetric key must be one: AES material of 16, 24 or 32 bytes, and no asymmetric algorithm. Material
+            // without an algorithm must have an AES length too (AES is the only symmetric algorithm the gateway
+            // generates); otherwise one byte, or a megabyte, would be stored and later handed out as a key.
+            if ((string.IsNullOrEmpty(request.Algorithm) || string.Equals(request.Algorithm, "AES", StringComparison.OrdinalIgnoreCase)) && request.Material.Length is not (16 or 24 or 32))
+            {
+                LocalizedMessage message = string.IsNullOrEmpty(request.Algorithm)
+                    ? new LocalizedMessage(c => CoreMessages.SymmetricKeyLengthInvalid.GetValue(c))
+                    : new LocalizedMessage(c => CoreMessages.AesKeyLengthInvalid.GetValue(c));
+                throw new GatewayException(GatewayError.InvalidRequest, message);
+            }
+
+            if (AsymmetricAlgorithms.Contains(request.Algorithm))
+            {
+                throw new GatewayException(GatewayError.InvalidRequest, new LocalizedMessage(c => CoreMessages.SymmetricKeyAlgorithmInvalid.GetValue(c)));
+            }
+        }
     }
 
+    /// <summary>
+    /// Claims a name for an object and returns the generation of its name index entry.
+    /// </summary>
+    /// <remarks>
+    /// <para>The generations of a name are walked from the first. An empty generation is claimed with create-if-absent.
+    /// The entry of a holder that can never hold the name again (an abandoned registration, a missing document) is taken
+    /// over in place with a compare-and-swap, so that abandoned registrations do not use up generations. A
+    /// timed-out registration is abandoned first, so that it can no longer commit. The entries of a destroyed
+    /// holder (so that Locate still finds the tombstone by name) and of an object that removed the name (it may add it
+    /// again and re-use its entry) are kept; the name is then free at a later generation.</para>
+    /// <para>The caller must call <see cref="EnsureSoleHolderAsync"/> once the object's document shows the name.</para>
+    /// </remarks>
     private async Task<int> ClaimNameAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string name, string uid, DateTimeOffset now, CancellationToken ct)
     {
         string hash = MetadataLayout.NameHash(nsKeys, name);
-        for (int g = 1; g <= MaxGenerations; g++)
+        int retries = 0;
+        int g = 0;
+        while (++g <= MaxGenerations)
         {
             MetaKey indexKey = NameKey(ns, hash, g);
             MetaDocument entryDoc = MetadataLayout.NameDocument(nsKeys, indexKey, new NameIndexEntry(uid, g));
@@ -532,7 +593,7 @@ public sealed partial class ManagedObjectService : IDisposable
             {
                 // This object held the name before (removed and re-added): re-use its entry, unless another object took
                 // the name at a later generation in the meantime.
-                if (await HeldLaterAsync(ns, nsKeys, hash, g, uid, name, now, ct).ConfigureAwait(false) is { } later)
+                if (await FindOtherHolderAsync(ns, nsKeys, hash, name, uid, g + 1, now, ct).ConfigureAwait(false) is { } later)
                 {
                     logger.LogObjectNameHeld(uid, later.Holder.Uid, later.Holder.Status, later.Holder.State, later.Generation);
                     throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
@@ -543,36 +604,92 @@ public sealed partial class ManagedObjectService : IDisposable
             }
 
             (ManagedObject? obj, ETag tag) = await ReadObjectAsync(ns, nsKeys, holder.Uid, ct).ConfigureAwait(false);
-            if (obj is null || obj.Status == ObjectStatus.Abandoned || obj.State is ObjectState.Destroyed or ObjectState.DestroyedCompromised
-                || (obj.Status == ObjectStatus.Committed && !obj.Names.Contains(name, StringComparer.Ordinal)))
+            if (obj is { Status: ObjectStatus.Committed }
+                && (obj.State is ObjectState.Destroyed or ObjectState.DestroyedCompromised || !obj.Names.Contains(name, StringComparer.Ordinal)))
             {
                 logger.LogObjectNameGenerationReused(uid, g, holder.Uid);
-                continue; // this generation is free for re-use at the next generation (or the holder dropped the name)
+                continue; // the holder keeps its entry; the name is free at a later generation
             }
 
-            if (obj.Status == ObjectStatus.Provisional && now - obj.LastChange >= ns.Options.ProvisionalTimeout
-                && await TryAbandonAsync(ns, nsKeys, ObjectKey(ns, obj.Uid), obj, tag, now, AbandonTimeout, ct).ConfigureAwait(false))
+            string? takeOver = obj switch
             {
-                logger.LogObjectNameGenerationReused(uid, g, holder.Uid);
+                null => TakeOverMissing,
+                { Status: ObjectStatus.Abandoned } => TakeOverAbandoned,
+                _ => null,
+            };
+
+            if (takeOver is null && obj is { Status: ObjectStatus.Provisional } && now - obj.LastChange >= ns.Options.ProvisionalTimeout)
+            {
+                if (await TryAbandonAsync(ns, nsKeys, ObjectKey(ns, obj.Uid), obj, tag, now, AbandonTimeout, ct).ConfigureAwait(false))
+                {
+                    await PurgeAbandonedMaterialAsync(ns, obj, ct).ConfigureAwait(false);
+                }
+
+                // Abandoned now (or changed concurrently): look at this generation again.
+                g--;
+                Retry(ref retries);
                 continue;
             }
 
-            logger.LogObjectNameHeld(uid, holder.Uid, obj.Status, obj.State, g);
-            throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
+            if (takeOver is null)
+            {
+                logger.LogObjectNameHeld(uid, holder.Uid, obj!.Status, obj.State, g);
+                throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
+            }
+
+            if (await ns.Metadata.TryReplaceAsync(indexKey, entryDoc, existing.ETag, ct).ConfigureAwait(false) is not null)
+            {
+                logger.LogObjectNameGenerationTakenOver(uid, g, holder.Uid, takeOver);
+                return g;
+            }
+
+            // Another claimant changed the entry first: look at it again.
+            g--;
+            Retry(ref retries);
         }
 
         throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.NameTooManyGenerations.GetValue(c)));
     }
 
-    private static async Task<(ManagedObject Holder, int Generation)?> HeldLaterAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string hash, int generation, string uid, string name, DateTimeOffset now, CancellationToken ct)
+    /// <summary>Counts a renewed look at a name generation that changed concurrently, within a bound.</summary>
+    private static void Retry(ref int retries)
     {
-        for (int g = generation + 1; g <= MaxGenerations; g++)
+        if (++retries > MaxCasAttempts)
+        {
+            throw new GatewayException(GatewayError.Conflict, new LocalizedMessage(c => CoreMessages.ObjectModifiedConcurrently.GetValue(c)));
+        }
+    }
+
+    /// <summary>
+    /// Checks, after an object's claim of a name became visible (its index entry and its document both show the name),
+    /// that no other object holds the name at any generation. Of two concurrent claimants, at least one sees the other
+    /// here, because each writes before it looks.
+    /// </summary>
+    /// <exception cref="GatewayException"><see cref="GatewayError.DuplicateName"/> when another holder was found; the
+    /// caller withdraws its claim.</exception>
+    private async Task EnsureSoleHolderAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string name, string uid, int generation, DateTimeOffset now, CancellationToken ct)
+    {
+        if (await FindOtherHolderAsync(ns, nsKeys, MetadataLayout.NameHash(nsKeys, name), name, uid, 1, now, ct).ConfigureAwait(false) is { } other)
+        {
+            logger.LogObjectNameConflictAfterClaim(uid, generation, other.Holder.Uid, ns.Id.Value);
+            throw new GatewayException(GatewayError.DuplicateName, new LocalizedMessage(c => CoreMessages.DuplicateName.GetValue(c)));
+        }
+    }
+
+    /// <summary>
+    /// Finds another object that holds a name, or is registering with it, at generation <paramref name="from"/> or later.
+    /// A timed-out registration is abandoned before it is passed over, so that it cannot commit afterwards.
+    /// </summary>
+    private async Task<(ManagedObject Holder, int Generation)?> FindOtherHolderAsync(
+        GatewayNamespace ns, NamespaceKeys nsKeys, string hash, string name, string uid, int from, DateTimeOffset now, CancellationToken ct)
+    {
+        for (int g = from; g <= MaxGenerations; g++)
         {
             MetaKey key = NameKey(ns, hash, g);
             MetaEntry? entry = await ns.Metadata.GetAsync(key, ct).ConfigureAwait(false);
             if (entry is null)
             {
-                return null;
+                return null; // generations are claimed in order, so there is none after an empty one
             }
 
             NameIndexEntry holder = SignedDocuments.Verify<NameIndexEntry>(nsKeys, key, entry.Document.Body);
@@ -581,22 +698,135 @@ public sealed partial class ManagedObjectService : IDisposable
                 continue;
             }
 
-            (ManagedObject? obj, _) = await ReadObjectAsync(ns, nsKeys, holder.Uid, ct).ConfigureAwait(false);
-            bool live = obj is { Status: ObjectStatus.Committed } && obj.State is not (ObjectState.Destroyed or ObjectState.DestroyedCompromised)
-                && obj.Names.Contains(name, StringComparer.Ordinal);
-            bool pending = obj is { Status: ObjectStatus.Provisional } && now - obj.LastChange < ns.Options.ProvisionalTimeout;
-            if (live || pending)
+            (ManagedObject? obj, ETag tag) = await ReadObjectAsync(ns, nsKeys, holder.Uid, ct).ConfigureAwait(false);
+            if (obj is null || !obj.Names.Contains(name, StringComparer.Ordinal))
             {
-                return (obj!, g);
+                continue;
+            }
+
+            if (obj is { Status: ObjectStatus.Committed, State: not (ObjectState.Destroyed or ObjectState.DestroyedCompromised) })
+            {
+                return (obj, g);
+            }
+
+            if (obj.Status != ObjectStatus.Provisional)
+            {
+                continue;
+            }
+
+            if (now - obj.LastChange < ns.Options.ProvisionalTimeout)
+            {
+                return (obj, g);
+            }
+
+            if (await TryAbandonAsync(ns, nsKeys, ObjectKey(ns, obj.Uid), obj, tag, now, AbandonTimeout, ct).ConfigureAwait(false))
+            {
+                await PurgeAbandonedMaterialAsync(ns, obj, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            // Changed concurrently: committed (it holds the name) or abandoned by someone else.
+            (ManagedObject? again, _) = await ReadObjectAsync(ns, nsKeys, holder.Uid, ct).ConfigureAwait(false);
+            if (again is { Status: ObjectStatus.Committed or ObjectStatus.Provisional })
+            {
+                return (again, g);
             }
         }
 
         return null;
     }
 
+    /// <summary>
+    /// Withdraws the names that an attribute change claimed, after another holder was found: puts back the document as
+    /// it was before the change or, if it changed again since, removes those names.
+    /// </summary>
+    /// <remarks>
+    /// Putting the document back also gives back the names the change had removed. Another object may have claimed one
+    /// of them in the meantime (it was free while the changed document did not show it). After the write, each such name
+    /// is looked up again, and a name another object now holds is removed from this object. Because both sides write
+    /// before they look, at least one of two claimants sees the other.
+    /// </remarks>
+    private async Task WithdrawNamesAsync(
+        GatewayNamespace ns, NamespaceKeys nsKeys, ManagedObject before, ManagedObject updated, ETag tag, IReadOnlyCollection<string> names, CancellationToken ct)
+    {
+        MetaKey key = ObjectKey(ns, before.Uid);
+        DateTimeOffset now = time.GetUtcNow();
+        ManagedObject restored = before with { Revision = updated.Revision + 1, LastChange = now };
+        if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, restored), tag, ct).ConfigureAwait(false) is not null)
+        {
+            logger.LogObjectNamesWithdrawn(before.Uid, ns.Id.Value, names.Count, "restored");
+            List<string> taken = [];
+            foreach (string name in before.Names.Where(n => !updated.Names.Contains(n, StringComparer.Ordinal)))
+            {
+                if (await FindOtherHolderAsync(ns, nsKeys, MetadataLayout.NameHash(nsKeys, name), name, before.Uid, 1, now, ct).ConfigureAwait(false) is { } other)
+                {
+                    logger.LogObjectRestoredNameTaken(before.Uid, ns.Id.Value, other.Holder.Uid, other.Generation);
+                    taken.Add(name);
+                }
+            }
+
+            if (taken.Count > 0)
+            {
+                await RemoveNamesAsync(ns, nsKeys, before.Uid, taken, ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        await RemoveNamesAsync(ns, nsKeys, before.Uid, names, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Removes names from an object's document, retrying while the document changes concurrently.</summary>
+    private async Task RemoveNamesAsync(GatewayNamespace ns, NamespaceKeys nsKeys, string uid, IReadOnlyCollection<string> names, CancellationToken ct)
+    {
+        MetaKey key = ObjectKey(ns, uid);
+
+        // More attempts than for an ordinary change: a name left behind here could be held by two objects.
+        for (int attempt = 0; attempt < MaxCasAttempts * 8; attempt++)
+        {
+            (ManagedObject? current, ETag currentTag) = await ReadObjectAsync(ns, nsKeys, uid, ct).ConfigureAwait(false);
+            if (current is not { Status: ObjectStatus.Committed })
+            {
+                return;
+            }
+
+            List<string> keep = [];
+            List<int> generations = [];
+            for (int i = 0; i < current.Names.Count; i++)
+            {
+                if (!names.Contains(current.Names[i], StringComparer.Ordinal))
+                {
+                    keep.Add(current.Names[i]);
+                    generations.Add(i < current.NameGenerations.Count ? current.NameGenerations[i] : 0);
+                }
+            }
+
+            if (keep.Count == current.Names.Count)
+            {
+                return;
+            }
+
+            ManagedObject next = current with { Revision = current.Revision + 1, LastChange = time.GetUtcNow(), Names = keep, NameGenerations = generations };
+            if (await ns.Metadata.TryReplaceAsync(key, Document(nsKeys, key, next), currentTag, ct).ConfigureAwait(false) is not null)
+            {
+                logger.LogObjectNamesWithdrawn(uid, ns.Id.Value, names.Count, "removed");
+                return;
+            }
+        }
+
+        logger.LogObjectNamesNotWithdrawn(uid, ns.Id.Value);
+    }
+
     private async Task<bool> TryAbandonAsync(
         GatewayNamespace ns, NamespaceKeys nsKeys, MetaKey key, ManagedObject obj, ETag tag, DateTimeOffset now, string reason, CancellationToken ct)
     {
+        if (obj.Status != ObjectStatus.Provisional)
+        {
+            // Only a verified Provisional document may be abandoned: abandoning purges the material.
+            logger.LogObjectIndexMismatch(obj.Uid, ns.Id.Value, nameof(ObjectStatus.Provisional), obj.Status.ToString());
+            return false;
+        }
+
         ManagedObject abandoned = obj with { Revision = obj.Revision + 1, Status = ObjectStatus.Abandoned, LastChange = now };
         try
         {
@@ -613,6 +843,39 @@ public sealed partial class ManagedObjectService : IDisposable
         {
             logger.LogObjectAbandonFailed(obj.Uid, ns.Id.Value, ex.GetType().Name);
             return false; // the reconciler retries later
+        }
+    }
+
+    // Deletes the material of an object that was just marked abandoned (it may never have been stored). The deletion
+    // keeps the backend's recovery window rather than purging: a signed Provisional document written back by someone
+    // with store-write rights (a rollback, which signatures cannot detect) must not make a committed key unrecoverable.
+    // The window is at least MinAbandonedRecoveryDays, also when the destroy policy asks for none.
+    private async Task PurgeAbandonedMaterialAsync(GatewayNamespace ns, ManagedObject obj, CancellationToken ct)
+    {
+        if (!MaterialRecordId.TryParse(obj.MaterialRecordId, out MaterialRecordId recordId))
+        {
+            return;
+        }
+
+        try
+        {
+            DeletionMode mode = DeletionMode.Window(Math.Max(ns.Options.DestroyPolicy.BackendRecoveryDays, MinAbandonedRecoveryDays));
+            await ns.Material.ScheduleDeletionAsync(new MaterialPartition(ns.Id), recordId, mode, ct).ConfigureAwait(false);
+        }
+        catch (StorageConflictException ex) when (ex.Reason == StorageConflictReason.Refused)
+        {
+            // The record still exists: the backend refused to delete it (for example, it is protected or replicated).
+            logger.LogObjectAbandonedMaterialRefused(recordId.Value, obj.Uid, ns.Id.Value, ex.Message);
+        }
+        catch (StorageConflictException)
+        {
+            // The material was never stored or is already gone.
+            logger.LogObjectMaterialAlreadyGone(recordId.Value, obj.Uid);
+        }
+        catch (StorageUnavailableException ex)
+        {
+            // Left for an operator: the object is abandoned, so the record is unreachable through the gateway.
+            logger.LogObjectAbandonedMaterialNotPurged(recordId.Value, obj.Uid, ns.Id.Value, ex.GetType().Name);
         }
     }
 

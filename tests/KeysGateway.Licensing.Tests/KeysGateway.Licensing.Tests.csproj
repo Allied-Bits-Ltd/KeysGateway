@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\KeysGateway.Licensing\KeysGateway.Licensing.csproj" />
+    <ProjectReference Include="..\KeysGateway.TestUtilities\KeysGateway.TestUtilities.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Whether the build was given an explicit release date (-p:KeysGatewayReleaseDate), which the date test cannot check against git. -->
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>KeysGatewayReleaseDate</_Parameter1>
+      <_Parameter2>$(KeysGatewayReleaseDate)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

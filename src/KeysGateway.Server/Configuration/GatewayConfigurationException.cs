@@ -24,9 +24,22 @@ public sealed class GatewayConfigurationException : Exception
     /// <summary>Initializes a new instance of the <see cref="GatewayConfigurationException"/> class.</summary>
     /// <param name="errors">The problems.</param>
     public GatewayConfigurationException(IReadOnlyList<string> errors)
-        : base(ServerMessages.ConfigurationInvalid.CurrentValue + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(e => "  - " + e)))
+        : this(errors, retryable: false)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="GatewayConfigurationException"/> class.</summary>
+    /// <param name="errors">The problems.</param>
+    /// <param name="retryable">
+    /// <see langword="true"/> when every problem may be gone at a later start (a busy database, an I/O error), so
+    /// that the gateway exits with a code that the service manager restarts it on.
+    /// </param>
+    public GatewayConfigurationException(IReadOnlyList<string> errors, bool retryable)
+        : base((retryable ? ServerMessages.StartupFailedRetryable.CurrentValue : ServerMessages.ConfigurationInvalid.CurrentValue)
+            + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(e => "  - " + e)))
     {
         Errors = errors;
+        Retryable = retryable;
     }
 
     /// <summary>Initializes a new instance of the <see cref="GatewayConfigurationException"/> class.</summary>
@@ -54,4 +67,7 @@ public sealed class GatewayConfigurationException : Exception
 
     /// <summary>Gets the problems.</summary>
     public IReadOnlyList<string> Errors { get; }
+
+    /// <summary>Gets a value indicating whether a later start may succeed without a change to the configuration.</summary>
+    public bool Retryable { get; }
 }

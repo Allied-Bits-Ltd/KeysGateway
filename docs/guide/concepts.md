@@ -91,16 +91,17 @@ response, and then the connection is closed.
 
 **Vault principals.** A client sends a token in `X-Vault-Token` or `Authorization: Bearer`. Tokens are created with
 `KeysGateway.Server token create`. The configuration holds only a keyed hash of each token (`Vault:Tokens:<n>:TokenHash`).
-Each token names a namespace, its permissions, and the mounts it may use (empty means every mount of its namespace).
-A missing or unknown token gets 403 `permission denied`. A mount is either a KV mount or a Transit mount; the mount
-list of a token may name both kinds, and an empty list covers both.
+Each token names a namespace, its permissions, and the mounts it may use. A missing or unknown token gets 403
+`permission denied`. A mount is either a KV mount or a Transit mount; the mount list of a token may name both kinds.
+An empty list covers every KV mount of the namespace and no Transit mount: a token reaches a Transit mount only when its
+list names it.
 
 **Permissions.** Rules and tokens list permissions by name. The default for both is `DatabaseClient`.
 
 | Permission | KMIP operations | Vault KV operations | Vault Transit operations |
 |---|---|---|---|
 | `Read` | Get | read `data/` | none |
-| `ReadMetadata` | Get Attributes, Get Attribute List | read `metadata/<path>` | read `keys/<name>` |
+| `ReadMetadata` | Get Attributes, Get Attribute List | read `metadata/<path>` and the mount's `config` | read `keys/<name>` |
 | `Locate` | Locate | LIST `metadata/` | LIST `keys` |
 | `Create` | Register, Create | write `data/` (POST, PUT; PATCH also needs `Read`) | create `keys/<name>`; also lets `encrypt` create a missing key |
 | `ModifyAttributes` | Add, Modify, Delete and Set Attribute | write `metadata/<path>` | none |
@@ -125,9 +126,9 @@ A managed object has an identifier, a kind, a state, names, attributes and one i
   Unique Name Attribute). An object can have up to 16 names.
 - **Material never changes.** There is no operation that replaces the bytes of an existing object.
 - **Attributes.** Name, Object Group, Contact Information, Description, Comment, Application Specific Information,
-  Alternative Name, Link, Object Group Member and vendor attributes (`x-`, `y-`) can be changed. Attributes whose
-  meaning the gateway does not implement are refused, never stored silently. The `x-kg-` prefix is reserved for the
-  gateway.
+  Alternative Name, Link, Object Group Member and custom `x-` attributes can be changed. Attributes whose meaning the
+  gateway does not implement are refused, never stored silently. The `x-kg-` prefix is reserved for the gateway, and
+  `y-` attributes are reserved for servers, so clients cannot set them.
 
 ### Lifecycle states
 
@@ -171,7 +172,8 @@ next to `tde`.
 - **Versions.** Each write creates a new version. Check-and-set (`options.cas`) is exact. Concurrent writers get
   consecutive version numbers.
 - **`max_versions`.** When a secret has more versions than allowed (default 10; `Vault:Mounts:<n>:MaxVersions` or the
-  secret's own setting), the oldest versions are removed and their material is purged without a recovery window.
+  secret's own setting), the oldest versions are removed from the secret. Their material follows the namespace's
+  destroy policy, as after a destroy (kept for the grace period under `Grace`, purged at once only under `Purge`).
 - **Soft delete and undelete** hide and restore versions. **Destroy** and **delete metadata** remove material and need
   the `Destroy` permission and `AllowDestroy` on the namespace. After a metadata delete, the next write starts a new
   secret (a new generation).
@@ -211,10 +213,12 @@ key service.
   bits and return it encrypted, and for `plaintext` also in clear.
 - **The key cache.** The gateway does the encryption itself. To avoid a KMS call per request it keeps unwrapped key
   versions in process memory (`Cache:TransitKeyTtl`, `Cache:TransitKeyCapacity`; see [Caching](#caching)). A cached
-  version is used only while the freshly read key document still lists it with the same material MAC.
+  version is used only while the freshly read key document still lists it with the same material MAC. Expired versions
+  are zeroed by a sweep every quarter of the TTL, so a version stays in memory for at most 1.25 × `Cache:TransitKeyTtl`.
 - **Deleting a key** needs `Destroy`, `AllowDestroy` on the namespace and `deletion_allowed` on the key. All its versions
   are then destroyed under the namespace's destroy policy. Creating the name again starts a new, unrelated key:
-  ciphertext made by the old key can no longer be decrypted.
+  ciphertext made by the old key can no longer be decrypted. Each delete and re-create adds a generation of the key
+  document; the gateway finds the live one in a few reads, however many generations the name has.
 
 The supported endpoints are listed in [limitations.md](limitations.md#vault-api-coverage), and how Transit differs from
 Vault in [Transit: deliberate differences from Vault](limitations.md#transit-deliberate-differences-from-vault).
@@ -240,7 +244,8 @@ document bodies themselves are not encrypted: they contain names, KV paths and a
 
 **Registration is crash-safe.** Register writes a Provisional document, claims the names, stores the material, and then
 switches the document to Committed by compare-and-swap. An interrupted registration stays Provisional and invisible.
-After 15 minutes the reconciler abandons it and purges its material, and the name can be claimed again.
+After 15 minutes the reconciler abandons it and deletes its material with the backend recovery window (at least 7
+days), and the name can be claimed again.
 
 **Material store notes:**
 
@@ -264,7 +269,10 @@ Every material record is sealed like this:
    groups given at creation, and for KV versions the mount, path and version number.
 3. The plaintext is encrypted with AES-256-GCM (96-bit random nonce, 128-bit tag).
 4. The additional authenticated data is a cleartext header (format, namespace, object identifier, record identifier,
-   kind, algorithm, length) plus the identity of the wrapping key. Every byte of the stored record is authenticated.
+   kind, algorithm, length) plus the identity of the wrapping key. The header is authenticated in its canonical form:
+   the gateway re-serialises it before checking, so whitespace or unknown JSON members in a stored header are not
+   detected, but nothing they could change has a meaning. The wrapped key and the ciphertext are authenticated byte
+   for byte.
 5. The DEK is wrapped by the namespace's key protector (the KEK), bound to the namespace and object:
    - **AWS KMS:** `Encrypt` with an encryption context. Unwrap accepts only the configured key and the ARNs in
      `Backends:<n>:Protector:AllowedKeyArns`.
@@ -364,7 +372,8 @@ the entry (ciphertext cache), or until the TTL ends (plaintext cache). See [secu
 A background service runs in every gateway process, every `ReconcileInterval` (default 5 minutes), for every namespace.
 Its work is idempotent, so several instances can run it at once. It:
 
-- abandons Provisional registrations older than 15 minutes and purges their material;
+- abandons Provisional registrations older than 15 minutes and deletes their material with the backend recovery
+  window (at least 7 days);
 - tags the material of destroyed objects and destroyed KV versions that is not yet tagged, and requests backend
   deletion once the destroy policy says it is due. This also retries whatever failed at destroy time because the backend
   was unavailable.
@@ -397,8 +406,11 @@ Vault's own `sys/health`, `sys/seal-status` and `sys/leader` also answer without
 pg_tde opens a new TLS connection for each key call. To fetch a key it sends Locate, then a batch of Get and Get
 Attributes.
 
-1. **Connection.** The listener accepts the TCP connection. At most 64 TLS handshakes may be in progress, 8 per source
-   address. A connection slot (`Kmip:MaxConnections`, default 256) is taken only after the handshake.
+1. **Connection.** The listener accepts the TCP connection. At most 256 TLS handshakes may be in progress, 8 per source
+   address (an IPv6 /64 network counts as one address). A connection that does not send its whole TLS ClientHello
+   within 5 seconds is closed. A connection slot (`Kmip:MaxConnections`, default 256) is taken only after the handshake,
+   and only by a certificate that matches a client rule; any other certificate keeps its handshake slot, gets one denied
+   response and must send its request within the handshake timeout.
 2. **TLS.** TLS 1.2 or 1.3 with the modern cipher policy. The client certificate is required and must chain to a
    configured client CA, with the client-authentication EKU.
 3. **Principal.** The first matching client rule gives the namespace and permissions.
