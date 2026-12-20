@@ -272,6 +272,18 @@ writes no log events.
 | 2 | usage error: an unknown command or argument |
 | 3 | the key is refused, or the file cannot be used (unreadable, empty, too large); the reason is printed on standard error |
 
+With no key file, the command prints "No license key found. The product may be used only for evaluation or under a
+non-commercial license" on standard output and exits with 1: that is the normal state of a noncommercial or trial
+installation, not an error of the command. A refusal prints the reason, the outcome's detail code and, for a file that
+cannot be used, the exception type; the reasons are the same as in [If a key is refused](installation.md#if-a-key-is-refused), in the server's own words.
+Like the server, the command only reports: nothing is enforced.
+
+On Linux, run it as `sudo keysgateway license check`. The wrapper `keysgateway` adds `--contentRoot /etc/keysgateway`
+and runs the command as the calling user, and `/etc/keysgateway/license.key` is readable by root and the group
+`keysgateway` only, so an unprivileged user gets the reason "The license key file could not be read ..." (exit code 3,
+the outcome is "unreadable") although the key is in place. Use `sudo`, or the account of the service. In a container,
+run the command in the image with the configuration mounted ([Deployment](deployment.md#license-key)).
+
 ## config validate
 
 ```text

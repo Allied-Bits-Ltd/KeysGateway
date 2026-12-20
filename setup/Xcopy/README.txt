@@ -82,6 +82,13 @@ The user guide is in the docs folder; start with docs/README.md (Installation, C
 Troubleshooting and more). The same guide for this version is online at
 @GUIDE_URL@
 
+License key: with a purchased Internal Server or Public Server license, put the key you received from Allied Bits
+into config/license.key (next to appsettings.json; a text file, the key may be pasted as it is). The server then logs
+which license it runs under at start-up and whenever the file changes; without the file it logs that no license key was
+found. Nothing is enforced and the server always starts. Check the file with:
+  KeysGateway.Server license check --contentRoot config
+Noncommercial use and the free trial need no key.
+
 The license terms depend on how you use KeysGateway:
   LICENSE.md                             PolyForm Noncommercial License (noncommercial use) and PolyForm Free
                                          Trial License (commercial evaluation for less than 32 days)

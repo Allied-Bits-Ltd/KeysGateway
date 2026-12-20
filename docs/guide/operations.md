@@ -683,6 +683,7 @@ These settings change without a restart:
 |---|---|
 | KMIP | `CertificatePath`, `CertificateKeyPath` (the server certificate), `TrustedClientCaPaths`, `RevocationMode`, `ClientRules`, `CredentialPepperEnvironmentVariable`, `CredentialPepperFile` |
 | Vault | `CertificatePath`, `CertificateKeyPath` (when the Vault API runs on HTTPS), `Tokens` |
+| License | `KeyFile`. The license key is checked at start-up and after each reload, and when the key file changes (polled every 30 seconds); see events 7300 to 7305 |
 
 Triggers:
 

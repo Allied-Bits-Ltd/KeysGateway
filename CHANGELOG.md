@@ -10,6 +10,39 @@ has no matching heading and uses that section as the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- License keys. The Internal Server and Public Server licenses are backed by a signed license key, checked with
+  `AlliedBits.LicenseKeyLib` against the production root that is compiled in. The server only reports the license:
+  nothing is enforced, and it always starts.
+- Windows installer: a "License key" page for the Internal Server and Public Server licenses (paste the key or load it
+  from a file; keep or replace an installed key on an upgrade; a refused key says why and offers another key, another
+  license or cancel), the silent switch `/LICENSEKEYFILE=<file>`, and the key stored as `config\license.key`. A replaced
+  key, or a key left behind when you switch to the Noncommercial or Free Trial license, is renamed to `license.key.old`.
+- Linux installer: the same for `install.sh` (a menu to give a key file or paste the key, `--license-key-file <file|->`,
+  the key stored as `/etc/keysgateway/license.key`, `root:keysgateway` 0640, and `license.key.old`). The check runs
+  before the package is installed; the script installs the OpenSSL library that it needs first (`--no-deps` stops and
+  names the package instead). Both installers also check an installed key on an upgrade.
+- At start-up, and again whenever the configuration or the key file changes, the server logs which license it runs
+  under (events 7300 to 7305, Debug and Trace details 7310 to 7313, 6070 and 6071), or that there is no key: "No
+  license key found. The product may be used only for evaluation or under a non-commercial license".
+- `KeysGateway.Server license check` (on Linux `keysgateway license check`) checks the key file and shows what it
+  grants; exit codes 0 valid, 1 no key, 2 usage error, 3 refused or unreadable.
+- The setting `License:KeyFile` names the key file for deployments without the installers; the default is
+  `license.key` in the content root, next to `appsettings.json`. It can be changed while the server runs.
+- Event ID range 7300 to 7399 for the new project `KeysGateway.Licensing`.
+
+### Changed
+
+- **Breaking for builds:** self-built container images need `--build-arg RELEASE_DATE=<yyyy-MM-dd>` (the UTC date of the
+  commit), because the release date is compiled into the license check; the Docker build fails without it. Other builds
+  take the date from the HEAD commit or from `-p:KeysGatewayReleaseDate`, and fail when neither is available.
+- **Breaking for scripts:** a silent installation with the `internal` or `public` license now needs a key file
+  (`/LICENSEKEYFILE=<file>` on Windows, `--license-key-file <file>` on Linux), unless an upgrade finds an installed key
+  that covers the new build. A silent installation that does not give one, or gives a refused key, fails before it
+  changes anything. Installations with `noncommercial` or `trial` are not affected, and neither are the XCOPY package, a
+  package installed directly and the container image, which never ask for a key.
+
 ## [1.0.0] - 2026-12-13
 
 The first release.

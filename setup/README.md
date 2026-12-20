@@ -50,7 +50,7 @@ The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. A 
 artifacts/publish/<rid>/    raw publish output (self-contained, not single-file, not trimmed, no .pdb)
 artifacts/stage/<rid>/      cleaned and signed stage; every package is made from it
 artifacts/work/licensecheck/<rid>/
-                            the licence checker that the installers run before they install: KeysGateway.LicenseCheck.exe
+                            the license checker that the installers run before they install: KeysGateway.LicenseCheck.exe
                             (Windows, signed with the stage) or KeysGateway.LicenseCheck (Linux), one trimmed
                             self-contained file; not part of the stage, the XCOPY package or the server image
 artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), the installers
@@ -65,21 +65,21 @@ root), `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, the user guide in
 SDK version, bundled .NET runtime version, file count; the JSON also lists the runtime and apphost packs under
 `runtimePacks`, which the lock files do not cover: name, version, `nuget` or `sdk`, and the SHA-512 NuGet recorded). The guide's links to files outside `docs/guide` become links to the repository at the release tag
 `v<version>`, which is also where `README.txt`, the installers and the package descriptions point for the guide online.
-Key material and configuration (`*.pem`, `*.pfx`, `*.p12`, `*.key`, `*.snk`, `*.env`, `appsettings.json`), the licence
+Key material and configuration (`*.pem`, `*.pfx`, `*.p12`, `*.key`, `*.snk`, `*.env`, `appsettings.json`), the license
 key generator library (`AlliedBits.LicenseKeyLib.Generation*`, used only by the tests) and test signing material
 (`testsigner*`) must not be in a stage, a package or the Linux installer bundle; the build fails if one is. An unsigned Windows build ends with `BUILD SUCCEEDED (UNSIGNED)`.
 Symbols (`*.pdb`), documentation XML, `web.config` and every `appsettings*.json` except the example are removed.
 
-**Release date.** The licence check compares a key's limits with the release date compiled into the build. The build
+**Release date.** The license check compares a key's limits with the release date compiled into the build. The build
 takes it once, from the checkout it builds: the UTC date of the HEAD commit (`git log -1 --format=%ct`), the same rule
 that `src/KeysGateway.Licensing/ReleaseDate.targets` applies to a plain `dotnet build`. It passes it as
-`-p:KeysGatewayReleaseDate=<yyyy-MM-dd>` to the server publish and to the licence checker publish of every target, so
+`-p:KeysGatewayReleaseDate=<yyyy-MM-dd>` to the server publish and to the license checker publish of every target, so
 that the checker that an installer runs agrees with the server it installs, and records it in the build manifest
 (`releaseDate`). Without git or a commit the build fails. The server image takes it as a build argument:
 `docker build -f src/KeysGateway.Server/Dockerfile --build-arg RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d) .`
 (the build fails without it).
 
-**Licence checker.** `KeysGateway.LicenseCheck` is published for every target into `work/licensecheck/<rid>/`: trimmed
+**License checker.** `KeysGateway.LicenseCheck` is published for every target into `work/licensecheck/<rid>/`: trimmed
 (no trim warnings, 13 to 17 MB instead of 74 MB; `PublishTrimmed` is set in its project file, because as a publish
 property it would reach `KeysGateway.Licensing` and break the locked restore of its lock file), single-file,
 self-contained, with the version and release date of the build. A trim warning fails the build. With `-SkipPublish`
@@ -109,7 +109,7 @@ recorded one (`Inno Setup CodeFile: LicenseType` in its uninstall entry). Giving
 signs `setup.exe` and the uninstaller through `setup/sign.ps1 -Require` (Sign Tool `kgsign`, defined on the ISCC command
 line); an unsigned stage gives an unsigned installer. The `AppId` in the script never changes (upgrade detection).
 
-**Licence key.** For Internal Server and Public Server, a "License key" page follows the license page: a memo without
+**License key.** For Internal Server and Public Server, a "License key" page follows the license page: a memo without
 word wrap for the pasted key (grouped, wrapped and single-line keys all work) and a "Load from file..." button (at most
 64 KiB; UTF-8, ANSI and UTF-16 files). Next writes the text to `{tmp}\license-input.key` (Setup's own temporary
 folder) and checks it with `KeysGateway.LicenseCheck.exe --key-file <file> --type internal|public`: the checker of
@@ -159,7 +159,7 @@ and cannot open the evaluation data. `kg-setup.ps1 -Action Remove` logs this (ne
 
 Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /LICENSE=<type> /DIR=<folder> /DATADIR=<folder>
 /CONFIG=<appsettings.json> /PEPPERFILE=<file> /LICENSEKEYFILE=<file> /NOFIREWALL /FIREWALLPUBLIC /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
-configuration folder only when it has no `appsettings.json` or `token-pepper` yet. `/LICENSEKEYFILE` gives the licence
+configuration folder only when it has no `appsettings.json` or `token-pepper` yet. `/LICENSEKEYFILE` gives the license
 key for `/LICENSE=internal` or `public`; it is copied to `{tmp}`, checked in `PrepareToInstall` before anything changes,
 and stored as `config\license.key`. A silent installation with one of these types fails (exit code 7, the reason in the
 log) without the switch, with a missing file or with a refused key; a silent upgrade without it keeps the installed key
@@ -281,7 +281,7 @@ a configuration that root writes with `config init` into `/etc/keysgateway` (`--
 
 `keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz` holds `install.sh`, `uninstall.sh`, `lib/messages.sh`,
 `lib/log.sh`, `messages/<lang>.msg`, `licenses/<type>.txt`, the `.deb` and the `.rpm` of the architecture (with their
-`.asc` signatures when signed), `bin/keysgateway-license-check` (the licence checker `KeysGateway.LicenseCheck` of the
+`.asc` signatures when signed), `bin/keysgateway-license-check` (the license checker `KeysGateway.LicenseCheck` of the
 same build, 0755; `make-packages-linux.ps1 -LicenseChecks`, written by `New-KgInstallerBundle` in `PayloadCheck.psm1`)
 and `SHA256SUMS` over the two packages and the checker. The bundle's own `SHA256SUMS` only protects the packages and
 the checker against a damaged download of the bundle, not the scripts: first check the tarball against the release `SHA256SUMS`
@@ -447,7 +447,7 @@ missing file is an error, while a missing default means no signing command) and 
 file with the file path as its only argument; its output is discarded and only its exit code counts. Each file gets
 five attempts and counts as signed only when the signature is valid, the signer has `O=Allied Bits Ltd.` and there is
 a timestamp. The script never handles passwords. `KeysGateway*.dll` and `KeysGateway.Server.exe` in the Windows
-stages are signed, and the Windows licence checker (`KeysGateway.LicenseCheck.exe`, which runs from Setup's temporary
+stages are signed, and the Windows license checker (`KeysGateway.LicenseCheck.exe`, which runs from Setup's temporary
 folder) in the same call. Without a signing command signing is skipped with a message (an error with `-Require`).
 The command runs in its own folder with `NoDefaultCurrentDirectoryInExePath=1`, so that `cmd.exe` does not look for
 the programs it calls (`signtool`) in the current folder first; the Linux signing command runs the same way.
@@ -585,7 +585,7 @@ uninstalls the real service for the host architecture; it refuses to run when Ke
 removes everything it created at the end. `-ArtifactsDir` may also name a folder that holds only `packages/`, such as
 a signed release built on another computer: the build manifest and `KeysGateway.Server.exe` then come from the
 XCOPY package (`keysgateway-<version>-<rid>.zip`) of the same build.
-The licence key refusals (no `/LICENSEKEYFILE`, a missing file, a corrupted key, an installed key that does not
+The license key refusals (no `/LICENSEKEYFILE`, a missing file, a corrupted key, an installed key that does not
 cover the build) run always; a valid key needs a key signed by the production signer, given with `-LicenseKeyFile`,
 and is skipped (reported) without it.
 
@@ -668,7 +668,7 @@ packages laid out like `pack.sh`'s must pass, and each change a builder could ma
 mode, owner (in a `.deb`, the numeric owner and the owner names must both be root, in the data and in the control archive), set-user-ID bit or link, a changed maintainer script or scriptlet, a duplicate, missing, extra or reordered `.deb` member, an extra rpm script
 or program (`%pretrans`, `%posttrans`), another rpm header tag, a header tag that appears twice, scriptlet flags, an
 rpm header that does not describe its payload, a denied file such as `testsigner.pfx` even when the stage holds it too) must be refused; the installer
-bundle (`New-KgInstallerBundle`) holds the licence checker as `bin/keysgateway-license-check` (0755, listed in its
+bundle (`New-KgInstallerBundle`) holds the license checker as `bin/keysgateway-license-check` (0755, listed in its
 `SHA256SUMS`) and no denied file, and a checker that is missing or not a Linux (ELF) executable, or a denied file, fails
 it; a bsdtar without xz support is refused with a
 message that says what is missing; and `KEYSGATEWAY_BSDTAR` is used when set (a missing file, a name without a path
@@ -681,7 +681,7 @@ pwsh setup/test/xcopy-test.ps1 [-DockerContext <name>] [-SkipUpgrade] [-SkipImag
 Run the build first. The test checks package names, `SHA256SUMS`, excluded files, tar modes and the manifest version
 for all four packages, then runs the package of the host runtime identifier (configuration with `config init`,
 `/health/live`, a token and the Vault API, stop, upgrade over the first extraction with a second build made with
-`-VersionOverride`). It also checks that every manifest has a release date and that no package holds the licence
+`-VersionOverride`). It also checks that every manifest has a release date and that no package holds the license
 checker. With `-DockerContext` it also runs the Linux package in an `ubuntu:24.04` container on that context and probes
 the health endpoint from inside the container, and (unless `-SkipImage`) builds the server image there with
 `--build-arg RELEASE_DATE`, runs `admin help` in it, and checks that a build without `RELEASE_DATE` fails.

@@ -45,6 +45,56 @@ The OpenPGP signatures are made with the KeysGateway release signing key, finger
 [Verifying a download](security.md#verifying-a-download) shows how to check the keys, `SHA256SUMS.asc`, the checksums
 and the packages.
 
+## License keys
+
+The Internal Server and Public Server licenses (see [The license](#the-license)) are backed by a signed **license key**
+that you receive from Allied Bits: a text of about 1,200 characters or more, which you can paste as it is (on one line,
+in groups, or wrapped over several lines; case, spaces, hyphens and line breaks do not matter) or save in a file.
+The Noncommercial and Free Trial licenses need no key.
+
+**KeysGateway only reports the license; it enforces nothing.** The Windows installer and `install.sh` refuse to install
+under Internal Server or Public Server without a valid key that covers the build, so that the installation record is
+correct. The server then logs at start-up, and again whenever the configuration or the key file changes, which license
+it runs under ([events 7300 to 7305](operations.md#logs-and-event-ids)). It never refuses to start, refuses a request,
+counts seats or limits a function because of its license, and it does not contact Allied Bits.
+
+| Where the key is | How it gets there |
+|---|---|
+| Windows installer | `config\license.key` in the configuration folder (`C:\ProgramData\KeysGateway\config`); entered on a page of the wizard or with `/LICENSEKEYFILE=` |
+| `install.sh` | `/etc/keysgateway/license.key` (`root:keysgateway`, mode 0640); entered at a prompt or with `--license-key-file` |
+| XCOPY package, a package installed directly, a container, a manual installation | a file `license.key` that you place next to `appsettings.json` (the content root), or at the path of [`License:KeyFile`](configuration.md#license) ([Deployment](deployment.md#license-key)) |
+
+The installers manage only `license.key` in the configuration folder and ignore `License:KeyFile`.
+
+Without a key file the server logs this information event: "No license key found. The product may be used only for
+evaluation or under a non-commercial license". That is expected for a noncommercial or trial installation. Check a key
+at any time with [`license check`](cli.md#license-check) (on Linux: `sudo keysgateway license check`).
+
+### If a key is refused
+
+Both installers check the key before they change anything, and say why a key is refused. Nothing is installed, and no
+key is stored, until a valid key is given.
+
+| Reason shown | Meaning | What to do |
+|---|---|---|
+| The file cannot be read; no license key was entered; the input is too large | the file is missing, not readable by the installer, empty, or larger than a key can be (32,768 characters, white space included) | give the key file itself, or paste only the key |
+| The key is damaged or incomplete | it was not copied completely or correctly | copy the key again from the original, without any surrounding text |
+| This version does not support this kind of key | the key uses a format that this build cannot read | use a KeysGateway release that matches the key, or ask Allied Bits |
+| The key is not genuine | its digital signature is invalid, or it was not issued by Allied Bits | use the key as you received it |
+| The key was withdrawn | the key, or the certificate that signed it, was withdrawn | contact Allied Bits |
+| The key is for another product | it was issued for a product other than KeysGateway | use the key for KeysGateway |
+| The license type is unknown | the key is for a license type that KeysGateway does not have | contact Allied Bits |
+| The key is for another license type | the key is for the Internal Server license and you chose Public Server, or the other way round | choose the license that the key is for |
+| The key expired on a date | its term has ended | renew the license |
+| The key does not cover this version | the key is for later major versions only, covers major versions up to a limit that this build is above, or covers updates only until a date before this build was released; the message names the restriction with the values of the key and of this build | install a build that the key covers, or get a key that covers this one |
+
+The server's log and `license check` give the same reasons in slightly different words, and name the outcome (`corrupted`,
+`unsupported`, `not-genuine`, `withdrawn`, `other-product`, `unknown-type`, `type-mismatch`, `expired`,
+`version-not-covered`; for the file itself `unreadable`, `empty`, `too-large`).
+
+A key that is valid but has a grace period, an evaluation flag or a clock problem is accepted; the installer shows the
+details (licensee, type, seats, versions, term) before it installs.
+
 ## XCOPY package
 
 The package is one folder, `keysgateway-<version>-<rid>/`. Nothing is registered anywhere: copy the folder where you
@@ -57,6 +107,7 @@ want it, and delete it to remove the application.
 | `run.cmd` (Windows) or `run.sh` (Linux) | starts the server with `--contentRoot <package folder>/config`, from any directory; the server's exit code is passed through |
 | `data/`, `logs/` | empty folders. The server does not create the data folder; it creates a missing log folder ([`Logging:File`](configuration.md#loggingfile)) |
 | `docs/` | this user guide, for the version of the package (start with `docs/README.md`) |
+| `config/license.key` (you add it) | the license key of an Internal Server or Public Server license; the package has none, and nothing asks for it (see [License keys](#license-keys)) |
 | `README.txt`, `build-manifest.json`, `THIRD-PARTY-NOTICES.md` | the short instructions with a link to the guide online, the build identity and the third-party notices |
 | `LICENSE.md`, `LICENSE-Commercial-Internal-Server.md`, `LICENSE-Commercial-Public-Server.md` | the license terms: the PolyForm Noncommercial and Free Trial licenses, and the commercial Internal Server and Public Server licenses (see [The license](#the-license)) |
 
@@ -180,6 +231,35 @@ installed to the program folder (`LICENSE.md` holds the two PolyForm licenses, `
 and `LICENSE-Commercial-Public-Server.md` the commercial ones). Choosing the license that applies to you is your
 responsibility.
 
+### The license key
+
+With Internal Server or Public Server, a **License key** page follows the license text. Paste the key into the box as
+you received it, or choose "Load from file..." (a file of up to 64 KiB; UTF-8, UTF-16 or ANSI text). **Next** checks the
+key with the checker of this build before anything is copied: a valid key is accepted, and its details (licensee, type,
+seats, versions, term; an evaluation license and a clock that is behind are noted) appear on the last page before
+installation. A refused key shows the reason ([If a key is refused](#if-a-key-is-refused)) with three choices:
+
+| Choice | Effect |
+|---|---|
+| Enter another key | stay on the page |
+| Choose another license | back to the license choice, for example when the key is for the other license type |
+| Cancel installation | leave setup (it asks to confirm) |
+
+The key is stored as `C:\ProgramData\KeysGateway\config\license.key`, readable by the same accounts as the rest of the
+configuration (SYSTEM, Administrators and the service). The text of the key is passed to the checker only through a
+file in setup's private temporary folder, never on a command line, and it is not written to `setup.log`; the log
+records the outcome and the licensee.
+
+**Upgrade and repair.** When a valid key of the chosen license type is installed, the page offers "Keep the installed
+key" (the default) or "Enter a new key". An installed key that does not cover the new build (for example, it covers
+major versions up to 1 and the build is version 2) must be replaced: setup says so and asks for a new key.
+
+**Switching the license.** A key that you replace is renamed to `license.key.old` (an older `license.key.old` is
+replaced). To move from Internal Server to Public Server, or back, choose the new license and enter the key for it;
+the key of the other type is refused as a key for another license type. If you choose Noncommercial or Free Trial while
+`license.key` exists, setup asks whether to rename it to `license.key.old` (No returns to the license choice), and
+the server then runs without a key.
+
 ### The pages
 
 On a first installation, the installer asks, after the usual folder page:
@@ -231,7 +311,8 @@ The token pepper is never given this way: it is a file.
 
 ```text
 KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=de /LOG=C:\Temp\setup-inno.log ^
-  /LICENSE=internal /DIR="D:\Apps\KeysGateway" /DATADIR="D:\KeysGatewayData" /CONFIG=C:\Temp\appsettings.json /PEPPERFILE=C:\Temp\token-pepper
+  /LICENSE=internal /LICENSEKEYFILE=C:\Temp\license.key /DIR="D:\Apps\KeysGateway" /DATADIR="D:\KeysGatewayData" ^
+  /CONFIG=C:\Temp\appsettings.json /PEPPERFILE=C:\Temp\token-pepper
 ```
 
 | Switch | Meaning |
@@ -240,6 +321,7 @@ KeysGateway-<version>-<rid>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /
 | `/LANG=<code>` | the language of the installer (`en` or `de`); see [Localization](localization.md#installer-translations) |
 | `/LOG=<file>` | Inno Setup's own log |
 | `/LICENSE=<type>` | the license that applies to your use: `noncommercial`, `trial`, `internal` or `public` (the choices of [The license](#the-license)). A silent installation needs it, and giving it means that you accept the terms of that license. An upgrade without it keeps the type of the installed version |
+| `/LICENSEKEYFILE=<file>` | the file with the license key, for `/LICENSE=internal` or `public`. It is checked before anything changes and stored as `config\license.key`. A silent installation of one of these licenses fails (exit code 7, the reason in the Inno Setup log) without it, with a missing file or with a refused key. A silent upgrade without it keeps the installed key, and fails in the same way when none is installed or it does not cover the new build. With `noncommercial` or `trial` the switch is not used |
 | `/DIR=<folder>` | the program folder. On a first installation it must not exist, be empty, or hold an earlier installation (`KeysGateway.Server.exe`); see [Folder safety](#folder-safety) |
 | `/DATADIR=<folder>` | the data folder (default `C:\ProgramData\KeysGateway\data`) |
 | `/CONFIG=<file>` | an `appsettings.json` to install |
@@ -261,7 +343,7 @@ secrets off the command line: never put a pepper or key value in a switch.
 | Code | Meaning |
 |---|---|
 | 0 | success (with `/NOSTART` also when the service was not started on purpose) |
-| 1 to 8 | Inno Setup's own codes (see its documentation). 7 is also used when setup refuses a folder before it copies any file (see [Folder safety](#folder-safety)) and when a silent installation has no valid `/LICENSE=` |
+| 1 to 8 | Inno Setup's own codes (see its documentation). 7 is also used when setup refuses a folder before it copies any file (see [Folder safety](#folder-safety)) and when a silent installation has no valid `/LICENSE=`, or, with `internal` or `public`, no valid license key |
 | 10 | installed, but the service was not started: no or invalid configuration, or the service did not start. See `setup.log` |
 | 11 | the files were installed, but configuring failed (service, permissions, Event Log source or firewall rule). See `setup.log`, then run setup again |
 
@@ -297,9 +379,9 @@ it copies a file:
 
 | Action | What happens |
 |---|---|
-| Upgrade (run a newer setup) | stops the service, replaces the programs, keeps the configuration, pepper, data and start type, and starts the service again only if it was running |
+| Upgrade (run a newer setup) | stops the service, replaces the programs, keeps the configuration, pepper, data and start type, and starts the service again only if it was running. With Internal Server or Public Server the installed license key is kept if it covers the new build, or replaced ([The license key](#the-license-key)) |
 | Repair (run the same setup again) | the same, and re-creates a service that was deleted by hand (stopped) |
-| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent); before it deletes them, it ends any process that still runs as the service account, and if one cannot be ended it keeps them and says so in a message (a silent uninstallation writes it to the uninstall log given with `/LOG`). It never deletes the data directory. With an evaluation configuration (Development backend), the development key is deleted with the service, so a later installation cannot open the kept data; the uninstaller says so ([Evaluation mode](#evaluation-mode)) |
+| Uninstall | removes the service, the firewall rule, the Event Log source and the programs. It keeps the configuration (the license key with it) and the logs, unless you answer yes to the question (`/PURGECONFIG` when silent); before it deletes them, it ends any process that still runs as the service account, and if one cannot be ended it keeps them and says so in a message (a silent uninstallation writes it to the uninstall log given with `/LOG`). It never deletes the data directory. With an evaluation configuration (Development backend), the development key is deleted with the service, so a later installation cannot open the kept data; the uninstaller says so ([Evaluation mode](#evaluation-mode)) |
 
 An upgrade or repair **resets** the service account (`NT SERVICE\KeysGateway`), the service SID type, the failure
 actions and the folder ACLs to the values above. Changes an administrator made to those are lost; the configuration is
@@ -351,19 +433,20 @@ sudo ./install.sh
 ```
 
 ```text
-./install.sh [--silent] [--license <type>] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+./install.sh [--silent] [--license <type>] [--license-key-file <file|->] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--silent` | ask no questions (needs `--license`) |
 | `--license <type>` | the license that applies to your use: `noncommercial`, `trial`, `internal` or `public`. Without it the script asks, shows the text of the license (`licenses/<type>.txt` in the bundle) and asks you to accept it. With it, no question is asked, and giving it means that you accept the terms of that license. `--silent` and `--upgrade` need it. The choices are those of [The license](#the-license) |
+| `--license-key-file <file>` | the file with the license key (`-` reads the key from standard input), for `--license internal` or `public`. It is checked before the package is installed and stored as `/etc/keysgateway/license.key`. A first `--silent` installation needs it (exit code 2 without it); a refused key or a missing file stops the script (exit code 1) with nothing changed. With `--silent` or `--upgrade` and no `--license-key-file`, the installed key is used, and must cover the new build. Ignored with `noncommercial` or `trial` |
 | `--lang <ll[_CC]>` | the language of the messages (default: `LC_ALL`, `LC_MESSAGES` or `LANG`; a missing translation is shown in English) |
 | `--data-dir <dir>` | the data directory (first installation only) |
 | `--config <file>` | an `appsettings.json` to install instead of asking questions (first installation only) |
 | `--pepper-file <file>` | a token pepper file to copy (root 0600) instead of creating one |
 | `--no-start` | enable the service but do not start it |
-| `--no-deps` | do not let the package manager fetch dependencies; a missing one is named |
+| `--no-deps` | do not let the package manager fetch dependencies; a missing one is named. The license check needs OpenSSL (see [The license key](#the-license-key-on-linux)): with `--no-deps` and no OpenSSL library installed, the script stops and names the package to install |
 | `--upgrade` | refuse to run when KeysGateway is not installed; never ask questions (needs `--license`) |
 
 The script needs bash 4 or later, root, apt with dpkg (Debian, Ubuntu) or dnf or yum with rpm (RHEL and derivatives). It checks the package
@@ -376,9 +459,35 @@ against `SHA256SUMS`, installs it with the package manager, and then:
   and the key of the authority is not kept), writes the configuration with `config init`,
   creates the pepper (or copies yours), validates the configuration, and enables and starts the service. With
   `--silent` and no `--config` it installs the package and the pepper and leaves the service stopped (exit code 10).
-- **Upgrade or reinstallation** (the configuration exists): it keeps the configuration, pepper and data. `--config` and
+- **Upgrade or reinstallation** (the configuration exists): it keeps the configuration, pepper, data and, when it covers the new build, the license key. `--config` and
   `--data-dir` are ignored with a message. The service keeps its state: it is restarted only if it was running, so a
   stopped or disabled service stays so. An older version than the installed one is refused.
+
+#### The license key on Linux
+
+With `internal` or `public`, the script asks for the key before it installs the package (without `--license-key-file`,
+and on a terminal):
+
+- If an installed `/etc/keysgateway/license.key` covers this build, it offers to keep it (the default is yes).
+- Otherwise it shows a menu: 1) the path of a key file, 2) paste the key (finish with an empty line or Ctrl-D), 3) back
+  to the license choice, 4) cancel.
+
+A refused key prints the reason ([If a key is refused](#if-a-key-is-refused)) and offers: enter another key, back to the
+license choice, or cancel (exit code 1, nothing changed). The input goes only to a file in a private temporary
+directory that is deleted when the script ends, never to a command line or to `/var/log/keysgateway-install.log`,
+which records the outcome and the licensee.
+
+The checker is a small program of the bundle (`bin/keysgateway-license-check`, covered by `SHA256SUMS`). It needs the
+OpenSSL library, which the package depends on but which may not be installed yet; before the first check the script
+installs the missing libraries with the package manager (with `--no-deps` it stops and names the package instead). A
+checker that cannot run at all is reported as such, not as a refused key.
+
+After the package is installed, the key is stored as `/etc/keysgateway/license.key` (`root:keysgateway`, mode 0640; a
+link or other non-regular file at that name is refused before anything is installed). A key that you replace is
+renamed to `license.key.old` (an older one is replaced). If you choose Noncommercial or Free Trial while a key is
+installed, the script asks whether to rename it to `license.key.old` (no returns to the license choice); `--silent` and
+`--upgrade` rename it without asking and log it. The running service notices the new file and checks it again; there is
+no need to restart it.
 
 A data directory other than `/var/lib/keysgateway` must be an absolute path outside the system directories, `/home`,
 `/root` and `/tmp`. Every existing parent must belong to root and be writable by no one else, and an existing directory
@@ -396,8 +505,8 @@ the installation).
 | Exit code | Meaning |
 |---|---|
 | 0 | installed, and the service started (or kept its state on an upgrade, or `--no-start`) |
-| 1 | failure: not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, ... |
-| 2 | usage error (also: questions without a terminal and without `--silent`, and `--silent` or `--upgrade` without `--license`) |
+| 1 | failure: not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, a refused or missing license key, ... |
+| 2 | usage error (also: questions without a terminal and without `--silent`, `--silent` or `--upgrade` without `--license`, and `--silent` with `internal` or `public` and no key to use) |
 | 10 | installed, but the service was not started: no or invalid configuration, or the service did not start or stopped again |
 
 Commands and outcomes (never secret values) are appended to `/var/log/keysgateway-install.log` (root 0600). Problems of
@@ -416,7 +525,8 @@ A pepper written by `pepper create` stays root 0600: systemd reads it for the se
 
 ### Installing the package without install.sh
 
-The recommended way is `install.sh`. When you install the package directly (`apt install ./keysgateway_*.deb`,
+The recommended way is `install.sh`. A package installed directly never asks for a license key and never checks one: for
+an Internal Server or Public Server license, put the key in place yourself (see below). When you install the package directly (`apt install ./keysgateway_*.deb`,
 `dnf install ./keysgateway-*.rpm`), the service is enabled but not started, and the package prints these steps:
 
 ```sh
@@ -424,6 +534,13 @@ sudo keysgateway pepper create --out /etc/keysgateway/secrets/token-pepper
 sudo keysgateway config init --out /etc/keysgateway/appsettings.json ...   # options: keysgateway config help
 sudo keysgateway config validate
 sudo systemctl start keysgateway
+```
+
+For a purchased license, also place the key before you start the service, readable by the service group:
+
+```sh
+sudo install -o root -g keysgateway -m 0640 <path-to-key-file> /etc/keysgateway/license.key
+sudo keysgateway license check
 ```
 
 The packages do not check the systemd version (`install.sh` does). With the Development backend, give the service its
@@ -442,7 +559,7 @@ sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
 
 It stops and disables the service and removes the package. It keeps `/etc/keysgateway` (so a reinstallation finds its
 configuration), `/var/lib/keysgateway` and the system user. With `--purge-config` it also deletes `/etc/keysgateway`
-(configuration, certificates, token pepper) and the two drop-ins that `install.sh` wrote. **It never deletes the data
+(configuration, certificates, token pepper, license key) and the two drop-ins that `install.sh` wrote. **It never deletes the data
 directory**: the script prints where it is. Without `--silent` it asks first, and when you did not give `--purge-config` it also asks whether to delete the
 configuration. You can also remove the package directly
 (`apt remove`, `dnf remove`); the effect on the configuration and data is the same.

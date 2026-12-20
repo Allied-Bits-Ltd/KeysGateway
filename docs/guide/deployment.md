@@ -17,7 +17,8 @@ The commands are described in the [Command-line reference](cli.md).
 The installers and packages are self-contained: the .NET runtime is included. The installers perform the manual steps
 below for you (users, directories and permissions, the service, the pepper file, a starter configuration), but you
 still prepare the cloud permissions and the certificates, and you add the client rules and tokens to the configuration
-afterwards. To build them yourself, see [Building the packages](building.md).
+afterwards. The installers also ask for the license key of a purchased license; in the other methods you place it
+yourself ([License key](#license-key)). To build them yourself, see [Building the packages](building.md).
 
 ## What you deploy
 
@@ -349,6 +350,59 @@ server will use. `Kmip:CredentialPepperFile` is independent of `Vault:TokenPeppe
 
 On Windows PowerShell, set the variable with `$env:KEYSGATEWAY_TOKEN_PEPPER = '<pepper>'`.
 
+## License key
+
+An Internal Server or Public Server license is backed by a license key ([License keys](installation.md#license-keys)).
+The server only reports it: at start-up, and again when the configuration or the key file changes, it logs which
+license it runs under (events 7300 to 7305), or "No license key found. The product may be used only for evaluation or
+under a non-commercial license". It never stops or limits anything. The installers ask for the key themselves; in
+every other deployment you put it in place:
+
+| Deployment | Where the key goes |
+|---|---|
+| XCOPY package | `config/license.key`, next to `appsettings.json` (the launchers use `config` as the content root). Never in the package folder itself |
+| Windows service, systemd or any manual installation | `license.key` in the content root (the folder with `appsettings.json`), or any path named by [`KeysGateway:License:KeyFile`](configuration.md#license). The service account must be able to read it |
+| Container | `license.key` in the configuration directory that you mount at `/etc/keysgateway`; or a secret mounted anywhere, with `KeysGateway__License__KeyFile` set to its path |
+| Packages installed without `install.sh` | `/etc/keysgateway/license.key`, `root:keysgateway`, mode 0640 |
+
+The file holds the key as you received it (see [Configuration](configuration.md#license) for the accepted forms). It is
+configuration with a secret in it: keep it out of images, version control and logs. Check it with
+[`license check`](cli.md#license-check); in a container, run it in the same image with the same mounts:
+
+```sh
+docker run --rm -v <config-dir>:/etc/keysgateway:ro keysgateway:1.0.0 license check
+```
+
+**Kubernetes.** Keep the key in a Secret and mount it as a file. The key never goes into an environment variable's
+value, a ConfigMap or the image; only the path is configured:
+
+```sh
+kubectl create secret generic keysgateway-license --from-file=license.key=<path-to-key-file>
+```
+
+```yaml
+# in the pod spec; the configuration is mounted at /etc/keysgateway as for any container
+securityContext:
+  runAsUser: 1654
+  fsGroup: 1654
+containers:
+  - name: keysgateway
+    image: keysgateway:1.0.0
+    env:
+      - name: KeysGateway__License__KeyFile
+        value: /run/secrets/license/license.key
+    volumeMounts:
+      - { name: license, mountPath: /run/secrets/license, readOnly: true }
+volumes:
+  - name: license
+    secret:
+      secretName: keysgateway-license
+      defaultMode: 0440
+```
+
+(Not tested on Kubernetes.) The server notices a changed secret (the file is polled every 30 seconds) and checks it
+again without a restart; the path itself is an environment variable and needs a restart to change.
+
 ## Build and publish
 
 Build from the repository root with the .NET 10 SDK:
@@ -596,7 +650,12 @@ docker build -f src/KeysGateway.Server/Dockerfile \
   --build-arg RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d) -t keysgateway:1.0.0 .
 ```
 
-**Prepare the configuration directory.** It holds `appsettings.json` and the certificates. In the configuration, use
+The release date is compiled into the server: the license check compares it with the update limit of a key. The build
+context of a container has no `.git` to read it from, so the image build requires `RELEASE_DATE` (`yyyy-MM-dd`) and
+fails without it. The command above gives the UTC date of the commit; use the date of the release for a release build.
+
+**Prepare the configuration directory.** It holds `appsettings.json`, the certificates and, for a purchased license,
+`license.key` (or mount the key as a secret, see [License key](#license-key)). In the configuration, use
 the container paths: `/etc/keysgateway/...` for certificates and `/var/lib/keysgateway/...` for databases and
 backups. The files must be readable by UID 1654; the tested setup used owner 1654, mode 0700 for the directory, 0600
 for `appsettings.json` and the private key, and 0644 for certificates.

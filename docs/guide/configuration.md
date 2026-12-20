@@ -72,6 +72,7 @@ Configuration files hold no secrets. They hold only hashes, file paths and the n
 
 | Secret | Where it comes from |
 |---|---|
+| License key | The file `license.key` in the content root, or the file named by [`License:KeyFile`](#license). The configuration holds only the path; the file holds the key and is not read by anything but the license check. |
 | Vault token pepper | The file named by `Vault:TokenPepperFile` (base64, at least 32 bytes; a UTF-8 byte order mark and trailing whitespace are ignored), or, if no file is set, the environment variable named by `Vault:TokenPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`). If both are set, the file is used and the gateway logs a start-up warning. Create it with `KeysGateway.Server pepper create` (`--out <file>` writes a new file, owner-only on Linux and Unix; on Windows it inherits the ACL of its folder, so protect the folder). Required whenever the Vault API is enabled, in both modes. |
 | KMIP credential pepper | The file named by `Kmip:CredentialPepperFile`, or, if no file is set, the environment variable named by `Kmip:CredentialPepperEnvironmentVariable` (default `KEYSGATEWAY_TOKEN_PEPPER`, the same pepper). The file wins if both are set. Required only if a client rule has a credential. |
 | Vault tokens | Only their keyed hash is configured (`Vault:Tokens:TokenHash`). `KeysGateway.Server token create` prints the token once and its hash. |
@@ -176,6 +177,7 @@ reloadable settings changes (checked every 30 seconds by last-write time), it re
 | `Kmip:ClientRules` | open KMIP connections re-match their certificate against the new rules at their next request; new connections use them at once |
 | `Vault:CertificatePath`, `Vault:CertificateKeyPath` | new TLS handshakes use the new certificate (only if the Vault API was started with `https`) |
 | `Vault:Tokens` | the next request uses the new token list |
+| `License:KeyFile` | the license key is checked again, from the new path (it is also checked when the key file itself changes) |
 
 Rules for a reload:
 
@@ -206,6 +208,7 @@ without a restart.
 | `Health` | object | | Health endpoints. See [`Health`](#health). | no |
 | `Cache` | object | | Plaintext cache. See [`Cache`](#cache). | no |
 | `Localization` | object | | The language of the messages. See [`Localization`](#localization). | no |
+| `License` | object | | Where the license key file is. See [`License`](#license). | yes |
 
 Time spans use the .NET format `[d.]hh:mm:ss`, for example `00:00:30` for 30 seconds.
 
@@ -741,6 +744,33 @@ or one without a translation, is logged as a warning (event 5301) and the messag
 `token`, `pepper` and `kmip-credential` commands read the same setting. See [Localization](localization.md).
 
 Reload: no.
+
+### `License`
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `KeyFile` | string | empty | The file that holds the license key. Empty means `license.key` in the content root, next to `appsettings.json`. A relative path is resolved against the content root, like other path settings; an absolute path is used as it is. |
+
+The server reads this file at start-up and checks the key (see [License keys](installation.md#license-keys)). The file
+holds the text of the key as you received it: on one line, in groups or wrapped, in UTF-8 (with or without a byte order
+mark) or UTF-16 with a byte order mark; case, spaces, hyphens and line breaks do not matter. A file of more than 32,768
+characters is refused as too large without being read in full.
+
+**The server only reports the license; it enforces nothing.** It logs at start-up, and again after every change of the
+configuration and of the key file, which license it runs under (events 7300 to 7305, see
+[Operations](operations.md#logs-and-event-ids)), or that there is no key file. A missing, unreadable or refused key
+never stops the server, refuses a request or limits a function, and the server counts no seats.
+
+The setting is for deployments without the installers: a container with a secret mounted outside the configuration
+directory, Kubernetes, an XCOPY folder. The Windows installer and `install.sh` manage `license.key` in the
+configuration folder and ignore this setting, so an installed service keeps its key under that name. The key text is
+never a setting: put it in the file, not in the configuration, an environment variable or the command line. Restrict
+who can read the file (the `license.key` that `install.sh` makes is `root:keysgateway`, mode 0640).
+
+Check the file without starting the server: [`license check`](cli.md#license-check).
+
+Reload: yes. After a change of the configuration the key is checked again, with the new path; a change of the key file
+itself is noticed within 30 seconds.
 
 ### `Logging`
 

@@ -16,7 +16,7 @@ binaries and makes the packages:
 | Linux `.deb` and `.rpm`, and the installer bundle | `-Packages linux` | Docker, or SSH access to a Linux build host per architecture |
 
 Targets (runtime identifiers) are `win-x64`, `win-arm64`, `linux-x64` and `linux-arm64`. Every package is
-self-contained, not single-file and not trimmed, built with `-c Release`, and holds no `.pdb` files. The version comes
+self-contained, not single-file and not trimmed (except the license checker, see below), built with `-c Release`, and holds no `.pdb` files. The version comes
 from `<Version>` in `Directory.Build.props` only.
 
 Package restores are locked: each project has a `packages.lock.json` with the exact version and content hash of every
@@ -62,8 +62,35 @@ Outputs are in `artifacts/` (not committed):
 | `artifacts/packages/` | the packages and `SHA256SUMS`, emptied at the start of every build |
 | `artifacts/logs/` | the build logs |
 
-Key material and configuration (`*.pem`, `*.pfx`, `*.key`, `*.env`, `appsettings.json`) must not be in a stage or a
-package; the build fails if one is.
+Key material and configuration (`*.pem`, `*.pfx`, `*.p12`, `*.key`, `*.env`, `appsettings.json`), the license key
+generator library (`AlliedBits.LicenseKeyLib.Generation*`) and test signing material (`testsigner*`) must not be in a
+stage, a package or the Linux installer bundle; the build fails if one is. The server trusts only the production root
+of the license keys, which is compiled in.
+
+## Release date and the license checker
+
+**Release date.** The license check compares the limits of a key (the major versions it covers, the date up to which
+updates are included) with the release date of the build, which is compiled in. The date is the UTC date of the HEAD
+commit of the checkout that you build. `setup/build.ps1` takes it once and passes it as
+`-p:KeysGatewayReleaseDate=<yyyy-MM-dd>` to every publish, so that the server and the license checker of a build agree,
+and records it in the build manifest (`releaseDate`). The major version that the check uses is the first part of `<Version>` in `Directory.Build.props`. A plain `dotnet build` or `dotnet publish` applies the same rule
+(`src/KeysGateway.Licensing/ReleaseDate.targets`); you can give the property yourself to build from an archive without
+`.git`. When neither the property nor git is available, the build fails with an error: it never uses today's date. To
+see the date that a build of this checkout gets:
+
+```sh
+TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d
+```
+
+The container image takes the date as the build argument `RELEASE_DATE`, because its build context has no `.git`
+([Deployment](deployment.md#container-image)); the build fails without it.
+
+**The license checker.** `KeysGateway.LicenseCheck` is the small program that the installers run before they install
+anything, to check a key against the build being installed. `build.ps1` publishes it for every target (`win-x64`,
+`win-arm64`, `linux-x64`, `linux-arm64`) from the same checkout, version and release date as the server: self-contained,
+single-file and trimmed (a trim warning fails the build). It is bundled in the Windows installer and in the Linux
+installer bundle, signed with the other Windows programs in a signing build, and not part of the XCOPY packages, the
+Linux packages or the container image: the server has `license check` for that.
 
 ## Signing
 
