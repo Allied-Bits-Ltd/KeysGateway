@@ -118,8 +118,9 @@ extracted to `{tmp}` once; `cmd.exe` redirects its output to `{tmp}\license-chec
 paths only, never the key. The setup log gets the outcome and the licensee, never the key text. A valid key's details
 (licensee, type, seats, versions, term, evaluation, clock warning) appear on the Ready page; a refusal shows the reason
 with three choices: "Enter another key" (stay), "Choose another license" (back to the license type page, page by page
-through the license text) and "Cancel installation" (the wizard's usual cancel confirmation follows; Esc in that
-dialog also means cancel, so it never cancels without asking). On an upgrade with an installed `config\license.key`
+through the license text) and "Cancel installation" (the wizard's usual cancel confirmation follows), as the
+Abort/Retry/Ignore buttons of a task dialog, so that all three take translated labels (a Cancel button would keep the
+Windows text); Esc or closing the dialog stays on the page. On an upgrade with an installed `config\license.key`
 that is valid for the chosen type, the page offers "Keep the installed key" (default) or "Enter a new key"; an
 installed key that does not cover the build must be replaced. Choosing noncommercial or trial while a
 `config\license.key` exists asks whether to rename it to `license.key.old` (No stays on the license type page).

@@ -1181,7 +1181,12 @@ end;
 
 { A refused key: "Enter another key" stays on the page; "Choose another license" goes back page by page (through the
   license text) to the license type page; "Cancel installation" closes the wizard like its Cancel button, with the
-  usual confirmation (Esc or closing the dialog also answer IDCANCEL, so cancelling is never done without asking). }
+  usual confirmation.
+  MB_ABORTRETRYIGNORE, not MB_YESNOCANCEL: TaskDialogMsgBox gives custom labels only to the buttons other than Cancel
+  (a Cancel button keeps the Windows text in the language of Windows), while Abort, Retry and Ignore all take a label,
+  in this order: IDABORT = enter another key, IDRETRY = choose another license, IDIGNORE = cancel the installation.
+  Esc or closing the dialog (IDCANCEL, or anything else) counts as "Enter another key": the user stays on the page, and
+  nothing is cancelled without asking. }
 procedure HandleLicenseKeyRefusal(const Reason: String);
 var
   Labels: TArrayOfString;
@@ -1192,8 +1197,8 @@ begin
   Labels[0] := CustomMessage('WinLicenseKeyRetry');
   Labels[1] := CustomMessage('WinLicenseKeyBackToType');
   Labels[2] := CustomMessage('WinLicenseKeyCancel');
-  Choice := TaskDialogMsgBox(CustomMessage('WinLicenseKeyPageTitle'), Reason, mbError, MB_YESNOCANCEL, Labels, 0);
-  if Choice = IDNO then
+  Choice := TaskDialogMsgBox(CustomMessage('WinLicenseKeyPageTitle'), Reason, mbError, MB_ABORTRETRYIGNORE, Labels, 0);
+  if Choice = IDRETRY then
   begin
     Log('License key page: back to the license type page.');
     Guard := 0;
@@ -1203,13 +1208,16 @@ begin
       Guard := Guard + 1;
     end;
   end
-  else if Choice = IDCANCEL then
+  else if Choice = IDIGNORE then
   begin
     Log('License key page: cancel the installation.');
     WizardForm.Close;
   end
   else
+  begin
+    Log('License key page: enter another key.');
     WizardForm.ActiveControl := KeyMemo;
+  end;
 end;
 
 { Writes the memo to {tmp}\license-input.key (UTF-8) for the checker; the text is never logged. }
