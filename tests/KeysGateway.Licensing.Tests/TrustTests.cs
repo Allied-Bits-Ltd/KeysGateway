@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -31,10 +32,17 @@ public sealed class TrustTests
         Assert.Equal(1, BuildInfo.ProductId);
         Assert.Equal(1, BuildInfo.MajorVersion);
 
+        string? explicitDate = typeof(TrustTests).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "KeysGatewayReleaseDate")?.Value;
+        if (!string.IsNullOrEmpty(explicitDate))
+        {
+            Assert.Skip("The build was given KeysGatewayReleaseDate explicitly; the date is not the HEAD commit date.");
+        }
+
         string? output = RunGit();
         if (output is null)
         {
-            return; // git is absent: the date cannot be compared
+            Assert.Skip("git is absent: the release date cannot be compared with the HEAD commit date.");
         }
 
         long seconds = long.Parse(output.Trim(), CultureInfo.InvariantCulture);

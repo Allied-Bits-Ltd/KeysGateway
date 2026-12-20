@@ -46,7 +46,10 @@ RUN case "$RELEASE_DATE" in \
         [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; \
         *) echo "RELEASE_DATE must be the release date as yyyy-MM-dd (got '$RELEASE_DATE'). Build with" \
                 "--build-arg RELEASE_DATE=\$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d)" >&2; exit 1 ;; \
-    esac
+    esac \
+    && if [ "$(date -u -d "$RELEASE_DATE" +%Y-%m-%d 2> /dev/null)" != "$RELEASE_DATE" ]; then \
+        echo "RELEASE_DATE '$RELEASE_DATE' is not a valid date; give a real calendar date as yyyy-MM-dd." >&2; exit 1; \
+    fi
 COPY src/ src/
 # Analyzers already run in development and CI; skipping them here keeps the image build fast.
 RUN dotnet publish src/KeysGateway.Server/KeysGateway.Server.csproj -c Release --no-restore -o /app \

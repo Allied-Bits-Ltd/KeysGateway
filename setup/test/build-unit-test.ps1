@@ -6,7 +6,8 @@
 .DESCRIPTION
     - Get-KgReleaseDate: yyyy-MM-dd, the UTC date of the HEAD commit (also on a temporary repository whose commit time
       is late in the evening west of UTC, so that the local and the UTC date differ); outside a git checkout it fails.
-    - A release date that is not a real yyyy-MM-dd date is refused by the publish helpers before anything runs.
+    - A release date that is not a real yyyy-MM-dd date is refused by the publish helpers before anything runs, and by
+      ReleaseDate.targets (a separate message when no date is given and git cannot provide one).
     - Assert-KgStage refuses a stage that holds a licence key generator library, a certificate with its private key
       or a key file (AlliedBits.LicenseKeyLib.Generation.dll, x.pfx, x.p12, license.key, testsigner.cer), in the stage
       folder or below it; a stage without them gets past that check.
@@ -74,7 +75,40 @@ try {
         $message = Get-Failure { Invoke-KgPublishLicenseCheck -Rid 'win-x64' -Out (Join-Path $work 'never') -Version '1.0.0' -ReleaseDate $bad }
         Check "the licence checker publish refuses the release date '$bad'" ($message -match 'release date' -and -not (Test-Path -LiteralPath (Join-Path $work 'never'))) $message
     }
-    $message = Get-Failure { Invoke-KgPublishLicenseCheck -Rid 'osx-arm64' -Out (Join-Path $work 'never') -Version '1.0.0' -ReleaseDate '2026-01-01' }
+    # ReleaseDate.targets compiles only a real calendar date (a date such as 2026-13-45 would make BuildInfo throw at
+    # run time), and tells a malformed explicit date apart from a missing git. The project lives outside the checkout,
+    # so that git cannot give a date there.
+    $dotnet = Resolve-KgTool -Name 'dotnet'
+    $targetsDir = Join-Path $work 'targets'
+    New-Item -ItemType Directory -Path $targetsDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path (Get-KgRepoRoot) 'src' 'KeysGateway.Licensing' 'ReleaseDate.targets') -Destination $targetsDir
+    [System.IO.File]::WriteAllText((Join-Path $targetsDir 'probe.proj'), @'
+<Project>
+  <PropertyGroup>
+    <Version>3.4.5</Version>
+    <IntermediateOutputPath>$(MSBuildThisFileDirectory)obj/</IntermediateOutputPath>
+  </PropertyGroup>
+  <Import Project="ReleaseDate.targets" />
+</Project>
+'@)
+    function Invoke-ReleaseDateTargets([string] $ReleaseDate) {
+        $arguments = @('msbuild', (Join-Path $targetsDir 'probe.proj'), '-t:GenerateBuildInfo', '-nologo', '-v:q', '-nodeReuse:false')
+        if ($ReleaseDate) { $arguments += "-p:KeysGatewayReleaseDate=$ReleaseDate" }
+        $text = (& $dotnet @arguments 2>&1 | Out-String)
+        return [pscustomobject]@{ Code = $LASTEXITCODE; Text = $text }
+    }
+    $generated = Join-Path $targetsDir 'obj' 'BuildInfo.g.cs'
+    foreach ($bad in '2026-13-45', '2026-02-30', '2025-02-29', '0000-01-01', '2026-00-10', '2026-01-00', '26-01-01') {
+        $run = Invoke-ReleaseDateTargets $bad
+        Check "the release date targets refuse '$bad' as not a valid date" ($run.Code -ne 0 -and $run.Text -match 'is not a valid date' -and -not (Test-Path -LiteralPath $generated)) $run.Text
+    }
+    $run = Invoke-ReleaseDateTargets ''
+    Check 'without a date and without git the release date targets say that git cannot provide it' ($run.Code -ne 0 -and $run.Text -match 'git cannot provide' -and $run.Text -notmatch 'is not a valid date') $run.Text
+    $run = Invoke-ReleaseDateTargets '2024-02-29'
+    $code = if (Test-Path -LiteralPath $generated) { [System.IO.File]::ReadAllText($generated) } else { '' }
+    Check 'the release date targets compile a valid date' ($run.Code -eq 0 -and $code -match 'new global::System\.DateOnly\(2024, 2, 29\)' -and $code -match 'MajorVersion \{ get; \} = 3;') "$($run.Text) $code"
+
+    $message = Get-Failure { Invoke-KgPublishLicenseCheck -Rid 'osx-arm64'-Out (Join-Path $work 'never') -Version '1.0.0' -ReleaseDate '2026-01-01' }
     Check 'the licence checker publish refuses an unknown runtime identifier' ($message -match 'osx-arm64') $message
 
     # --- Denied files in a stage. The stage has every required file (empty), so Assert-KgStage gets to the denied
