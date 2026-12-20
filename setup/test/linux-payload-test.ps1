@@ -57,7 +57,7 @@ function Get-PackageEntries {
     foreach ($file in Get-ChildItem -LiteralPath $Stage -Recurse -File) {
         $relative = [System.IO.Path]::GetRelativePath($Stage, $file.FullName).Replace('\', '/')
         if ($relative -eq 'build-manifest.env') { continue }
-        $target = if ($relative -in 'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'appsettings.example.json') { "usr/share/doc/keysgateway/$relative" }
+        $target = if ($relative -in 'LICENSE.md', 'LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md', 'THIRD-PARTY-NOTICES.md', 'appsettings.example.json') { "usr/share/doc/keysgateway/$relative" }
         elseif ($relative.StartsWith('docs/')) { 'usr/share/doc/keysgateway/guide/' + $relative.Substring(5) }
         else { "opt/keysgateway/$relative" }
         $mode = if ($relative -in 'KeysGateway.Server', 'createdump') { 0x1ED } else { 0x1A4 }
@@ -230,6 +230,8 @@ try {
     New-File (Join-Path $stage 'build-manifest.json') "{}`n"
     New-File (Join-Path $stage 'build-manifest.env') "X=1`n"
     New-File (Join-Path $stage 'LICENSE.md') "license`n"
+    New-File (Join-Path $stage 'LICENSE-Commercial-Internal-Server.md') "internal`n"
+    New-File (Join-Path $stage 'LICENSE-Commercial-Public-Server.md') "public`n"
     New-File (Join-Path $stage 'THIRD-PARTY-NOTICES.md') "notices`n"
     New-File (Join-Path $stage 'appsettings.example.json') "{}`n"
     New-File (Join-Path $stage 'docs' 'README.md') "guide`n"
@@ -238,7 +240,9 @@ try {
     New-File (Join-Path $messages 'en.msg') "ShX=x`n"
     $expected = Get-KgExpectedPayload -Stage $stage -MessagesDir $messages
     Check 'expected payload: build-manifest.env left out, documents moved' (-not $expected.Files.ContainsKey('opt/keysgateway/build-manifest.env') -and
-        $expected.Files.ContainsKey('usr/share/doc/keysgateway/guide/installation.md') -and $expected.Files.ContainsKey('usr/share/doc/keysgateway/LICENSE.md'))
+        $expected.Files.ContainsKey('usr/share/doc/keysgateway/guide/installation.md') -and $expected.Files.ContainsKey('usr/share/doc/keysgateway/LICENSE.md') -and
+        $expected.Files.ContainsKey('usr/share/doc/keysgateway/LICENSE-Commercial-Public-Server.md') -and
+        -not $expected.Files.ContainsKey('opt/keysgateway/LICENSE-Commercial-Internal-Server.md'))
     $scripts = Get-KgSpecScriptlets
     Check 'spec scriptlets: %pre, %post, %preun and %postun are read' ($scripts['pre'] -match 'useradd' -and $scripts['post'] -match 'setup_dir' -and
         $scripts['preun'] -match 'disable' -and $scripts['postun'] -match 'try-restart' -and $scripts['post'] -notmatch '%preun')
