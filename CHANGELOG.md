@@ -8,9 +8,7 @@ format, the command line, and the KMIP and Vault behaviour clients rely on are t
 A release is made from a version heading below (`## [x.y.z] - yyyy-mm-dd`); the release workflow refuses a tag that
 has no matching heading and uses that section as the release notes.
 
-## [Unreleased]
-
-## [1.0.0] - 2026-12-13
+## [1.0.0] - 2026-12-21
 
 The first release.
 
