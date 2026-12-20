@@ -51,6 +51,8 @@ RUN case "$RELEASE_DATE" in \
         echo "RELEASE_DATE '$RELEASE_DATE' is not a valid date; give a real calendar date as yyyy-MM-dd." >&2; exit 1; \
     fi
 COPY src/ src/
+# The server project embeds the application icon.
+COPY assets/keysgateway.ico assets/
 # Analyzers already run in development and CI; skipping them here keeps the image build fast.
 RUN dotnet publish src/KeysGateway.Server/KeysGateway.Server.csproj -c Release --no-restore -o /app \
         -p:UseAppHost=false -p:RunAnalyzers=false -p:GenerateDocumentationFile=false \
