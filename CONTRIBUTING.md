@@ -19,10 +19,12 @@ not sufficient, because it grants no relicensing right.
 **How signing works:** the CLA Assistant check runs on every pull request. The first time you open one, the
 check fails and the bot comments with a link to the agreement; sign it there with your GitHub account, and the
 check passes for this and every later pull request. If you contribute on behalf of your employer, say so in the
-pull request: the maintainers arrange the Corporate CLA with your employer. Pull requests are merged only with the
-check passing.
+pull request: the maintainers arrange the Corporate CLA with your employer, and you also sign the Individual CLA
+through the check. Pull requests are merged only with the check passing.
 
-**Status:** the CLA texts are being reviewed by counsel. Until they are published, pull requests cannot be merged.
+You can read and sign the Individual CLA in advance at <https://cla.alliedbits.com/Allied-Bits-Ltd/KeysGateway>,
+on the CLA Assistant instance that Allied Bits runs for this repository. The check appears on pull requests as
+`license/cla`.
 
 ## Reporting security problems
 
