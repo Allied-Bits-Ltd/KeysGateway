@@ -321,7 +321,12 @@ public sealed class LicenseLogTests : IDisposable
         List<string> secrets = [key.Trim(), symbols, key.Trim()[..16]];
         for (int i = 0; i + 5 <= symbols.Length; i += 5)
         {
-            secrets.Add(symbols.Substring(i, 5));
+            // A group of only hex digits could occur by chance in a certificate thumbprint, logged at Trace.
+            string group = symbols.Substring(i, 5);
+            if (!group.All(char.IsAsciiHexDigitUpper))
+            {
+                secrets.Add(group);
+            }
         }
 
         // A corrupted key cannot be decoded; its text is checked all the same.
