@@ -498,7 +498,11 @@ end;
 
 { Checks a key file with KeysGateway.LicenseCheck.exe (extracted once to {tmp}) for the license type LicenseIndex. The
   command line holds paths only, never the key: cmd.exe redirects the checker's output into {tmp}\license-check.out,
-  which is read into Output (one "key=value" per line). Returns the checker's exit code, or -1 when it could not run. }
+  which is read into Output (one "key=value" per line). Returns the checker's exit code, or -1 when it could not run.
+  cmd.exe is kept (rather than Inno's ExecAndCaptureOutput) because it writes the output to files in {tmp} with the
+  quoting already tested here; its expansion is the risk: it expands %NAME% even inside quotes, and !NAME! when delayed
+  expansion is on in the registry. /V:OFF turns delayed expansion off, and a key file path or {tmp} that holds a % or
+  a ! is refused as a check that could not run (the "could not run" message), so that no path can change the command. }
 function RunLicenseCheck(const KeyFile: String; LicenseIndex: Integer; var Output: TArrayOfString): Integer;
 var
   Exe, OutFile, ErrFile, Params, Line: String;
@@ -507,6 +511,11 @@ var
 begin
   SetArrayLength(Output, 0);
   Result := -1;
+  if (Pos('%', KeyFile + ExpandConstant('{tmp}')) > 0) or (Pos('!', KeyFile + ExpandConstant('{tmp}')) > 0) then
+  begin
+    Log('The license checker was not run: the key file path ' + KeyFile + ' or the temporary folder holds a % or a ! character, which cmd.exe could expand.');
+    Exit;
+  end;
   Exe := ExpandConstant('{tmp}\KeysGateway.LicenseCheck.exe');
   if not LicenseCheckExtracted then
   begin
@@ -522,8 +531,8 @@ begin
   ErrFile := ExpandConstant('{tmp}\license-check.err');
   DeleteFile(OutFile);
   DeleteFile(ErrFile);
-  { /S: cmd.exe removes the first and the last quote and runs the rest as it is. }
-  Params := '/d /s /c "' + Q(Exe) + ' --key-file ' + Q(KeyFile) + ' --type ' + LicenseTypeId(LicenseIndex) +
+  { /S: cmd.exe removes the first and the last quote and runs the rest as it is. /V:OFF: no !NAME! expansion. }
+  Params := '/d /v:off /s /c "' + Q(Exe) + ' --key-file ' + Q(KeyFile) + ' --type ' + LicenseTypeId(LicenseIndex) +
     ' 1>' + Q(OutFile) + ' 2>' + Q(ErrFile) + '"';
   if not Exec(ExpandConstant('{sys}\cmd.exe'), Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Result) then
   begin
@@ -1027,7 +1036,8 @@ begin
 end;
 
 { Reads a key file into the memo (at most MaxKeyFileSize bytes). The text is shown as it is; the checker reads it when
-  Next is clicked. UTF-16 (Notepad's "Unicode") and a UTF-8 BOM are handled; a key is ASCII text. }
+  Next is clicked. UTF-16 LE (Notepad's "Unicode"), UTF-16 BE ("Unicode big endian") and a UTF-8 BOM are handled; a
+  key is ASCII text. }
 function LoadKeyFileIntoMemo(const FileName: String; Interactive: Boolean): Boolean;
 var
   Size, I: Integer;
@@ -1058,6 +1068,20 @@ begin
     begin
       if Ord(Raw[I + 1]) = 0 then
         Plain := Plain + Raw[I]
+      else
+        Plain := Plain + '?';
+      I := I + 2;
+    end;
+  end
+  else if (Length(Raw) >= 2) and (Ord(Raw[1]) = $FE) and (Ord(Raw[2]) = $FF) then
+  begin
+    { UTF-16 BE: the high byte comes first. }
+    Plain := '';
+    I := 3;
+    while I + 1 <= Length(Raw) do
+    begin
+      if Ord(Raw[I]) = 0 then
+        Plain := Plain + Raw[I + 1]
       else
         Plain := Plain + '?';
       I := I + 2;
