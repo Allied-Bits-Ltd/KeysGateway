@@ -366,7 +366,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "The Windows packager failed (exit code $LASTEXITCODE)." }
     }
     if ($kinds.Contains('linux')) {
-        $linuxArguments = @{ StageRoot = $stageRoot; Rids = $linuxRids; Version = $version; PackagesDir = $packagesDir; ArtifactsDir = $ArtifactsDir; LinuxBuild = $LinuxBuild }
+        $linuxChecks = [ordered]@{}
+        foreach ($rid in $linuxRids) { $linuxChecks[$rid] = $licenseChecks[$rid] }
+        $linuxArguments = @{ StageRoot = $stageRoot; Rids = $linuxRids; Version = $version; PackagesDir = $packagesDir; ArtifactsDir = $ArtifactsDir; LinuxBuild = $LinuxBuild; LicenseChecks = $linuxChecks }
         if ($hosts.Count -gt 0) { $linuxArguments['LinuxBuildHosts'] = $hosts }
         if ($DockerContext) { $linuxArguments['DockerContext'] = $DockerContext }
         if ($RequireSigning) { $linuxArguments['RequireSigning'] = $true }

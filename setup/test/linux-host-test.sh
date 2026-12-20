@@ -20,6 +20,12 @@
 # "config init" from the package (unpacked into a temporary directory): Vault API over TLS with a test CA on port
 # 18200, health on 127.0.0.1:18201, no KMIP. Test ports are used so that nothing on the default ports is disturbed.
 #
+# LICENSE KEY: LICENSE_KEY_FILE names a license key signed for this build (LICENSE_KEY_TYPE: internal, the default, or
+# public). With it the installation uses that license and key (stored as license.key, root:keysgateway 0640; the
+# service logs event 7300; an upgrade keeps it); without it the installation uses the noncommercial license and the
+# cases that need a valid key are reported as SKIPPED. The refusals (a corrupted installed key on --upgrade, renaming to
+# license.key.old) run always. The key text is checked like the other secrets (check 5).
+#
 # Prints "PASS"/"FAIL" (and "NOT VERIFIED" where the host cannot show it) per check and a summary; exits 0 when no check
 # failed.
 set -uo pipefail
@@ -41,6 +47,12 @@ readonly dropins=/etc/systemd/system/keysgateway.service.d
 readonly install_log=/var/log/keysgateway-install.log
 readonly unit=keysgateway.service
 readonly public_name=kms.us-east-1.amazonaws.com
+readonly license_key=/etc/keysgateway/license.key
+readonly license_key_old=/etc/keysgateway/license.key.old
+key_source=${LICENSE_KEY_FILE-}
+key_type=${LICENSE_KEY_TYPE:-internal}
+case "$key_type" in internal | public) ;; *) echo "LICENSE_KEY_TYPE must be internal or public" >&2; exit 2 ;; esac
+if [ -n "$key_source" ] && [ ! -f "$key_source" ]; then echo "LICENSE_KEY_FILE names $key_source, which does not exist" >&2; exit 2; fi
 
 passed=0
 failed=0
@@ -56,6 +68,8 @@ fail() {
     if [ -n "${2-}" ]; then printf '%s\n' "$2" | tail -n 40 | sed 's/^/     | /'; fi
 }
 not_verified() { unverified=$((unverified + 1)); printf 'NOT VERIFIED %s\n' "$1"; }
+skipped=0
+skip() { skipped=$((skipped + 1)); printf 'SKIPPED %s (LICENSE_KEY_FILE is not set)\n' "$1"; }
 # check <name> <command...>: passes when the command succeeds.
 check() {
     local name=$1 out
@@ -218,7 +232,7 @@ cleanup() {
     fi
 
     section "summary"
-    echo "passed: $passed, failed: $failed, not verified: $unverified"
+    echo "passed: $passed, failed: $failed, not verified: $unverified, skipped: $skipped"
     for f in "${failures[@]}"; do echo "  FAILED: $f"; done
     [ "$failed" -eq 0 ] && exit 0
     exit 1
@@ -270,6 +284,29 @@ sed '/^[[:space:]]*\/\//d' "$work/appsettings.init.json" |
 check "fixtures: test CA, server certificate, pepper, Development configuration" \
     test -s "$work/appsettings.json" -a -s "$work/ca.pem" -a -s "$fixtures/server.pem" -a -s "$work/pepper"
 
+# The license: the given key (copied into the test's own directory), else noncommercial. A text that is not a key
+# ("corrupted" for the checker) for the refusals.
+if [ -n "$key_source" ]; then
+    install -m 0600 "$key_source" "$work/license.key"
+    license_args=(--license "$key_type" --license-key-file "$work/license.key")
+    license_name=$key_type
+else
+    license_args=(--license noncommercial)
+    license_name=noncommercial
+fi
+printf 'not a licence key\nkghost corrupted licence key text\n' > "$work/corrupted.key"
+chmod 0600 "$work/corrupted.key"
+# journal_has <regex> [seconds] [since epoch]: the service's journal (since the test started, or the given time) has a
+# matching line.
+journal_has() {
+    local i
+    for ((i = 0; i < ${2:-30}; i++)); do
+        S journalctl --no-pager --since "@${3:-$start_epoch}" -o cat -u "$unit" 2> /dev/null | grep -Eq "$1" && return 0
+        sleep 1
+    done
+    return 1
+}
+
 # Process command lines are sampled during the whole run (check 5).
 (
     while :; do
@@ -283,13 +320,23 @@ sampler_pid=$!
 # ------------------------------------------------------------------------------------------------ 1. install
 
 section "1. install.sh --silent --config --pepper-file"
-run_cmd S bash "$n/install.sh" --silent --license internal --config "$work/appsettings.json" --pepper-file "$work/pepper"
+run_cmd S bash "$n/install.sh" --silent "${license_args[@]}" --config "$work/appsettings.json" --pepper-file "$work/pepper"
 expect_rc "1: install.sh installed and started the service" 0
 check "1: the unit is active" test "$(state)" = active
 check "1: the unit is enabled" test "$(systemctl is-enabled "$unit" 2> /dev/null)" = enabled
 check "1: the user guide is installed to /usr/share/doc/keysgateway/guide" test -f /usr/share/doc/keysgateway/guide/installation.md
 check "1: the license texts are installed to /usr/share/doc/keysgateway" bash -c "cd /usr/share/doc/keysgateway && test -s LICENSE.md && test -s LICENSE-Commercial-Internal-Server.md && test -s LICENSE-Commercial-Public-Server.md"
-check "1: the log of install.sh records the license type" sudo -n grep -q "License type: internal (given with --license" "$install_log"
+check "1: the log of install.sh records the license type" sudo -n grep -q "License type: $license_name (given with --license" "$install_log"
+if [ -n "$key_source" ]; then
+    check "1: the license key is stored as $license_key, root:keysgateway 0640" test "$(S stat -c '%a %U:%G' "$license_key")" = "640 root:keysgateway"
+    check "1: the stored key is the given one" test "$(sha "$license_key")" = "$(sha "$work/license.key")"
+    check "1: install.sh showed the key's details" grep -q 'The license key is valid.' <<< "$out"
+    check "1: the service accepted the key (event 7300 in the journal)" journal_has '\[7300\]|License key .* accepted: licensee'
+else
+    skip "1: the license key is stored as root:keysgateway 0640 and the service logs event 7300"
+    check "1: no license key is installed" bash -c "! sudo -n test -e $license_key"
+    check "1: the service reports that it has no license key (event 7301 in the journal)" journal_has '\[7301\]|No license key found'
+fi
 check "1: install.sh names the user guide and its online copy" grep -q '/usr/share/doc/keysgateway/guide/README.md.*https://github.com/.*/docs/guide' <<< "$out"
 show=$(systemctl show "$unit" -p Type -p User -p NoNewPrivileges -p ProtectSystem -p ProtectHome -p PrivateTmp \
     -p CapabilityBoundingSet -p RestrictAddressFamilies -p LockPersonality -p ProtectKernelTunables \
@@ -462,8 +509,16 @@ pepper_sha=$(sha "$pepper_target")
 devenv_sha=$(sha "$devenv")
 version_before=$(installed_version)
 pid_before=$(main_pid)
-run_cmd S bash "$n1/install.sh" --silent --license internal
+key_sha=
+[ -z "$key_source" ] || key_sha=$(sha "$license_key")
+run_cmd S bash "$n1/install.sh" --silent --license "$license_name"
 expect_rc "7: install.sh (N+1) upgraded" 0
+if [ -n "$key_source" ]; then
+    check "7: the installed license key was checked and kept" test "$(sha "$license_key")" = "$key_sha"
+    check "7: install.sh says the installed key is valid" grep -q 'The license key is valid.' <<< "$out"
+else
+    skip "7: an upgrade keeps the installed license key"
+fi
 check "7: the version changed ($version_before -> $(installed_version))" test "$(installed_version)" != "$version_before" -a -n "$(installed_version)"
 check "7: the configuration is unchanged" test "$(sha "$config")" = "$config_sha"
 check "7: the pepper is unchanged" test "$(sha "$pepper_target")" = "$pepper_sha"
@@ -474,6 +529,39 @@ check "7: /health/ready is 200" wait_health ready
 code=$(vault GET tde/data/kghost)
 check "7: the data is kept: the secret written before the upgrade is readable with the same token" \
     bash -c "test '$code' = 200 && grep -q kghost-secret-1 '$work/vault-body'"
+
+# ------------------------------------------------------------------------------------------------ 7b. license key
+
+section "7b. license key: a refused installed key stops --upgrade; a license without a key renames it"
+real_key_sha=
+[ -z "$key_source" ] || real_key_sha=$(sha "$license_key")
+S install -m 0640 -o root -g keysgateway "$work/corrupted.key" "$license_key"
+version_before=$(installed_version)
+pid_before=$(main_pid)
+run_cmd S bash "$n1/install.sh" --silent --upgrade --license internal
+expect_rc "7b: --upgrade with a corrupted installed key fails" 1
+check "7b: the message says that the installed key does not cover this version" grep -q 'installed license key does not cover' <<< "$out"
+check "7b: the package was not changed (same version)" test "$(installed_version)" = "$version_before"
+check "7b: the package was not reinstalled (the service was not restarted)" test "$(main_pid)" = "$pid_before"
+check "7b: the installed key is unchanged" test "$(sha "$license_key")" = "$(sha "$work/corrupted.key")"
+if [ -n "$key_source" ]; then
+    # The given key replaces the refused one; the refused one becomes license.key.old.
+    run_cmd S bash "$n1/install.sh" --silent --upgrade --license "$key_type" --license-key-file "$work/license.key"
+    expect_rc "7b: --upgrade with a valid --license-key-file replaces the refused key" 0
+    check "7b: the given key is stored" test "$(sha "$license_key")" = "$real_key_sha"
+    check "7b: the replaced key was renamed to license.key.old" test "$(sha "$license_key_old")" = "$(sha "$work/corrupted.key")"
+else
+    skip "7b: a valid --license-key-file replaces a refused installed key"
+fi
+key_before=$(sha "$license_key")
+switch_epoch=$(date +%s)
+run_cmd S bash "$n1/install.sh" --silent --license noncommercial
+expect_rc "7b: switching to the noncommercial license" 0
+check "7b: license.key is gone" bash -c "! sudo -n test -e $license_key"
+check "7b: license.key.old is the key that was installed" test "$(sha "$license_key_old")" = "$key_before"
+check "7b: install.sh logged the renaming" sudo -n grep -q "will be renamed to $license_key_old" "$install_log"
+check "7b: the service reports that it has no license key now (event 7301)" journal_has '\[7301\]|No license key found' 60 "$switch_epoch"
+check "7b: the service is active" test "$(state)" = active
 
 # ------------------------------------------------------------------------------------------------ 5. secrets
 
@@ -486,7 +574,13 @@ S journalctl --no-pager --since "@$start_epoch" -o cat > "$work/journal" 2> /dev
 S journalctl --no-pager --since "@$start_epoch" -o cat -u "$unit" -u 'keysgateway-cli-*' > "$work/journal-units" 2> /dev/null
 check "5: the journal has entries of the service" test -s "$work/journal-units"
 S cat "$install_log" > "$work/install-log"
-for pair in "pepper:$pepper" "development key:$devkey" "Vault token:$token"; do
+key_lines=
+if [ -n "$key_source" ]; then
+    # Every line of the key text with 8 or more characters (white space removed) is a pattern.
+    key_lines=$(tr -d ' \t\r' < "$work/license.key" | awk 'length($0) >= 8')
+fi
+corrupted_lines=$(grep kghost "$work/corrupted.key")
+for pair in "pepper:$pepper" "development key:$devkey" "Vault token:$token" "refused key text:$corrupted_lines"; do
     what=${pair%%:*}
     value=${pair#*:}
     if [ -z "$value" ]; then fail "5: the $what is known to the test"; continue; fi
@@ -495,15 +589,24 @@ for pair in "pepper:$pepper" "development key:$devkey" "Vault token:$token"; do
     if grep -qF -f <(printf '%s\n' "$value") "$work/cmdlines"; then fail "5: the $what was on a process command line"; else pass "5: the $what was on no process command line"; fi
     if grep -qF -f <(printf '%s\n' "$value") "$work/install-log"; then fail "5: the $what is in $install_log"; else pass "5: the $what is not in $install_log"; fi
 done
+if [ -n "$key_lines" ]; then
+    for target in journal cmdlines install-log; do
+        if grep -qF -f <(printf '%s\n' "$key_lines") "$work/$target"; then fail "5: the license key text is in $target"; else pass "5: the license key text is not in $target"; fi
+    done
+else
+    skip "5: the license key text is in no journal entry, command line or install log"
+fi
 check "5: $install_log is root 0600" test "$(S stat -c '%a %U:%G' "$install_log")" = "600 root:root"
 
 # ------------------------------------------------------------------------------------------------ 8. uninstall
 
 section "8. uninstall.sh --silent --purge-config"
+S install -m 0640 -o root -g keysgateway "$work/corrupted.key" "$license_key"
 run_cmd S bash "$n1/uninstall.sh" --silent --purge-config
 expect_rc "8: uninstall.sh" 0
 check "8: the package is removed (purged)" test -z "$(installed_version)" -a "$(package_status)" != config-files
 check "8: /etc/keysgateway is gone" bash -c "! sudo -n test -e /etc/keysgateway"
+check "8: license.key is gone with it" bash -c "! sudo -n test -e $license_key"
 check "8: the data directory is kept" S test -s "$data_dir/meta.db"
 check "8: uninstall.sh names the kept data directory" grep -q "$data_dir" <<< "$out"
 check "8: the unit file is gone" bash -c "! test -e /usr/lib/systemd/system/$unit && ! test -e /lib/systemd/system/$unit"

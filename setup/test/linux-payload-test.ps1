@@ -8,6 +8,8 @@
     unchanged packages pass and that each kind of change a builder could make is refused: a changed or added file, a
     changed mode, owner or set-user-ID bit, a link, a changed maintainer script or scriptlet, an owner other than root
     in the .deb's control archive, an extra rpm trigger script, and an rpm header that does not describe its payload.
+    The installer bundle (New-KgInstallerBundle) is checked for the licence checker (bin/keysgateway-license-check,
+    0755, in SHA256SUMS) and for denied files.
     Needs bsdtar (tar.exe on Windows, libarchive-tools elsewhere, or the one KEYSGATEWAY_BSDTAR names). The real
     packages are checked by every -Packages linux build.
 #>
@@ -16,6 +18,7 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot '..' 'Linux' 'PayloadCheck.psm1') -Force
 $packRoot = Join-Path $PSScriptRoot '..' 'Linux' 'pack'
 
@@ -371,6 +374,59 @@ try {
         }
         finally { $expected = $savedExpected }
     }
+
+    # The installer bundle (New-KgInstallerBundle): the scripts, the packages, the licence checker as
+    # bin/keysgateway-license-check (0755, in SHA256SUMS) and no denied file.
+    $bundleIn = Join-Path $work 'bundle-in'
+    New-Item -ItemType Directory -Path $bundleIn | Out-Null
+    $bundlePackages = @('keysgateway_1.2.3-1_amd64.deb', 'keysgateway-1.2.3-1.x86_64.rpm') | ForEach-Object {
+        $p = Join-Path $bundleIn $_; New-File $p "package $_`n"; $p
+    }
+    $checkerBytes = [byte[]] (@(0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0) + [System.Text.Encoding]::ASCII.GetBytes('kgtest checker'))
+    $fakeChecker = Join-Path $bundleIn 'KeysGateway.LicenseCheck'
+    [System.IO.File]::WriteAllBytes($fakeChecker, $checkerBytes)
+    $bundleOut = Join-Path $work 'bundle-out'
+    New-Item -ItemType Directory -Path $bundleOut | Out-Null
+    $bundleName = 'keysgateway-1.2.3-linux-x64-installer'
+    $archive = New-KgInstallerBundle -Name $bundleName -Packages $bundlePackages -LicenseCheck $fakeChecker -PackagesDir $bundleOut -WorkDir $work
+    $bundleEntries = @{}
+    $gzip = [System.IO.Compression.GZipStream]::new([System.IO.File]::OpenRead($archive), [System.IO.Compression.CompressionMode]::Decompress)
+    try {
+        $reader = [System.Formats.Tar.TarReader]::new($gzip)
+        while ($null -ne ($entry = $reader.GetNextEntry())) {
+            $data = $null
+            if ($entry.DataStream) { $copy = [System.IO.MemoryStream]::new(); $entry.DataStream.CopyTo($copy); $data = $copy.ToArray() }
+            $bundleEntries[$entry.Name] = [pscustomobject]@{ Mode = [int] $entry.Mode; Uid = $entry.Uid; Data = $data }
+        }
+    }
+    finally { $gzip.Dispose() }
+    $checkerEntry = $bundleEntries["$bundleName/bin/keysgateway-license-check"]
+    Check 'bundle: holds bin/keysgateway-license-check' ($null -ne $checkerEntry)
+    Check 'bundle: the checker is the given file, 0755, owner root' ($null -ne $checkerEntry -and $checkerEntry.Mode -eq 0x1ED -and $checkerEntry.Uid -eq 0 -and
+        [System.Linq.Enumerable]::SequenceEqual([byte[]] $checkerEntry.Data, $checkerBytes))
+    Check 'bundle: install.sh and uninstall.sh are 0755' ($bundleEntries["$bundleName/install.sh"].Mode -eq 0x1ED -and $bundleEntries["$bundleName/uninstall.sh"].Mode -eq 0x1ED)
+    Check 'bundle: lib/messages.sh and SHA256SUMS are 0644' ($bundleEntries["$bundleName/lib/messages.sh"].Mode -eq 0x1A4 -and $bundleEntries["$bundleName/SHA256SUMS"].Mode -eq 0x1A4)
+    Check 'bundle: holds the messages, the license texts and both packages' ($bundleEntries.ContainsKey("$bundleName/messages/en.msg") -and
+        $bundleEntries.ContainsKey("$bundleName/licenses/internal.txt") -and $bundleEntries.ContainsKey("$bundleName/keysgateway_1.2.3-1_amd64.deb") -and
+        $bundleEntries.ContainsKey("$bundleName/keysgateway-1.2.3-1.x86_64.rpm"))
+    $sumsText = [System.Text.Encoding]::UTF8.GetString($bundleEntries["$bundleName/SHA256SUMS"].Data)
+    $checkerHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($checkerBytes)).ToLowerInvariant()
+    $debHash = (Get-FileHash -LiteralPath $bundlePackages[0] -Algorithm SHA256).Hash.ToLowerInvariant()
+    Check 'bundle: SHA256SUMS lists the checker with its hash' ($sumsText -match "(?m)^$checkerHash  bin/keysgateway-license-check$") $sumsText
+    Check 'bundle: SHA256SUMS lists the packages' ($sumsText -match "(?m)^$debHash  keysgateway_1\.2\.3-1_amd64\.deb$" -and $sumsText -match 'keysgateway-1\.2\.3-1\.x86_64\.rpm') $sumsText
+    $deniedInBundle = @($bundleEntries.Keys | Where-Object { Find-KgDeniedPattern -Name (Split-Path -Leaf $_) })
+    Check 'bundle: no denied file' ($deniedInBundle.Count -eq 0) ($deniedInBundle -join ', ')
+    Check 'bundle: every entry is in the bundle folder' (@($bundleEntries.Keys | Where-Object { $_ -ne $bundleName -and -not $_.StartsWith("$bundleName/") }).Count -eq 0)
+    $windowsChecker = Join-Path $bundleIn 'KeysGateway.LicenseCheck.exe'
+    [System.IO.File]::WriteAllBytes($windowsChecker, [byte[]] @(0x4D, 0x5A, 0x90, 0))
+    $message = try { New-KgInstallerBundle -Name $bundleName -Packages $bundlePackages -LicenseCheck $windowsChecker -PackagesDir $bundleOut -WorkDir $work | Out-Null; '' } catch { $_.Exception.Message }
+    Check 'bundle: a checker that is not a Linux executable is refused' ($message -match 'not a Linux \(ELF\) executable') $message
+    $message = try { New-KgInstallerBundle -Name $bundleName -Packages $bundlePackages -LicenseCheck (Join-Path $bundleIn 'missing') -PackagesDir $bundleOut -WorkDir $work | Out-Null; '' } catch { $_.Exception.Message }
+    Check 'bundle: a missing checker is refused' ($message -match 'needs the licence checker') $message
+    $deniedPackage = Join-Path $bundleIn 'license.key'
+    New-File $deniedPackage "x`n"
+    $message = try { New-KgInstallerBundle -Name $bundleName -Packages @($bundlePackages[0], $deniedPackage) -LicenseCheck $fakeChecker -PackagesDir $bundleOut -WorkDir $work | Out-Null; '' } catch { $_.Exception.Message }
+    Check 'bundle: a denied file in the bundle fails it' ($message -match 'contains the denied file .*license\.key') $message
 
     # bsdtar without xz support (tar.exe of older Windows versions) is refused with what is missing and where to get it.
     $fakeDir = Join-Path $work 'fake-tar'

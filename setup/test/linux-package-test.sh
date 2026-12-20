@@ -42,6 +42,8 @@ fixtures=/opt/kgtest-fixtures
 log=/var/log/keysgateway-install.log
 config=/etc/keysgateway/appsettings.json
 pepper_file=/etc/keysgateway/secrets/token-pepper
+license_key=/etc/keysgateway/license.key
+license_key_old=/etc/keysgateway/license.key.old
 devenv=/etc/keysgateway/secrets/development.env
 dropins=/etc/systemd/system/keysgateway.service.d
 substitute=$dropins/zz-container-substitute.conf
@@ -155,6 +157,8 @@ echo "N+1 = $n1"
 check "the bundle has install.sh, uninstall.sh, lib/, messages/, SHA256SUMS, a .deb and a .rpm" \
     bash -c "cd '$n' && test -x install.sh && test -x uninstall.sh && test -f lib/messages.sh && test -f messages/en.msg && test -f messages/de.msg && test -f SHA256SUMS && ls *.deb *.rpm"
 check "SHA256SUMS of the bundle is correct" bash -c "cd '$n' && sha256sum -c SHA256SUMS"
+check "the bundle has the license checker bin/keysgateway-license-check (executable, in SHA256SUMS)" \
+    bash -c "cd '$n' && test -x bin/keysgateway-license-check && grep -q '  bin/keysgateway-license-check\$' SHA256SUMS"
 
 # Fixtures: a self-signed server certificate, a token pepper and a Development configuration written by the server's
 # own "config init" (from the package, unpacked into a scratch directory).
@@ -164,6 +168,14 @@ chmod 0644 "$fixtures/server.key" "$fixtures/server.pem"
 head -c 32 /dev/urandom | base64 -w 0 > "$fixtures/pepper"
 chmod 0600 "$fixtures/pepper"
 pepper=$(cat "$fixtures/pepper")
+# A text that is not a license key (the checker says "corrupted"; no valid key is needed for the refusals): several
+# lines and more than 1,200 characters, as a pasted key. key_marker shows whether the text reached a log.
+{
+    echo "not a licence key"
+    for i in $(seq 1 24); do echo "kgtest corrupted licence key line $i abcdefghijklmnopqrstuvwxyz"; done
+} > "$fixtures/corrupted.key"
+chmod 0644 "$fixtures/corrupted.key"
+key_marker="kgtest corrupted licence key line 7 "
 unpacked=$(mktemp -d)
 if [ "$kind" = deb ]; then dpkg-deb -x "$n"/*.deb "$unpacked"; else (cd "$unpacked" && rpm2cpio "$n"/*.rpm | cpio -idm --quiet); fi
 make_config() { # make_config <out> <data dir> [extra config init options]
@@ -234,6 +246,11 @@ expect_rc "an unknown license type is a usage error" 2
 expect_output "an unknown license type: the message names the value" "'bogus' of --license is not valid"
 run_script bash "$n/install.sh" --license
 expect_rc "--license without its value is a usage error" 2
+run_script bash "$n/install.sh" --license-key-file
+expect_rc "--license-key-file without its value is a usage error" 2
+expect_output "the usage error names --license-key-file" "The option --license-key-file needs a value"
+run_script bash "$n/install.sh" --help
+expect_output "--help lists --license-key-file" "--license-key-file <file|->"
 check "the bundle has the four license texts" bash -c "cd '$n/licenses' && test -s noncommercial.txt && test -s trial.txt && test -s internal.txt && test -s public.txt"
 check "licenses/internal.txt is the Internal Server license" grep -q "Internal Server License Agreement" "$n/licenses/internal.txt"
 check "licenses/public.txt is the Public Server license" grep -q "Public Server License Agreement" "$n/licenses/public.txt"
@@ -299,6 +316,59 @@ expect_rc "a package that does not match SHA256SUMS is refused" 1
 expect_output "the checksum message" "does not match SHA256SUMS"
 rm -rf "$bad"
 check "nothing was installed by the refused runs" not_installed
+
+# ------------------------------------------------------------------------------------------------ license key refusals
+
+section "license keys: a missing or refused key installs nothing"
+run_script bash "$n/install.sh" --silent --license internal
+expect_rc "--silent --license internal without a key is a usage error" 2
+expect_output "the message names --license-key-file" "needs --license-key-file"
+run_script bash "$n/install.sh" --silent --license public --license-key-file /nonexistent/license.key
+expect_rc "a missing --license-key-file" 1
+expect_output "the missing key file is named" "/nonexistent/license.key was not found"
+run_script bash "$n/install.sh" --silent --license internal --license-key-file "$fixtures/corrupted.key"
+expect_rc "a corrupted key file is refused" 1
+expect_output "the reason is shown" "damaged or incomplete"
+check "the install log records the outcome of the check" grep -q "outcome corrupted" "$log"
+run_script bash -c "bash '$n/install.sh' --silent --license public --license-key-file - < '$fixtures/corrupted.key'"
+expect_rc "a corrupted key from standard input (--license-key-file -) is refused" 1
+expect_output "the reason is shown (standard input)" "damaged or incomplete"
+run_script bash "$n/install.sh" --silent --license internal --license-key-file "$fixtures/corrupted.key" --lang de
+expect_output "the reason in German" "beschädigt oder unvollständig"
+check "nothing was installed by the refused keys" not_installed
+check "no license.key was written" test ! -e "$license_key"
+check "no temporary key directory is left" bash -c "! compgen -G '/tmp/keysgateway-key.*' > /dev/null"
+secret_absent "the refused key text" "$key_marker"
+
+section "license keys: interactive refusals (a key file, a pasted key, cancel, back to the license choice)"
+# A relative path is refused, the corrupted key file is refused, then "cancel the installation".
+answers=$(printf '%s\n' 3 y 1 relative.key 1 "$fixtures/corrupted.key" 3)
+run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh --config $fixtures/dev.json --pepper-file $fixtures/pepper" /dev/null <<< "$answers"
+expect_rc "cancelled after a refused key file" 1
+expect_output "the key menu is shown" "2) paste the key"
+expect_output "a relative path is refused" "Enter an absolute path"
+expect_output "the refused key file: the reason" "damaged or incomplete"
+expect_output "the refusal offers the license choice" "2) back to the license choice"
+expect_output "cancel says nothing was installed" "The installation was cancelled"
+check "nothing was installed by the cancelled run" not_installed
+# The menu's own "cancel".
+run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh --config $fixtures/dev.json --pepper-file $fixtures/pepper" /dev/null <<< "$(printf '%s\n' 4 y 4)"
+expect_rc "cancelled from the key menu" 1
+check "nothing was installed by the cancelled menu" not_installed
+# The corrupted key pasted (several lines, more than 1,200 characters), refused, then back to the license choice:
+# noncommercial is chosen and installed.
+answers=$({ printf '%s\n' 3 y 2; cat "$fixtures/corrupted.key"; printf '%s\n' '' 2 1 y; })
+run_script env PAGER=cat timeout 300 script -qec "bash $n/install.sh --config $fixtures/dev.json --pepper-file $fixtures/pepper" /dev/null <<< "$answers"
+expect_rc "installed with noncommercial after the refused pasted key [container substitute]" 0
+expect_output "the paste prompt is shown" "finish with an empty line or Ctrl-D"
+expect_output "the pasted key: the reason" "damaged or incomplete"
+check "the install log records the pasted length, not the text" grep -q "Question: .* -> 1545 bytes" "$log"
+check "the install log records the license chosen after going back" grep -q "License type: noncommercial (the user accepted its terms)" "$log"
+check "the service is active [container substitute]" test "$(state)" = active
+check "no license.key was written" test ! -e "$license_key"
+check "no temporary key directory is left" bash -c "! compgen -G '/tmp/keysgateway-key.*' > /dev/null"
+secret_absent "the pasted key text" "$key_marker"
+clean_slate
 
 # ------------------------------------------------------------------------------------------------ silent, no config
 
@@ -406,6 +476,30 @@ secret_absent "the development key" "$devkey"
 
 # ------------------------------------------------------------------------------------------------ upgrade, stopped
 
+section "license keys on an upgrade: an installed key that does not cover the build stops it before the package changes"
+install -m 0640 -o root -g keysgateway "$fixtures/corrupted.key" "$license_key"
+key_sha=$(sha "$license_key")
+version_n=$(installed_version)
+pid_before=$(main_pid)
+run_script bash "$n1/install.sh" --silent --upgrade --license internal
+expect_rc "--upgrade with an installed key that is refused fails" 1
+expect_output "the message says that the installed key does not cover this version" "installed license key does not cover"
+expect_output "the reason is shown" "damaged or incomplete"
+check "N is still installed (the package was not changed)" test "$(installed_version)" = "$version_n"
+check "the service was not restarted" test "$(main_pid)" = "$pid_before"
+check "the installed key is unchanged" test "$(sha "$license_key")" = "$key_sha"
+run_script bash "$n1/install.sh" --silent --upgrade --license public --license-key-file "$fixtures/corrupted.key"
+expect_rc "--upgrade with a refused --license-key-file fails" 1
+check "N is still installed after the refused key file" test "$(installed_version)" = "$version_n"
+ln -s /etc/hostname "$license_key_old"
+run_script bash "$n1/install.sh" --silent --license noncommercial
+expect_rc "a link at license.key.old is refused" 1
+expect_output "the link is named" "$license_key_old is a symbolic link"
+check "N is still installed after the refused link" test "$(installed_version)" = "$version_n"
+check "the installed key is still there" test "$(sha "$license_key")" = "$key_sha"
+rm -f "$license_key_old"
+printf 'an older key\n' > "$license_key_old"
+
 section "upgrade N -> N+1 of a stopped and disabled service"
 systemctl stop keysgateway
 systemctl disable keysgateway > /dev/null 2>&1
@@ -415,6 +509,11 @@ run_script bash "$n1/install.sh" --silent --license noncommercial --config "$fix
 expect_rc "upgraded" 0
 expect_output "--config is ignored on an upgrade" "--config is ignored"
 expect_output "the service was left stopped" "left stopped"
+expect_output "the installed key was renamed (a license without a key)" "was renamed to $license_key_old"
+check "license.key is gone" test ! -e "$license_key"
+check "license.key.old is the installed key (the older one was replaced)" test "$(sha "$license_key_old")" = "$key_sha"
+check "license.key.old keeps root:keysgateway 0640" test "$(mode_owner "$license_key_old")" = "640 root:keysgateway"
+check "the install log records the renaming" grep -q "the installed key $license_key will be renamed to $license_key_old" "$log"
 check "N+1 is installed" test "$(installed_version)" = "$v1-1"
 check "the service stayed stopped" test "$(state)" != active
 check "the service stayed disabled" test "$(enabled)" = disabled
@@ -452,6 +551,16 @@ check "the pepper is unchanged" test "$(sha "$pepper_file")" = "$pepper_sha"
 check "the data is kept" bash -c "ls /var/lib/keysgateway/*.db"
 check "the service is enabled" test "$(enabled)" = enabled
 
+section "license keys: choosing a license without a key asks before the installed key is renamed (interactive)"
+install -m 0640 -o root -g keysgateway "$fixtures/corrupted.key" "$license_key"
+# noncommercial, no (back to the license choice), trial, yes.
+run_script env PAGER=cat timeout 300 script -qec "bash $n1/install.sh" /dev/null <<< "$(printf '%s\n' 1 y n 2 y y)"
+expect_rc "reinstalled after the questions [container substitute]" 0
+expect_output "the question names license.key.old" "Rename the installed key to $license_key_old?"
+check "the license chosen after going back is recorded" grep -q "License type: trial (the user accepted its terms)" "$log"
+check "license.key was renamed to license.key.old" bash -c "test ! -e '$license_key' && test -f '$license_key_old'"
+check "the service is active [container substitute]" test "$(state)" = active
+
 section "reinstall the same version (N+1), in German"
 run_script bash "$n1/install.sh" --silent --license noncommercial --lang de
 expect_rc "reinstalled [container substitute]" 0
@@ -473,10 +582,12 @@ check "N+1 is still installed" test "$(installed_version)" = "$v1-1"
 check "the service is still active [container substitute]" test "$(state)" = active
 
 section "uninstall --purge-config"
+install -m 0640 -o root -g keysgateway "$fixtures/corrupted.key" "$license_key"
 run_script bash "$n1/uninstall.sh" --silent --purge-config
 expect_rc "uninstalled with --purge-config" 0
 check "the package is removed" not_installed
 check "/etc/keysgateway is deleted" test ! -e /etc/keysgateway
+check "license.key is deleted with it" test ! -e "$license_key"
 check "/var/lib/keysgateway is kept" bash -c "ls /var/lib/keysgateway/*.db"
 expect_output "uninstall says where the data is" "/var/lib/keysgateway"
 if [ "$kind" = deb ]; then
@@ -515,6 +626,7 @@ else
     expect_rc "rpm -e" 0
 fi
 expect_output "the removal names the custom data directory" "/srv/kgdata"
+expect_output "the removal names the license key among the kept files" "license key (license.key): /etc/keysgateway"
 check "/srv/kgdata is kept" bash -c "ls /srv/kgdata/*.db"
 check "/var/lib/keysgateway is kept" test -d /var/lib/keysgateway
 check "/etc/keysgateway is kept" test -f "$config"
@@ -614,6 +726,24 @@ expect_rc "uninstalled" 0
 clean_slate
 
 # ------------------------------------------------------------------------------------------------ dependencies
+
+section "the license check without libssl and with --no-deps: a clear message, nothing installed"
+# An ldconfig that lists no library makes libssl look missing (removing it would break the container).
+fakebin=/root/kgtest-fakebin
+install -d -m 0755 "$fakebin"
+printf '#!/bin/sh\n# TEST ONLY: an ldconfig that lists no library\nexit 0\n' > "$fakebin/ldconfig"
+chmod 0755 "$fakebin/ldconfig"
+run_script env PATH="$fakebin:$PATH" bash "$n/install.sh" --silent --license internal --license-key-file "$fixtures/corrupted.key" --no-deps
+expect_rc "the license check needs OpenSSL, which --no-deps does not install" 1
+expect_output "the message names OpenSSL and --no-deps" "needs OpenSSL, and --no-deps prevents installing it"
+if [ "$kind" = deb ]; then
+    expect_output "the message names a libssl package" "Install the package libssl"
+else
+    expect_output "the message names openssl-libs" "Install the package openssl-libs"
+fi
+check "the key was not checked (OpenSSL first)" bash -c "! grep -q 'outcome corrupted' <(tail -n 5 '$log')"
+check "nothing was installed without OpenSSL" not_installed
+rm -rf "$fakebin"
 
 section "missing libssl: a clear dependency error (--no-deps)"
 if [ "$kind" = deb ]; then

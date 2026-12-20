@@ -280,16 +280,18 @@ a configuration that root writes with `config init` into `/etc/keysgateway` (`--
 #### install.sh and uninstall.sh
 
 `keysgateway-<version>-linux-<x64|arm64>-installer.tar.gz` holds `install.sh`, `uninstall.sh`, `lib/messages.sh`,
-`lib/log.sh`, `messages/<lang>.msg`, the `.deb` and the `.rpm` of the architecture (with their `.asc` signatures
-when signed) and `SHA256SUMS` over the two packages. The bundle's own `SHA256SUMS` only protects the packages
-against a damaged download of the bundle, not the scripts: first check the tarball against the release `SHA256SUMS`
+`lib/log.sh`, `messages/<lang>.msg`, `licenses/<type>.txt`, the `.deb` and the `.rpm` of the architecture (with their
+`.asc` signatures when signed), `bin/keysgateway-license-check` (the licence checker `KeysGateway.LicenseCheck` of the
+same build, 0755; `make-packages-linux.ps1 -LicenseChecks`, written by `New-KgInstallerBundle` in `PayloadCheck.psm1`)
+and `SHA256SUMS` over the two packages and the checker. The bundle's own `SHA256SUMS` only protects the packages and
+the checker against a damaged download of the bundle, not the scripts: first check the tarball against the release `SHA256SUMS`
 (and that file against its signature `SHA256SUMS.asc` with the release key), then unpack it in a directory that only
 root can write to (for example `sudo install -d -m 0700 /root/keysgateway-installer` and `sudo tar -xzf ... -C
 /root/keysgateway-installer`), because root runs the scripts from there. Then run the scripts as root (bash 4 or
 later, systemd):
 
 ```
-sudo ./install.sh [--silent] [--license <type>] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
+sudo ./install.sh [--silent] [--license <type>] [--license-key-file <file|->] [--lang <ll[_CC]>] [--data-dir <dir>] [--config <file>] [--pepper-file <file>] [--no-start] [--no-deps] [--upgrade]
 sudo ./uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
 ```
 
@@ -302,6 +304,29 @@ one is refused, as downgrades are not supported). Before that, the script asks w
 numbered choice of the same four licenses as the Windows installer), shows the text (`licenses/<type>.txt` of the bundle,
 through `$PAGER`, `less` or `more` on a terminal) and asks for its acceptance; `--license <noncommercial|trial|internal|public>`
 chooses it without a question and counts as accepting it, and `--silent` and `--upgrade` need it (exit code 2 without it).
+
+The Internal Server and Public Server licenses need a license key, which is checked before anything is installed by
+`bin/keysgateway-license-check --key-file <file> --type internal|public` (the checker of this build, verified against
+`SHA256SUMS`; its exit code and `key=value` output are the contract of `KeysGateway.LicenseCheck`). The checker's .NET
+cryptography needs OpenSSL, which the package depends on but which is not installed yet: when `ldconfig -p` lists
+neither `libssl.so.3` nor `libssl.so.1.1`, the script installs `libssl3t64`, `libssl3` or `libssl1.1` (the first that
+`apt-cache` knows) or `openssl-libs` (dnf, yum) first; `--no-deps` stops with a message naming the package. On a
+terminal: an installed `/etc/keysgateway/license.key` that covers this build may be kept (the default); otherwise a menu
+offers the path of a key file, pasting the key (read line by line until an empty line or Ctrl-D, so wrapped and grouped
+keys of any length work), back to the license choice, or cancel. A refused key prints the translated reason and offers
+another key, back to the license choice, or cancel (exit code 1, nothing changed); a checker that cannot run (an exit
+code outside its contract) is reported as such, never as a refused key. `--license-key-file <file>` (or `-` for standard
+input) gives the key instead; `--silent` needs it for a first installation (exit code 2 without it), and a refused key
+stops the script (exit code 1). With `--silent` or `--upgrade` and no `--license-key-file`, an installed key is checked
+and must cover the new build, or the script stops (exit code 1) before the package changes. The key input goes only
+into a private `mktemp -d` directory (made under umask 077, removed when the script exits); never into a command line
+or the install log, which records the outcome, the licensee and the input's length. After the package is installed,
+the key is stored as `/etc/keysgateway/license.key` (`install -o root -g keysgateway -m 0640`; a link or a non-regular
+file at `license.key` or `license.key.old` is refused before anything is installed); a different installed key is
+renamed to `license.key.old` (an older one is replaced), the same key is kept as it is. Choosing the noncommercial or
+trial license while a key is installed asks whether to rename it to `license.key.old` (no returns to the license
+choice); `--silent` and `--upgrade` rename it and log it. The gateway notices the changed key file and checks it again.
+
 What happens next depends on `/etc/keysgateway/appsettings.json`:
 
 - It does not exist (a first installation): without `--silent` the script asks the questions of the Windows
@@ -340,7 +365,7 @@ while it was opened is refused. If the package cannot be installed, a service th
 again.
 
 `uninstall.sh` stops and disables the service and removes the package (`dpkg -r` or `rpm -e`; with `--purge-config`
-`dpkg --purge`). `--purge-config` also deletes `/etc/keysgateway` (configuration, certificates, token pepper; refused
+`dpkg --purge`). `--purge-config` also deletes `/etc/keysgateway` (configuration, certificates, token pepper, license key; refused
 if it is a link or contains the data directory). Without `--silent` it asks before removing and whether to delete the
 configuration. The data directory (`/var/lib/keysgateway` and the one of `data-dir.conf`) is never deleted; the script
 prints where it is. Without `--purge-config` the drop-ins in `/etc/systemd/system/keysgateway.service.d/` are kept
@@ -351,8 +376,8 @@ prints where it is. Without `--purge-config` the drop-ins in `/etc/systemd/syste
 | Exit code | `install.sh` | `uninstall.sh` |
 | --- | --- | --- |
 | 0 | installed, and the service started (or kept its state on an upgrade, or `--no-start`) | removed (also when it was not installed) |
-| 1 | failure (not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, ...) | failure |
-| 2 | usage error (also: questions without a terminal and without `--silent`) | usage error (also: questions without a terminal) |
+| 1 | failure (not root, no systemd, wrong machine type, unsupported package manager, checksum, dependencies, unusable data directory, a refused license key, cancelled, ...) | failure |
+| 2 | usage error (also: questions without a terminal and without `--silent`; `--silent` with the Internal Server or Public Server license and no `--license-key-file` on a first installation) | usage error (also: questions without a terminal) |
 | 10 | installed, but the service was not started: no configuration (`--silent` without `--config`), an invalid configuration, or the service did not start or stopped again | — |
 
 How the packages are made: for each architecture the stage, `setup/Linux/pack/` and the installer messages are bundled
@@ -579,8 +604,14 @@ neither the pepper nor the development key in the journal, in a process command 
 upgrade of a stopped and disabled service (kept so) and of a running one (restarted, configuration, pepper and data
 kept); a reinstallation of the same version in German and with a language that has no translation; uninstall with and
 without `--purge-config` and `dpkg --purge` / `rpm -e` (data kept); an invalid configuration (exit 10, errors in the
-journal); data-directory refusals (a space or `;`, a trailing slash, a link, a non-empty directory, another owner) and a custom data directory; a stale data-directory drop-in; a direct package installation configured with the `keysgateway` command (pepper root 0600, configuration `root:keysgateway` 0640, also with `--force` and a relative `--out`); a refused downgrade; an interactive installation through a terminal; and a missing libssl with
-`--no-deps` (the missing package is named). Docker containers create no credentials directory for `LoadCredential=`,
+journal); data-directory refusals (a space or `;`, a trailing slash, a link, a non-empty directory, another owner) and a custom data directory; a stale data-directory drop-in; a direct package installation configured with the `keysgateway` command (pepper root 0600, configuration `root:keysgateway` 0640, also with `--force` and a relative `--out`); a refused downgrade; an interactive installation through a terminal; license keys without a valid key (a missing
+`--license-key-file` with `--silent` is a usage error; a missing, a corrupted and a standard-input key are refused with
+the reason and install nothing; interactive refusals of a key file and of a pasted key of 25 lines and 1,545
+characters with cancel, and "back" to the noncommercial license, which installs; an installed key that does not cover
+the build stops `--upgrade` before the package changes; a link at `license.key.old` is refused; a noncommercial
+upgrade renames the key to `license.key.old`, interactively only after a yes; `--purge-config` deletes it; the key text
+is in no log); the license check without libssl and with `--no-deps` (a fake `ldconfig` that lists nothing: the
+OpenSSL package is named); and a missing libssl with `--no-deps` (the missing package is named). Docker containers create no credentials directory for `LoadCredential=`,
 so the test adds a drop-in that gives the service a copy of the pepper in a runtime directory instead; the checks that
 depend on it are marked `[container substitute]`, and `LoadCredential=` itself (and `keysgateway config validate` run
 by root) must be checked on a real systemd host. The output of each container goes to
@@ -636,7 +667,10 @@ Tests the package check (`setup/Linux/PayloadCheck.psm1`) without a Linux builde
 packages laid out like `pack.sh`'s must pass, and each change a builder could make (a changed, added or missing file, a
 mode, owner (in a `.deb`, the numeric owner and the owner names must both be root, in the data and in the control archive), set-user-ID bit or link, a changed maintainer script or scriptlet, a duplicate, missing, extra or reordered `.deb` member, an extra rpm script
 or program (`%pretrans`, `%posttrans`), another rpm header tag, a header tag that appears twice, scriptlet flags, an
-rpm header that does not describe its payload, a denied file such as `testsigner.pfx` even when the stage holds it too) must be refused; a bsdtar without xz support is refused with a
+rpm header that does not describe its payload, a denied file such as `testsigner.pfx` even when the stage holds it too) must be refused; the installer
+bundle (`New-KgInstallerBundle`) holds the licence checker as `bin/keysgateway-license-check` (0755, listed in its
+`SHA256SUMS`) and no denied file, and a checker that is missing or not a Linux (ELF) executable, or a denied file, fails
+it; a bsdtar without xz support is refused with a
 message that says what is missing; and `KEYSGATEWAY_BSDTAR` is used when set (a missing file, a name without a path
 or a bsdtar without xz support is refused, and no other is tried). Needs bsdtar; CI runs it in the packaging-scripts job.
 
@@ -720,7 +754,7 @@ review by a native speaker.
 The Windows and Linux packagers are separate scripts that `build.ps1` calls when requested and when they exist:
 
 - `setup/Windows/make-setup-windows.ps1 -StageRoot <dir> -Rids <win rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> [-InnoSetupPath <path>]`
-- `setup/Linux/make-packages-linux.ps1 -StageRoot <dir> -Rids <linux rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> -LinuxBuild <container|remote> [-LinuxBuildHosts <hashtable>] [-DockerContext <name>] [-RequireSigning] [-SkipSigning]`
+- `setup/Linux/make-packages-linux.ps1 -StageRoot <dir> -Rids <linux rids> -Version <v> -PackagesDir <dir> -ArtifactsDir <dir> -LicenseChecks <rid -> checker path> -LinuxBuild <container|remote> [-LinuxBuildHosts <hashtable>] [-DockerContext <name>] [-RequireSigning] [-SkipSigning]`
   (and, after the checksums are written, `-SignChecksums` with the same builder parameters)
 
 `<StageRoot>/<rid>` is the stage of each runtime identifier. `SHA256SUMS` is rewritten afterwards over everything in

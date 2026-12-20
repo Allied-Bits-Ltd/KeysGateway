@@ -23,13 +23,15 @@
     A file whose name matches a denied pattern of the stage (Get-KgDeniedPatterns: key material, certificates with
     private keys, licence key files, the licence key generator library, test signing material, configuration) is
     refused in a package even when the stage holds it too; the installer bundle is checked the same way
-    (Assert-KgNoDeniedFiles in make-packages-linux.ps1).
+    (Assert-KgNoDeniedFiles in New-KgInstallerBundle, which writes the bundle for make-packages-linux.ps1).
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# The denied file names (Find-KgDeniedPattern); already loaded when make-packages-linux.ps1 imports this module.
+# The denied file names (Find-KgDeniedPattern), the license texts and the tar writer, and the shell messages of the
+# installer bundle; already loaded when make-packages-linux.ps1 imports this module.
 Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1')
+Import-Module (Join-Path $PSScriptRoot '..' 'Localization' 'SetupMessages.psm1')
 
 $script:PackRoot = Join-Path $PSScriptRoot 'pack'
 $script:Executables = @('opt/keysgateway/KeysGateway.Server', 'opt/keysgateway/createdump', 'usr/bin/keysgateway')
@@ -575,4 +577,73 @@ function Assert-KgPackagePayload {
     Write-Host "ok   $name matches the stage ($($Expected.Files.Count) files, maintainer scripts)"
 }
 
-Export-ModuleMember -Function Get-KgExpectedPayload, Assert-KgPackagePayload, Get-KgBsdTar, Read-KgRpmHeaders, Get-KgSpecScriptlets
+# The installer scripts of the bundle (and of the builder's script check), and the bundle's name for the licence checker.
+$script:InstallerScripts = @('install.sh', 'uninstall.sh', 'lib/messages.sh', 'lib/log.sh')
+$script:BundleLicenseCheck = 'bin/keysgateway-license-check'
+
+function Copy-KgInstallerScripts {
+    <# .SYNOPSIS Copies install.sh, uninstall.sh and lib/ of setup/Linux into Destination; they must have LF line endings. #>
+    param([Parameter(Mandatory)][string] $Destination)
+    New-Item -ItemType Directory -Path (Join-Path $Destination 'lib') -Force | Out-Null
+    foreach ($name in $script:InstallerScripts) {
+        $source = Join-Path $PSScriptRoot $name
+        if ([System.IO.File]::ReadAllText($source).Contains("`r")) { throw "$source has CR line endings (setup/Linux needs LF)." }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $Destination $name)
+    }
+}
+
+function New-KgInstallerBundle {
+    <#
+    .SYNOPSIS
+        Writes <PackagesDir>/<Name>.tar.gz, the Linux installer bundle, and returns its path.
+    .DESCRIPTION
+        The bundle holds install.sh, uninstall.sh, lib/, messages/, licenses/ (the texts install.sh shows before the
+        package is installed), the packages (with their .asc signatures, if any), bin/keysgateway-license-check (the
+        licence checker of the same build, a Linux executable; install.sh runs it before the package is installed) and
+        SHA256SUMS over the packages and the checker. Directories and the executables (install.sh, uninstall.sh, the
+        checker) are 0755, everything else 0644, owner root. A file with a denied name (Get-KgDeniedPatterns) fails it.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][string[]] $Packages,
+        [Parameter(Mandatory)][string] $LicenseCheck,
+        [Parameter(Mandatory)][string] $PackagesDir,
+        [Parameter(Mandatory)][string] $WorkDir
+    )
+    if (-not (Test-Path -LiteralPath $LicenseCheck -PathType Leaf)) { throw "The installer bundle $Name needs the licence checker '$LicenseCheck'." }
+    $magic = [byte[]]::new(4)
+    $stream = [System.IO.File]::OpenRead($LicenseCheck)
+    try { $read = $stream.Read($magic, 0, 4) } finally { $stream.Dispose() }
+    if ($read -ne 4 -or $magic[0] -ne 0x7F -or $magic[1] -ne 0x45 -or $magic[2] -ne 0x4C -or $magic[3] -ne 0x46) {
+        throw "The licence checker '$LicenseCheck' for $Name is not a Linux (ELF) executable."
+    }
+    $parent = Join-Path $WorkDir "bundle-$Name"
+    if (Test-Path -LiteralPath $parent) { Remove-Item -LiteralPath $parent -Recurse -Force }
+    $dir = Join-Path $parent $Name
+    try {
+        Copy-KgInstallerScripts -Destination $dir
+        [void] (Export-ShellMessages -OutDir $dir)
+        [void] (Export-KgLicenseTexts -Destination (Join-Path $dir 'licenses'))
+        $sums = [System.Text.StringBuilder]::new()
+        foreach ($source in $Packages) {
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "The installer bundle $Name needs $source." }
+            $package = Split-Path -Leaf $source
+            Copy-Item -LiteralPath $source -Destination $dir
+            if (Test-Path -LiteralPath "$source.asc") { Copy-Item -LiteralPath "$source.asc" -Destination $dir }
+            [void] $sums.Append("$((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant())  $package`n")
+        }
+        $checkerTarget = Join-Path $dir $script:BundleLicenseCheck
+        New-Item -ItemType Directory -Path (Split-Path -Parent $checkerTarget) -Force | Out-Null
+        Copy-Item -LiteralPath $LicenseCheck -Destination $checkerTarget
+        [void] $sums.Append("$((Get-FileHash -LiteralPath $checkerTarget -Algorithm SHA256).Hash.ToLowerInvariant())  $script:BundleLicenseCheck`n")
+        [System.IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS'), $sums.ToString(), [System.Text.UTF8Encoding]::new($false))
+        Assert-KgNoDeniedFiles -Path $dir -What "The installer bundle $Name"
+        $archive = Join-Path $PackagesDir "$Name.tar.gz"
+        New-KgTarGz -Source $dir -Destination $archive -RootName $Name -ExecutableNames @('install.sh', 'uninstall.sh', (Split-Path -Leaf $script:BundleLicenseCheck))
+    }
+    finally { Remove-Item -LiteralPath $parent -Recurse -Force -ErrorAction SilentlyContinue }
+    return $archive
+}
+
+Export-ModuleMember -Function Get-KgExpectedPayload, Assert-KgPackagePayload, Get-KgBsdTar, Read-KgRpmHeaders, Get-KgSpecScriptlets,
+    Copy-KgInstallerScripts, New-KgInstallerBundle

@@ -4,7 +4,7 @@
 #   uninstall.sh [--silent] [--purge-config] [--lang <ll[_CC]>]
 #
 # Stops and disables the service and removes the package. --purge-config also deletes /etc/keysgateway (the
-# configuration, the certificates and the token pepper). The data (/var/lib/keysgateway or the directory of the
+# configuration, the certificates, the token pepper and the license key license.key). The data (/var/lib/keysgateway or the directory of the
 # data-directory drop-in) is never deleted; the script says where it is. Without --silent it asks before removing and
 # asks whether to delete the configuration.
 #
