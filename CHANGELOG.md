@@ -16,6 +16,13 @@ has no matching heading and uses that section as the release notes.
   in the `.deb` and `.rpm` packages (hicolor icon theme), in the NuGet packages (`PackageIcon`), and in the README and the
   user guide. The files are in `assets/`; `tools/make-icon-assets.ps1` makes the derived ones.
 
+### Fixed
+
+- Linux packages: the service started but systemd stopped it after `TimeoutStartSec`, because the gateway did not
+  recognise systemd under `ProtectProc=invisible` and never reported that it was ready. It now also recognises
+  systemd by the notification socket.
+- Linux installer: the online user guide link held the versions of the runtime packs from the build manifest.
+
 ## [1.0.0] - 2026-12-13
 
 The first release.

@@ -1460,8 +1460,9 @@ case "$key_action" in
     store) store_license_key "$key_file" || exit 1 ;;
     retire) retire_license_key || exit 1 ;;
 esac
-# The package installs the user guide; its online copy is at the release tag of the installed version.
-installed_build=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/keysgateway/build-manifest.json 2> /dev/null || true)
+# The package installs the user guide; its online copy is at the release tag of the installed version. The product
+# version is the first "version" of the manifest; the runtime packs listed after it have their own.
+installed_build=$(sed -n '/^ *"version": *"/{s/^ *"version": *"\([^"]*\)".*/\1/p;q;}' /opt/keysgateway/build-manifest.json 2> /dev/null || true)
 if [ -n "$installed_build" ]; then
     say CommonGuide Path=/usr/share/doc/keysgateway/guide/README.md \
         Url="$repository_url/tree/v$installed_build/docs/guide"
