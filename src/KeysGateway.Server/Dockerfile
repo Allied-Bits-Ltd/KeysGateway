@@ -22,7 +22,7 @@
 
 # The base images are pinned by digest (the multi-architecture indexes of the tags on 2026-12-13); Dependabot proposes
 # updates of tag and digest together. Keep the SDK and the runtime on the same .NET major version.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS build
 WORKDIR /src
 # Restore first, from the project files only, so the layer is reused while only code changes.
 COPY global.json nuget.config Directory.Build.props Directory.Packages.props LICENSE.md ./
