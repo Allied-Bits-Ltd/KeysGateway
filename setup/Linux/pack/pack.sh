@@ -61,6 +61,16 @@ done
 mv "$tree/opt/keysgateway/docs" "$tree/usr/share/doc/keysgateway/guide"
 install -m 0644 "$here/keysgateway.service" "$tree/usr/lib/systemd/system/keysgateway.service"
 install -m 0755 "$here/keysgateway" "$tree/usr/bin/keysgateway"
+# The icon (hicolor theme), for software centers and desktop tools that list the package; make-packages-linux.ps1 puts
+# the files of assets/ into pack/icons.
+for size in 16 24 32 48 128 512; do
+    [ -f "$here/icons/keysgateway-$size.png" ] || { echo "pack.sh: $here/icons lacks keysgateway-$size.png" >&2; exit 1; }
+    install -d "$tree/usr/share/icons/hicolor/${size}x${size}/apps"
+    install -m 0644 "$here/icons/keysgateway-$size.png" "$tree/usr/share/icons/hicolor/${size}x${size}/apps/keysgateway.png"
+done
+[ -f "$here/icons/keysgateway.svg" ] || { echo "pack.sh: $here/icons lacks keysgateway.svg" >&2; exit 1; }
+install -d "$tree/usr/share/icons/hicolor/scalable/apps"
+install -m 0644 "$here/icons/keysgateway.svg" "$tree/usr/share/icons/hicolor/scalable/apps/keysgateway.svg"
 cp "$messages"/*.msg "$tree/usr/share/keysgateway/messages/"
 cat > "$tree/usr/share/doc/keysgateway/copyright" <<EOF
 KeysGateway

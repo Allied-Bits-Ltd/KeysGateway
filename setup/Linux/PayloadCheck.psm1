@@ -129,6 +129,20 @@ function Invoke-KgBsdTar([string] $Tar, [string[]] $Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "bsdtar $($Arguments -join ' ') failed (exit code $LASTEXITCODE): $output" }
 }
 
+function Get-KgLinuxIcons {
+    <#
+    .SYNOPSIS
+        The icon files of the packages: Name (the file under pack/icons in the build bundle), Source (the logo in assets/) and
+        Target (the package path). pack.sh installs the same names (hicolor icon theme: PNG sizes and the scalable SVG).
+    #>
+    $assets = Join-Path (Get-KgRepoRoot) 'assets'
+    $icons = foreach ($size in 16, 24, 32, 48, 128, 512) {
+        [pscustomobject]@{ Name = "keysgateway-$size.png"; Source = Join-Path $assets "keysgateway-$size.png"; Target = "usr/share/icons/hicolor/${size}x${size}/apps/keysgateway.png" }
+    }
+    $icons
+    [pscustomobject]@{ Name = 'keysgateway.svg'; Source = Join-Path $assets 'keysgateway.svg'; Target = 'usr/share/icons/hicolor/scalable/apps/keysgateway.svg' }
+}
+
 function Get-KgExpectedPayload {
     <#
     .SYNOPSIS
@@ -160,6 +174,7 @@ function Get-KgExpectedPayload {
     foreach ($message in Get-ChildItem -LiteralPath $MessagesDir -Filter '*.msg' -File) {
         $files["usr/share/keysgateway/messages/$($message.Name)"] = Get-KgSha256 $message.FullName
     }
+    foreach ($icon in Get-KgLinuxIcons) { $files[$icon.Target] = Get-KgSha256 $icon.Source }
     # Every parent of a file is a directory of the packages ('' is the root of the .deb's data.tar).
     foreach ($path in @($files.Keys) + @($script:GeneratedDocs) + @($script:GeneratedDebDocs) + @($directories)) {
         $parent = $path
@@ -645,5 +660,5 @@ function New-KgInstallerBundle {
     return $archive
 }
 
-Export-ModuleMember -Function Get-KgExpectedPayload, Assert-KgPackagePayload, Get-KgBsdTar, Read-KgRpmHeaders, Get-KgSpecScriptlets,
+Export-ModuleMember -Function Get-KgLinuxIcons, Get-KgExpectedPayload, Assert-KgPackagePayload, Get-KgBsdTar, Read-KgRpmHeaders, Get-KgSpecScriptlets,
     Copy-KgInstallerScripts, New-KgInstallerBundle

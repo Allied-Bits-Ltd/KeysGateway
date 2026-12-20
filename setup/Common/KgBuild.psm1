@@ -36,9 +36,9 @@ function Get-KgGuideUrl {
 
 function Copy-KgGuide {
     <#
-    .SYNOPSIS Copies the user guide (docs/guide/*.md) to a folder, with LF line endings.
+    .SYNOPSIS Copies the user guide (docs/guide/*.md and its pictures in docs/guide/images) to a folder, with LF line endings in the pages.
     .DESCRIPTION Links that leave the guide (../../<path>) become links to the repository at the release tag. A link to
-    another page of the guide must name a page that exists; any other relative link fails the build.
+    another page of the guide must name a page that exists, and a picture one of docs/guide/images; any other relative link fails the build.
     #>
     param(
         [Parameter(Mandatory)][string] $Destination,
@@ -57,9 +57,15 @@ function Copy-KgGuide {
             $target = $match.Groups[1].Value
             if ($target -match '^(https?|mailto):' -or $target.StartsWith('#')) { continue }
             $file = ($target -split '#', 2)[0]
+            if ($file -match '^images/[A-Za-z0-9._-]+$' -and (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) { continue }
             if ($names -notcontains $file) { throw "$($page.Name) links to '$target', which is not a page of the guide." }
         }
         [System.IO.File]::WriteAllText((Join-Path $Destination $page.Name), $text, $utf8)
+    }
+    $pictures = Join-Path $source 'images'
+    if (Test-Path -LiteralPath $pictures -PathType Container) {
+        New-Item -ItemType Directory -Path (Join-Path $Destination 'images') -Force | Out-Null
+        Copy-Item -Path (Join-Path $pictures '*.png') -Destination (Join-Path $Destination 'images') -Force
     }
 }
 

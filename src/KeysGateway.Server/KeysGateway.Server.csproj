@@ -3,6 +3,8 @@
     <RootNamespace>KeysGateway.Server</RootNamespace>
     <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
+    <!-- The icon of KeysGateway.Server.exe (the Windows apphost; other platforms ignore it). -->
+    <ApplicationIcon>..\..\assets\keysgateway.ico</ApplicationIcon>
     <Description>KeysGateway demo/production host: KMIP listener and Vault-compatible API in one process.</Description>
     <UserSecretsId>keysgateway-server</UserSecretsId>
     <!-- Host application: configuration classes must be public with List<T> properties for binding; the console

@@ -44,8 +44,15 @@ function Get-PackageEntries {
     $entries = [System.Collections.Generic.List[object]]::new()
     $add = { param($p, $t, $m, $d) $entries.Add([pscustomobject]@{ Path = $p; Type = $t; Mode = $m; Uid = 0; Data = $d; Target = $null }) }
     foreach ($dir in 'opt', 'opt/keysgateway', 'usr', 'usr/bin', 'usr/lib', 'usr/lib/systemd', 'usr/lib/systemd/system', 'usr/share',
-        'usr/share/doc', 'usr/share/doc/keysgateway', 'usr/share/doc/keysgateway/guide', 'usr/share/keysgateway', 'usr/share/keysgateway/messages') {
+        'usr/share/doc', 'usr/share/doc/keysgateway', 'usr/share/doc/keysgateway/guide', 'usr/share/keysgateway', 'usr/share/keysgateway/messages',
+        'usr/share/icons', 'usr/share/icons/hicolor') {
         & $add $dir 'Directory' 0x1ED $null
+    }
+    foreach ($icon in Get-KgLinuxIcons) {
+        # usr/share/icons/hicolor/<size>/apps and its parent
+        $apps = $icon.Target.Substring(0, $icon.Target.LastIndexOf('/'))
+        foreach ($dir in $apps.Substring(0, $apps.LastIndexOf('/')), $apps) { & $add $dir 'Directory' 0x1ED $null }
+        & $add $icon.Target 'File' 0x1A4 ([System.IO.File]::ReadAllBytes($icon.Source))
     }
     foreach ($file in Get-ChildItem -LiteralPath $Stage -Recurse -File) {
         $relative = [System.IO.Path]::GetRelativePath($Stage, $file.FullName).Replace('\', '/')
@@ -136,7 +143,8 @@ function New-Rpm([string] $Path, $Entries, [hashtable] $Override = @{}) {
     $dir = Join-Path $work ('rpm-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $dir | Out-Null
     $files = @($Entries | Where-Object { $_.Path.StartsWith('opt/keysgateway') -or $_.Path -in 'usr/bin/keysgateway', 'usr/lib/systemd/system/keysgateway.service' -or
-            $_.Path.StartsWith('usr/share/doc/keysgateway') -or $_.Path.StartsWith('usr/share/keysgateway') })
+            $_.Path.StartsWith('usr/share/doc/keysgateway') -or $_.Path.StartsWith('usr/share/keysgateway') -or
+            ($_.Path.StartsWith('usr/share/icons/hicolor/') -and $_.Type -eq 'File') })
     Write-Tar (Join-Path $dir 'payload.tar') $files './'
     & $tar -c --format newc --xz -f (Join-Path $dir 'payload.cpio.xz') "@$(Join-Path $dir 'payload.tar')"
     if ($LASTEXITCODE -ne 0) { throw 'bsdtar cpio failed' }

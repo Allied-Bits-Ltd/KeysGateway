@@ -1,3 +1,5 @@
+![KeysGateway logo](images/keysgateway.png)
+
 # KeysGateway user guide
 
 This guide is for people who deploy, configure and operate KeysGateway, and for people who connect clients to it.

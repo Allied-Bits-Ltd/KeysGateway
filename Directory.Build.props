@@ -10,6 +10,8 @@
     <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
     <!-- Each packable project has its own README.md, packed as the package readme. -->
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- The package icon (128x128 PNG, as NuGet recommends); packed below. -->
+    <PackageIcon>keysgateway-128.png</PackageIcon>
     <!-- Symbols go to a separate .snupkg; Source Link (built into the .NET SDK) records the commit and, once the
          repository has a remote, its URL. -->
     <IncludeSymbols>true</IncludeSymbols>
@@ -52,6 +54,7 @@
        (central package management). -->
   <ItemGroup Condition="'$(IsPackable)' != 'false'">
     <None Include="$(MSBuildThisFileDirectory)LICENSE.md" Pack="true" PackagePath="" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)assets/keysgateway-128.png" Pack="true" PackagePath="" Visible="false" />
     <None Include="$(MSBuildProjectDirectory)/README.md" Pack="true" PackagePath="" Visible="false" Condition="Exists('$(MSBuildProjectDirectory)/README.md')" />
   </ItemGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
