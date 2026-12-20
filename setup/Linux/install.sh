@@ -887,9 +887,11 @@ tell() {
     log "$2"
 }
 
-# copy_key_input <file|-> <copy>: the file to check. Standard input, and a regular file of at most key_copy_limit
-# bytes, are copied into the private directory (the copy is what is checked and stored); anything else is checked where
-# it is.
+# copy_key_input <file|-> <copy>: the file to check. The input (standard input, a pipe such as <(...), a device or a
+# regular file) is copied into the private directory, at most key_copy_limit + 1 bytes: the copy is what is checked
+# and stored, so the bytes checked are the bytes stored. A directory, an unreadable file and a regular file larger than
+# key_copy_limit are checked where they are (the checker says why it refuses them; such a file is never stored, see
+# key_checked_copy).
 copy_key_input() {
     local size
     if [ "$1" = - ]; then
@@ -897,20 +899,54 @@ copy_key_input() {
         printf '%s\n' "$2"
         return 0
     fi
-    if [ -f "$1" ] && [ -r "$1" ] && size=$(stat -L -c %s -- "$1" 2> /dev/null) && [ "$size" -le "$key_copy_limit" ] &&
-        cat -- "$1" > "$2" 2> /dev/null; then
+    if [ -d "$1" ] || [ ! -r "$1" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    if [ -f "$1" ] && size=$(stat -L -c %s -- "$1" 2> /dev/null) && [ "$size" -gt "$key_copy_limit" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    if head -c $((key_copy_limit + 1)) -- "$1" > "$2" 2> /dev/null; then
         printf '%s\n' "$2"
     else
-        printf '%s\n' "$1"
+        # Not readable after all: an empty copy, which the checker refuses (a partly read pipe is never checked again).
+        : > "$2"
+        printf '%s\n' "$2"
     fi
+}
+
+# key_checked_copy <file>: true when the checked file is a copy in the private directory (only such a file is stored).
+key_checked_copy() {
+    [ -n "$key_dir" ] && [[ $1 == "$key_dir"/* ]]
+}
+
+# key_refusal <file> <path>: the reason why the key in <file> (given as <path>) is not used: the checker's refusal, or,
+# for a file that was checked where it is and still found valid, that it is too large to be copied.
+key_refusal() {
+    if [ "$check_rc" -eq 0 ]; then
+        log "The key in $1 was checked where it is (not copied); it is not stored."
+        msg CommonLicenseKeyTooLarge
+    else
+        license_refusal "$2"
+    fi
+}
+
+# looks_like_path <answer>: true for an answer that may be shown and logged as a path. A license key line has neither
+# "/" nor "." (Crockford Base32, a few symbols and hyphens).
+looks_like_path() {
+    [[ $1 =~ ^[A-Za-z0-9._/+@~-]+$ && ( $1 == */* || $1 == *.* ) ]]
 }
 
 # read_pasted_key <file>: reads the pasted key into the file, line by line, until an empty line (after the first line
 # of text) or the end of the input (Ctrl-D). Lines of any length; the key is only echoed by the terminal.
 read_pasted_key() {
-    local line started=no
+    local line started=no xtrace=no
     : > "$1"
     msg ShLicenseKeyPastePrompt
+    # No trace of the key lines, also under bash -x.
+    [[ $- != *x* ]] || xtrace=yes
+    { set +x; } 2> /dev/null
     while true; do
         if ! IFS= read -r line; then
             [ -z "$line" ] || printf '%s\n' "$line" >> "$1"
@@ -923,6 +959,8 @@ read_pasted_key() {
         started=yes
         printf '%s\n' "$line" >> "$1"
     done
+    line=
+    [ "$xtrace" = no ] || set -x
     log "Question: $(msg ShLicenseKeyPastePrompt) -> $(wc -c < "$1") bytes"
 }
 
@@ -968,7 +1006,7 @@ accept_key() {
 # ask_license_key: the menu (a key file, a pasted key, back, cancel) until a key is valid. Returns 0 (key_file is set),
 # or 3 for "back to the license choice"; cancel exits.
 ask_license_key() {
-    local choice path file rc
+    local choice path shown file rc
     while true; do
         echo
         msg CommonLicenseKeyPrompt
@@ -976,15 +1014,23 @@ ask_license_key() {
         ask_unlogged choice "$(msg ShBackendChoice)" '^[1-4]$'
         case "$choice" in
             1)
-                # A path of an existing file is logged; anything else may be key text.
-                ask_unlogged path "$(msg ShLicenseKeyPathPrompt)" '^/[A-Za-z0-9._/+@-]*$'
+                # Only the path of an existing file is logged, and only something that looks like a path is shown:
+                # anything else may be key text pasted at the wrong prompt.
+                read -r -p "$(msg ShLicenseKeyPathPrompt): " path || exit 1
+                if [ -n "$path" ] && [ -e "$path" ]; then
+                    log "Question: $(msg ShLicenseKeyPathPrompt) -> $path"
+                else
+                    log "Question: $(msg ShLicenseKeyPathPrompt) -> (${#path} characters, not an existing file; not logged)"
+                fi
+                shown=$path
+                looks_like_path "$path" || shown="(${#path})"
                 if [ -z "$path" ]; then
                     continue
                 elif [[ $path != /* ]]; then
-                    msg ShPathNotAbsolute Path="$path"
+                    msg ShPathNotAbsolute Path="$shown"
                     continue
                 elif [ ! -e "$path" ]; then
-                    msg ShLicenseKeyFileNotFound Path="$path"
+                    msg ShLicenseKeyFileNotFound Path="$shown"
                     continue
                 fi
                 file=$(copy_key_input "$path" "$key_dir/input.key")
@@ -999,11 +1045,11 @@ ask_license_key() {
             *) continue ;;
         esac
         check_license_key "$file" "$license_type"
-        if [ "$check_rc" -eq 0 ]; then
+        if [ "$check_rc" -eq 0 ] && key_checked_copy "$file"; then
             accept_key "$file"
             return 0
         fi
-        tell stdout "$(license_refusal "$path")"
+        tell stdout "$(key_refusal "$file" "$path")"
         rc=0
         ask_refusal_choice || rc=$?
         [ "$rc" -ne 3 ] || return 3
@@ -1042,12 +1088,12 @@ obtain_license_key() {
         else
             file=$(copy_key_input "$source" "$key_dir/input.key")
             check_license_key "$file" "$license_type"
-            if [ "$check_rc" -eq 0 ]; then
+            if [ "$check_rc" -eq 0 ] && key_checked_copy "$file"; then
                 log "The license key from --license-key-file $source is stored as $license_key_target."
                 accept_key "$file"
                 return 0
             fi
-            tell stderr "$(license_refusal "$source")"
+            tell stderr "$(key_refusal "$file" "$source")"
             key_interactive || exit 1
             rc=0
             ask_refusal_choice || rc=$?

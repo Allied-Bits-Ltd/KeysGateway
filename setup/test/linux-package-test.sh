@@ -14,6 +14,9 @@
 # 0400) and points both pepper settings at it. Checks that depend on it are marked "[container substitute]"; the real
 # LoadCredential= path must be verified on a real systemd host. Everything else runs for real.
 #
+# LICENSE_KEY_FILE names a license key signed for this build (LICENSE_KEY_TYPE: internal, the default, or public) for
+# the cases that need a valid key; without it they are reported as SKIPPED.
+#
 # Prints "ok"/"FAIL" per check and a summary; exits 0 when every check passed.
 set -uo pipefail
 
@@ -49,7 +52,10 @@ dropins=/etc/systemd/system/keysgateway.service.d
 substitute=$dropins/zz-container-substitute.conf
 passed=0
 failed=0
+skipped=0
 failures=()
+key_source=${LICENSE_KEY_FILE-}
+key_type=${LICENSE_KEY_TYPE:-internal}
 
 # ------------------------------------------------------------------------------------------------ helpers
 
@@ -333,12 +339,28 @@ check "the install log records the outcome of the check" grep -q "outcome corrup
 run_script bash -c "bash '$n/install.sh' --silent --license public --license-key-file - < '$fixtures/corrupted.key'"
 expect_rc "a corrupted key from standard input (--license-key-file -) is refused" 1
 expect_output "the reason is shown (standard input)" "damaged or incomplete"
+run_script bash -c "bash '$n/install.sh' --silent --license internal --license-key-file <(cat '$fixtures/corrupted.key')"
+expect_rc "a corrupted key from a pipe (--license-key-file <(...)) is refused" 1
+expect_output "the reason is shown (pipe)" "damaged or incomplete"
 run_script bash "$n/install.sh" --silent --license internal --license-key-file "$fixtures/corrupted.key" --lang de
 expect_output "the reason in German" "beschädigt oder unvollständig"
 check "nothing was installed by the refused keys" not_installed
 check "no license.key was written" test ! -e "$license_key"
 check "no temporary key directory is left" bash -c "! compgen -G '/tmp/keysgateway-key.*' > /dev/null"
 secret_absent "the refused key text" "$key_marker"
+
+section "license keys: a valid key from a pipe is stored as it was checked"
+if [ -n "$key_source" ]; then
+    run_script bash -c "bash '$n/install.sh' --silent --license '$key_type' --license-key-file <(cat '$key_source') --config '$fixtures/dev.json' --pepper-file '$fixtures/pepper'"
+    expect_rc "installed with the key from <(...) [container substitute]" 0
+    check "license.key is not empty" test -s "$license_key"
+    check "license.key holds the key that was given" test "$(sha "$license_key")" = "$(sha "$key_source")"
+    check "license.key is root:keysgateway 0640" test "$(mode_owner "$license_key")" = "640 root:keysgateway"
+    clean_slate
+else
+    skipped=$((skipped + 1))
+    echo "SKIPPED a valid key from <(...) is stored as it was checked (LICENSE_KEY_FILE is not set)"
+fi
 
 section "license keys: interactive refusals (a key file, a pasted key, cancel, back to the license choice)"
 # A relative path is refused, the corrupted key file is refused, then "cancel the installation".
@@ -772,6 +794,6 @@ check "no package is left installed" not_installed
 # ------------------------------------------------------------------------------------------------ summary
 
 section "summary"
-echo "passed: $passed, failed: $failed"
+echo "passed: $passed, failed: $failed, skipped: $skipped"
 for f in "${failures[@]}"; do echo "  FAILED: $f"; done
 [ "$failed" -eq 0 ]

@@ -36,6 +36,11 @@
     Test install.sh, uninstall.sh and lib/ from setup/Linux instead of the ones in the bundles.
 .PARAMETER KeepContainers
     Keep the containers (stopped containers are not removed) for inspection.
+.PARAMETER LicenseKeyFile
+    A license key signed for this build, for the cases that need a valid key (LICENSE_KEY_FILE of the test script; it is
+    copied into the container, which is removed afterwards unless -KeepContainers). Without it those cases are skipped.
+.PARAMETER LicenseKeyType
+    The license type of that key: internal (default) or public.
 .PARAMETER TestTimeoutMinutes
     The longest time the test script may run in one container (default 20). When it is exceeded, that distribution
     fails, the end of its log is shown and the run says whether the engine still answers.
@@ -50,7 +55,9 @@ param(
     [string[]] $Distributions = @('ubuntu-24.04', 'debian-12', 'rocky-9'),
     [switch] $ScriptsFromSource,
     [switch] $KeepContainers,
-    [ValidateRange(1, 240)][int] $TestTimeoutMinutes = 20
+    [ValidateRange(1, 240)][int] $TestTimeoutMinutes = 20,
+    [string] $LicenseKeyFile,
+    [ValidateSet('internal', 'public')][string] $LicenseKeyType = 'internal'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -65,6 +72,7 @@ foreach ($d in $Distributions) {
 if (-not $ArtifactsDir) { $ArtifactsDir = Join-Path $repo 'artifacts' }
 $ArtifactsDir = [System.IO.Path]::GetFullPath($ArtifactsDir)
 $NextArtifactsDir = [System.IO.Path]::GetFullPath($NextArtifactsDir)
+if ($LicenseKeyFile -and -not (Test-Path -LiteralPath $LicenseKeyFile -PathType Leaf)) { throw "-LicenseKeyFile '$LicenseKeyFile' does not exist." }
 if ($DockerContext -and $DockerHost) { throw 'Give -DockerContext or -DockerHost, not both.' }
 if ($DockerContext -and $DockerContext -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') { throw "'$DockerContext' is not a valid Docker context name." }
 if ($DockerHost -and $DockerHost -notmatch '^(ssh|tcp|unix|npipe)://[A-Za-z0-9@._:/-]+$') { throw "'$DockerHost' is not a valid Docker host URI." }
@@ -285,7 +293,12 @@ foreach ($distribution in $Distributions) {
         if (-not $ready) { throw "systemd did not start in $name (state '$systemState')." }
         $null = Invoke-DockerTimed @('exec', $name, 'mkdir', '-p', '/root/kgtest-in/scripts/lib') 30 "mkdir in $name"
         Copy-ToContainer $name @($installerN, $installerN1, (Join-Path $PSScriptRoot 'linux-package-test.sh')) '/root/kgtest-in'
-        $testArguments = @('exec', '-e', 'KG_TEST_DESTRUCTIVE=1', $name, 'bash', '/root/kgtest-in/linux-package-test.sh',
+        $keyEnvironment = @()
+        if ($LicenseKeyFile) {
+            $null = Invoke-DockerTimed @('cp', $LicenseKeyFile, "${name}:/root/kgtest-in/license.key") 60 "docker cp of the license key into $name"
+            $keyEnvironment = @('-e', 'LICENSE_KEY_FILE=/root/kgtest-in/license.key', '-e', "LICENSE_KEY_TYPE=$LicenseKeyType")
+        }
+        $testArguments = @('exec', '-e', 'KG_TEST_DESTRUCTIVE=1') + $keyEnvironment + @($name, 'bash', '/root/kgtest-in/linux-package-test.sh',
             "/root/kgtest-in/$(Split-Path -Leaf $installerN)", "/root/kgtest-in/$(Split-Path -Leaf $installerN1)")
         if ($ScriptsFromSource) {
             foreach ($file in 'install.sh', 'uninstall.sh', 'lib/messages.sh', 'lib/log.sh') {
