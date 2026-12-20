@@ -143,7 +143,7 @@ public sealed class LicenseChecker
             VersionFailures = evaluation.VersionFailures,
             MinimumMajorVersion = data.MinimumMajorVersion,
             MajorVersionLimit = data.MajorVersionLimit,
-            ReleaseDateLimit = data.EligibleReleaseDateLimit,
+            ReleaseDateLimit = data.EligibleReleaseDateLimit ?? data.UpdateEligibilityEndDate,
             BuildMajorVersion = majorVersion,
             BuildReleaseDate = releaseDate,
             Report = report,

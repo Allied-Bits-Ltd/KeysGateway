@@ -786,7 +786,7 @@ check_license_key() {
         summary+=" updates until $(cv updatesUntil), latest major $(cv latestMajor), evaluation $(cv evaluation), clock behind $(cv clockBehind)"
     elif [ "$check_rc" -eq 18 ]; then
         summary+=", version failures $(cv versionFailures), minimum $(cv minimumMajor), limit $(cv majorLimit),"
-        summary+=" updates until $(cv releaseDateLimit), build $(cv buildMajor) released $(cv buildReleaseDate)"
+        summary+=" release date limit $(cv releaseDateLimit), build $(cv buildMajor) released $(cv buildReleaseDate)"
     fi
     [ -z "$(cv fileError)" ] || summary+=", file error $(cv fileError)"
     check_ran || summary+="; the license checker could not run"

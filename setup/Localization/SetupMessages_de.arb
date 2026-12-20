@@ -49,7 +49,7 @@
   "CommonLicenseKeyVersionNotCovered": "Der Lizenzschlüssel deckt diese Version von KeysGateway nicht ab: {Reason}",
   "CommonLicenseKeyVersionBelowMinimum": "diese Version liegt unter der Mindestversion des Schlüssels ({Minimum}); dieser Build ist {Build}",
   "CommonLicenseKeyVersionLimitReached": "die neueste vom Schlüssel abgedeckte Hauptversion ist {Latest}; dieser Build ist {Build}",
-  "CommonLicenseKeyVersionReleasedAfter": "Updates sind bis {Limit} enthalten; dieser Build wurde am {Build} veröffentlicht",
+  "CommonLicenseKeyVersionReleasedAfter": "der Schlüssel deckt Builds ab, die bis {Limit} veröffentlicht wurden; dieser Build wurde am {Build} veröffentlicht",
   "CommonLicenseKeyCheckerFailed": "Die Lizenzprüfung konnte nicht ausgeführt werden. Siehe {LogFile}.",
   "CommonLicenseKeyKeepInstalled": "Den installierten Lizenzschlüssel beibehalten (Lizenznehmer: {Licensee}, Lizenzart: {Type})?",
   "CommonLicenseKeyInstalledNotCovered": "Der installierte Lizenzschlüssel deckt diese Version von KeysGateway nicht ab. Geben Sie einen neuen Schlüssel ein.",

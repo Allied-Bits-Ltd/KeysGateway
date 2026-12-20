@@ -131,6 +131,14 @@ public sealed class LicenseTextTests : IDisposable
     }
 
     [Fact]
+    public void A_build_released_after_the_update_end_date_names_that_date()
+    {
+        string text = LicenseText.Describe(Check(licensing.Mint(TestLicensing.Data(updateEnd: new DateOnly(2027, 1, 1)))));
+
+        Assert.Contains("the license covers builds released up to 2027-01-01, this build was released on 2027-03-01", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void An_unreadable_file_is_described_with_the_exception_type()
     {
         LicenseCheckResult result = Checker().Check(

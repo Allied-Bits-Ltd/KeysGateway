@@ -560,7 +560,8 @@ begin
       LicenseValue(Output, 'updatesUntil') + ', latest major ' + LicenseValue(Output, 'latestMajor') + ', clock behind ' +
       LicenseValue(Output, 'clockBehind');
   if Result = 18 then
-    Line := Line + ', version failures ' + LicenseValue(Output, 'versionFailures') + ', build ' +
+    Line := Line + ', version failures ' + LicenseValue(Output, 'versionFailures') + ', release date limit ' +
+      LicenseValue(Output, 'releaseDateLimit') + ', build ' +
       LicenseValue(Output, 'buildMajor') + ' released ' + LicenseValue(Output, 'buildReleaseDate');
   if LicenseValue(Output, 'fileError') <> '' then
     Line := Line + ', file error ' + LicenseValue(Output, 'fileError');

@@ -64,7 +64,7 @@
   "@CommonLicenseKeyVersionBelowMinimum": { "placeholders": { "Minimum": { "type": "String" }, "Build": { "type": "String" } } },
   "CommonLicenseKeyVersionLimitReached": "the latest major version that the key covers is {Latest}; this build is {Build}",
   "@CommonLicenseKeyVersionLimitReached": { "placeholders": { "Latest": { "type": "String" }, "Build": { "type": "String" } } },
-  "CommonLicenseKeyVersionReleasedAfter": "updates are included until {Limit}; this build was released on {Build}",
+  "CommonLicenseKeyVersionReleasedAfter": "the key covers builds released up to {Limit}; this build was released on {Build}",
   "@CommonLicenseKeyVersionReleasedAfter": { "placeholders": { "Limit": { "type": "String" }, "Build": { "type": "String" } } },
   "CommonLicenseKeyCheckerFailed": "The license check could not run. See {LogFile}.",
   "@CommonLicenseKeyCheckerFailed": { "placeholders": { "LogFile": { "type": "String" } } },

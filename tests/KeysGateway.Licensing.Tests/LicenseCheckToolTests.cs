@@ -265,6 +265,18 @@ public sealed class LicenseCheckToolTests : IDisposable
         Assert.Equal("2027-03-01", values["buildReleaseDate"]);
     }
 
+    [Fact]
+    public void Released_after_the_update_end_date_prints_that_date_as_the_limit()
+    {
+        (int code, Dictionary<string, string> values, _, _) = Run(
+            licensing.Mint(TestLicensing.Data(updateEnd: new DateOnly(2027, 1, 1))), "--key-file", "-");
+
+        Assert.Equal(18, code);
+        Assert.Equal("released-after-limit", values["versionFailures"]);
+        Assert.Equal("2027-01-01", values["releaseDateLimit"]);
+        Assert.Equal("2027-03-01", values["buildReleaseDate"]);
+    }
+
     [Theory]
     [InlineData]
     [InlineData("--type", "internal")]

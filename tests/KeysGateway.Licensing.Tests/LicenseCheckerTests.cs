@@ -239,6 +239,16 @@ public sealed class LicenseCheckerTests : IDisposable
     }
 
     [Fact]
+    public void Released_after_the_update_end_date_reports_that_date_as_the_limit()
+    {
+        LicenseCheckResult result = Check(licensing.Mint(TestLicensing.Data(updateEnd: new DateOnly(2027, 1, 1))));
+
+        Assert.Equal(LicenseOutcome.VersionNotCovered, result.Outcome);
+        Assert.Equal(VersionCoverageFailures.ReleasedAfterDateLimit, result.VersionFailures);
+        Assert.Equal(new DateOnly(2027, 1, 1), result.ReleaseDateLimit);
+    }
+
+    [Fact]
     public void Expiry_is_decided_before_version()
     {
         LicenseCheckResult result = Check(licensing.Mint(TestLicensing.Data(expiration: new DateOnly(2027, 4, 1), minimumMajor: 2)));
