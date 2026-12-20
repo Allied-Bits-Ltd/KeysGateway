@@ -557,6 +557,27 @@ try {
     $LicenseKeyFile = ''; $RetireLicenseKey = $false
     $ok = Invoke-KgLicenseKeyStep
     Check 'Configure without key parameters leaves the key files alone' ($ok -and -not (Test-Path -LiteralPath $storedKey) -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['b']))
+    # A locked license.key: the rename throws, license.key.old keeps the older key (it is deleted only after the move
+    # succeeded), and Configure's step logs the exception type, reports LicenseKeyFailed and returns $false instead of
+    # ending Configure.
+    [System.IO.File]::WriteAllText($storedKey, 'TEST-KEY-locked')
+    $lock = [System.IO.File]::Open($storedKey, 'Open', 'Read', 'None')
+    try {
+        $message = ''
+        try { [void] (Move-KgLicenseKeyFile $keyConfig) } catch { $message = $_.Exception.GetType().FullName }
+        Check 'licence key: renaming a locked license.key fails and keeps license.key.old' ($message -ne '' -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['b']) -and
+            @(Get-ChildItem -LiteralPath $keyConfig -Filter '*.tmp').Count -eq 0) $message
+        $LicenseKeyFile = ''; $RetireLicenseKey = $true
+        $script:Messages.Clear()
+        $logStart = $script:LogBuffer.Count
+        $ok = Invoke-KgLicenseKeyStepSafely
+        $stepLog = (@($script:LogBuffer.ToArray())[$logStart..($script:LogBuffer.Count - 1)] -join "`n")
+        Check 'Configure: a failing licence key step returns $false and reports LicenseKeyFailed' (-not $ok -and ($script:Messages -match '^LicenseKeyFailed').Count -eq 1) "returned $ok; $($script:Messages -join '; ')"
+        Check 'Configure: the failing licence key step logs the exception type only' ($stepLog -match 'licence key step failed \(System\.IO\.IOException\)' -and $stepLog -notmatch 'TEST-KEY' -and $stepLog -notmatch 'process cannot access') $stepLog
+        Check 'Configure: after the failing step both key files are unchanged' ((Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['b'])) ''
+    }
+    finally { $lock.Dispose() }
+    Remove-Item -LiteralPath $storedKey -Force
     $ConfigDir, $LicenseKeyFile, $RetireLicenseKey = $savedKeyParams
     $engineForKey = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Command pwsh).Source } else { Join-Path $PSHOME 'powershell.exe' }
     $bothMessages = Join-Path $work 'both.txt'

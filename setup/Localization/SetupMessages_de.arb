@@ -174,6 +174,7 @@
   "WinHelperUnsafeParent": "Der Ordner {Path} ist nicht sicher: Andere Benutzer können seinen übergeordneten Ordner {Parent} umbenennen oder ändern und ihn so ersetzen. Verwenden Sie den Standardort, oder erlauben Sie nur Administratoren, {Parent} zu ändern.",
   "WinHelperLicenseKeyStored": "Der Lizenzschlüssel wurde in {Path} gespeichert.",
   "WinHelperLicenseKeyRetired": "Der installierte Lizenzschlüssel wurde in {Path} umbenannt.",
+  "WinHelperLicenseKeyFailed": "Der Lizenzschlüssel konnte nicht gespeichert oder umbenannt werden. Siehe {LogFile}.",
   "WinHelperFailed": "Fehler: {Message}",
   "ShRunAsRoot": "Führen Sie dieses Skript als root aus, zum Beispiel mit sudo.",
   "ShUsage": "Aufruf: {Script} [Optionen]",

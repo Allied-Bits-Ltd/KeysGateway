@@ -237,6 +237,8 @@
   "@WinHelperLicenseKeyStored": { "placeholders": { "Path": { "type": "String" } } },
   "WinHelperLicenseKeyRetired": "The installed license key was renamed to {Path}.",
   "@WinHelperLicenseKeyRetired": { "placeholders": { "Path": { "type": "String" } } },
+  "WinHelperLicenseKeyFailed": "The license key could not be stored or renamed. See {LogFile}.",
+  "@WinHelperLicenseKeyFailed": { "placeholders": { "LogFile": { "type": "String" } } },
   "WinHelperFailed": "Error: {Message}",
   "@WinHelperFailed": { "placeholders": { "Message": { "type": "String" } } },
   "ShRunAsRoot": "Run this script as root, for example with sudo.",

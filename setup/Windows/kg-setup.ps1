@@ -769,17 +769,30 @@ function Test-KgLicenseKeyTarget([string] $Path) {
 }
 
 function Move-KgLicenseKeyFile([string] $ConfigDir) {
-    <# Renames <ConfigDir>\license.key to license.key.old; an older license.key.old is deleted first. Both names have
-       been checked by the caller. #>
+    <# Renames <ConfigDir>\license.key to license.key.old. An older license.key.old is first renamed to a temporary name
+       and deleted only once the move has succeeded; when the move fails, it gets its name back and the exception goes
+       on to the caller. Both names have been checked by the caller. #>
     $key = Join-Path $ConfigDir $script:LicenseKeyName
     $old = Join-Path $ConfigDir $script:LicenseKeyOldName
-    if ($null -ne (Get-KgItemAttributes $old)) {
-        $attributes = Get-KgItemAttributes $old
+    $parked = $null
+    $attributes = Get-KgItemAttributes $old
+    if ($null -ne $attributes) {
         if (($attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { [System.IO.File]::SetAttributes($old, ($attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))) }
-        [System.IO.File]::Delete($old)
-        Write-KgLog "The older $old was replaced."
+        $parked = Join-Path $ConfigDir ($script:LicenseKeyOldName + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::Move($old, $parked)
     }
-    [System.IO.File]::Move($key, $old)
+    try { [System.IO.File]::Move($key, $old) }
+    catch {
+        if ($parked) { [System.IO.File]::Move($parked, $old) }
+        throw
+    }
+    if ($parked) {
+        try {
+            [System.IO.File]::Delete($parked)
+            Write-KgLog "The older $old was replaced."
+        }
+        catch { Write-KgLog "The older $old was replaced, but its renamed copy $parked could not be deleted ($($_.Exception.GetBaseException().GetType().FullName)); delete it by hand." }
+    }
     Write-KgLog "The installed licence key $key was renamed to $old."
     return $old
 }
@@ -849,6 +862,19 @@ function Invoke-KgLicenseKeyStep {
         return (Move-KgLicenseKeyAside -ConfigDir $ConfigDir)
     }
     return $true
+}
+
+function Invoke-KgLicenseKeyStepSafely {
+    <# Invoke-KgLicenseKeyStep for Configure: an exception (a locked or unreadable key file) is logged by its type only
+       and reported (LicenseKeyFailed), and $false is returned, so that the pepper, the configuration and its
+       validation still run; Configure then exits with 2. #>
+    try { return (Invoke-KgLicenseKeyStep) }
+    catch {
+        # The innermost type: a .NET method call arrives wrapped in a MethodInvocationException.
+        Write-KgLog "The licence key step failed ($($_.Exception.GetBaseException().GetType().FullName)); the rest of the configuration goes on."
+        Add-KgMessage 'LicenseKeyFailed' @($script:LogFile)
+        return $false
+    }
 }
 
 # --------------------------------------------------------------------------------------------- actions
@@ -1212,7 +1238,7 @@ function Invoke-KgConfigure {
     Open-KgLogFile
     Register-KgEventSource
     # The key that the installer checked; a failure here is a failed configuration (exit 2) once the rest is done.
-    $licenseOk = Invoke-KgLicenseKeyStep
+    $licenseOk = Invoke-KgLicenseKeyStepSafely
     $pepperOk = Set-KgPepper
     $configOk = Set-KgConfiguration
     $configPath = Join-Path $ConfigDir 'appsettings.json'
@@ -1226,14 +1252,16 @@ function Invoke-KgConfigure {
         if ($facts) { Set-KgFirewall $facts.Ports }
         else { Write-KgLog 'The firewall rule was not changed: the ports are not known without a readable configuration.' }
     }
-    if (-not $licenseOk) { return 2 }
-    if (-not ($pepperOk -and $configOk)) { return 1 }
+    # A licence key failure is exit code 2, before any other failure; the configuration is still validated.
+    $failed = if ($licenseOk) { 1 } else { 2 }
+    if (-not ($pepperOk -and $configOk)) { return $failed }
 
     if ($facts) { Set-KgChildEnvironment $facts.DevelopmentKeyVariables } else { $script:ChildEnvironment = @{} }
     try { $r = Invoke-KgProcess -File (Join-Path $InstallDir $script:ServerExe) -Arguments @('config', 'validate', '--contentRoot', $ConfigDir.TrimEnd('\')) -ChildEnvironment }
     finally { $script:ChildEnvironment = @{} }
-    if ($r.ExitCode -ne 0) { Add-KgMessage 'ConfigInvalid' @($script:LogFile); return 1 }
+    if ($r.ExitCode -ne 0) { Add-KgMessage 'ConfigInvalid' @($script:LogFile); return $failed }
     Add-KgMessage 'ConfigValid'
+    if (-not $licenseOk) { return 2 }
     return 0
 }
 
