@@ -31,3 +31,6 @@ setup/Xcopy/run.cmd text eol=crlf
 setup/Localization/*.arb text eol=lf
 setup/Windows/*.iss text eol=crlf
 setup/keys/*.asc text eol=lf
+
+# The logo SVG goes into the Linux packages and their build bundle (which refuses CR): always LF
+*.svg text eol=lf
