@@ -24,6 +24,16 @@ public sealed class GatewayComposerTests : IDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // Owner-only, as in a real deployment: the gateway warns about secret files others can read.
+    private static async Task WriteSecretFileAsync(string path, string contents, CancellationToken cancellationToken)
+    {
+        await File.WriteAllTextAsync(path, contents, cancellationToken);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
     [Fact]
     public async Task Development_configuration_with_in_memory_components_builds()
     {
@@ -202,7 +212,7 @@ public sealed class GatewayComposerTests : IDisposable
     public async Task Pepper_file_wins_over_the_variable_and_warns()
     {
         string file = Path.Combine(dir, "pepper");
-        await File.WriteAllTextAsync(file, Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray()) + "\r\n", Ct);
+        await WriteSecretFileAsync(file, Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray()) + "\r\n", Ct);
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
         config.Vault.TokenPepperFile = file;
         env["KEYSGATEWAY_TOKEN_PEPPER"] = "not base64 and ignored";
@@ -221,7 +231,7 @@ public sealed class GatewayComposerTests : IDisposable
     public async Task A_pepper_file_alone_needs_no_variable_and_no_warning()
     {
         string file = Path.Combine(dir, "pepper");
-        await File.WriteAllTextAsync(file, Convert.ToBase64String(new byte[32]), Ct);
+        await WriteSecretFileAsync(file, Convert.ToBase64String(new byte[32]), Ct);
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
         config.Vault.TokenPepperFile = file;
         config.Kmip.CredentialPepperFile = file;
@@ -241,7 +251,7 @@ public sealed class GatewayComposerTests : IDisposable
     public async Task A_bad_pepper_file_is_reported_without_its_content(string content, string expected)
     {
         string file = Path.Combine(dir, "pepper");
-        await File.WriteAllTextAsync(file, content, Ct);
+        await WriteSecretFileAsync(file, content, Ct);
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
         config.Vault.TokenPepperFile = file;
 
@@ -270,7 +280,7 @@ public sealed class GatewayComposerTests : IDisposable
     public async Task The_vault_pepper_file_is_not_shared_with_the_kmip_credentials()
     {
         string file = Path.Combine(dir, "pepper");
-        await File.WriteAllTextAsync(file, Convert.ToBase64String(new byte[32]), Ct);
+        await WriteSecretFileAsync(file, Convert.ToBase64String(new byte[32]), Ct);
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
         config.Vault.TokenPepperFile = file;
         config.Kmip.CredentialPepperEnvironmentVariable = "KG_TEST_NO_SUCH_PEPPER";
@@ -300,7 +310,7 @@ public sealed class GatewayComposerTests : IDisposable
     public async Task A_short_credential_pepper_file_is_reported_with_its_path()
     {
         string file = Path.Combine(dir, "short");
-        await File.WriteAllTextAsync(file, "AAAAAAAAAAAAAAAAAAAAAA==", Ct);
+        await WriteSecretFileAsync(file, "AAAAAAAAAAAAAAAAAAAAAA==", Ct);
         GatewayConfiguration config = Config("Development", "http://127.0.0.1:0");
         config.Kmip.CredentialPepperFile = file;
         config.Kmip.ClientRules[0].CredentialUsername = "sbb";

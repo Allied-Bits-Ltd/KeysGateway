@@ -75,7 +75,8 @@ internal static class AdminCommands
 
         ILogger logger = loggers.CreateLogger(typeof(AdminCommands).FullName!);
         long started = Stopwatch.GetTimestamp();
-        logger.LogAdminCommandStarted(args[0], options.Names.Count == 0 ? "-" : string.Join(", ", options.Names));
+        List<string> optionNames = options.Names();
+        logger.LogAdminCommandStarted(args[0], optionNames.Count == 0 ? "-" : string.Join(", ", optionNames));
         GatewayRuntime runtime;
         try
         {
@@ -348,7 +349,7 @@ internal static class AdminCommands
 
         public List<string> All(string name) => values.TryGetValue(name, out List<string>? list) ? list : [];
 
-        public List<string> Names => [.. values.Keys.Concat(flags).Order(StringComparer.Ordinal)];
+        public List<string> Names() => [.. values.Keys.Concat(flags).Order(StringComparer.Ordinal)];
 
         public bool Flag(string name) => flags.Contains(name);
 

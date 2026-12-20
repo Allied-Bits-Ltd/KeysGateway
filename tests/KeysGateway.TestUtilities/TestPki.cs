@@ -124,7 +124,13 @@ public sealed class TestPki : IDisposable
             File.WriteAllText(Path.Combine(directory, name + ".pem"), chain);
             using AsymmetricAlgorithm key = (AsymmetricAlgorithm?)cert.GetECDsaPrivateKey() ?? cert.GetRSAPrivateKey()
                 ?? throw new InvalidOperationException("The certificate has no private key.");
-            File.WriteAllText(Path.Combine(directory, name + ".key"), key.ExportPkcs8PrivateKeyPem() + "\n");
+            string keyFile = Path.Combine(directory, name + ".key");
+            File.WriteAllText(keyFile, key.ExportPkcs8PrivateKeyPem() + "\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                // Owner-only, as in a real deployment: the gateway warns about private key files others can read.
+                File.SetUnixFileMode(keyFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
         }
     }
 

@@ -13,6 +13,14 @@
     <PublishTrimmed>true</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup>
+    <!-- PublishTrimmed makes the SDK reference Microsoft.NET.ILLink.Tasks at the version it bundles, which changes with
+         every SDK patch (global.json rolls forward) and then breaks the locked restore. Pin it so the lock file holds;
+         raise it together with packages.lock.json. -->
+    <KnownILLinkPack Update="@(KnownILLinkPack)">
+      <ILLinkPackVersion Condition="'%(TargetFramework)' == 'net10.0'">10.0.15</ILLinkPackVersion>
+    </KnownILLinkPack>
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\KeysGateway.Licensing\KeysGateway.Licensing.csproj" />
   </ItemGroup>
 </Project>
