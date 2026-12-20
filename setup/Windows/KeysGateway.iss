@@ -496,13 +496,13 @@ begin
   Result := (Code = 0) or ((Code >= 10) and (Code <= 18));
 end;
 
-{ Checks a key file with KeysGateway.LicenseCheck.exe (extracted once to {tmp}) for the license type LicenseIndex. The
+(* Checks a key file with KeysGateway.LicenseCheck.exe (extracted once to {tmp}) for the license type LicenseIndex. The
   command line holds paths only, never the key: cmd.exe redirects the checker's output into {tmp}\license-check.out,
   which is read into Output (one "key=value" per line). Returns the checker's exit code, or -1 when it could not run.
   cmd.exe is kept (rather than Inno's ExecAndCaptureOutput) because it writes the output to files in {tmp} with the
   quoting already tested here; its expansion is the risk: it expands %NAME% even inside quotes, and !NAME! when delayed
   expansion is on in the registry. /V:OFF turns delayed expansion off, and a key file path or {tmp} that holds a % or
-  a ! is refused as a check that could not run (the "could not run" message), so that no path can change the command. }
+  a ! is refused as a check that could not run (the "could not run" message), so that no path can change the command. *)
 function RunLicenseCheck(const KeyFile: String; LicenseIndex: Integer; var Output: TArrayOfString): Integer;
 var
   Exe, OutFile, ErrFile, Params, Line: String;
@@ -744,8 +744,8 @@ begin
     if Code <> 0 then
     begin
       Log('License key refused: the installed key ' + InstalledKeyFile + ' does not cover this build (outcome ' + LicenseValue(Output, 'outcome') + ', exit code ' + IntToStr(Code) + ').');
-      Result := CustomMessage('CommonLicenseKeyInstalledNotCovered') + #13#10 + LicenseRefusalText(Code, Output, InstalledKeyFile, SelectedLicense) +
-        #13#10 + Msg('WinLicenseKeySwitchMissing', ['{#RepositoryUrl}']);
+      Result := CustomMessage('CommonLicenseKeyInstalledNotCovered') + #13#10 + LicenseRefusalText(Code, Output, InstalledKeyFile, SelectedLicense) + #13#10 +
+        Msg('WinLicenseKeySwitchMissing', ['{#RepositoryUrl}']);
       Exit;
     end;
     KeySource := KeyKeepInstalled;
@@ -1245,7 +1245,7 @@ begin
   end;
 end;
 
-{ Writes the memo to {tmp}\license-input.key (UTF-8) for the checker; the text is never logged. }
+(* Writes the memo to {tmp}\license-input.key (UTF-8) for the checker; the text is never logged. *)
 function SaveMemoKey: Boolean;
 var
   Lines: TArrayOfString;
