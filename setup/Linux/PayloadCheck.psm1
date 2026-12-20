@@ -20,9 +20,16 @@
     else System32\tar.exe on Windows, or bsdtar from PATH when that tar.exe has no xz support, and bsdtar
     (libarchive-tools) elsewhere. An rpm header with a tag twice is refused. The entries of the .deb's control.tar must
     be owned by root (uid and gid 0, and the names root/root), as those of its data.tar.
+    A file whose name matches a denied pattern of the stage (Get-KgDeniedPatterns: key material, certificates with
+    private keys, licence key files, the licence key generator library, test signing material, configuration) is
+    refused in a package even when the stage holds it too; the installer bundle is checked the same way
+    (Assert-KgNoDeniedFiles in make-packages-linux.ps1).
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# The denied file names (Find-KgDeniedPattern); already loaded when make-packages-linux.ps1 imports this module.
+Import-Module (Join-Path $PSScriptRoot '..' 'Common' 'KgBuild.psm1')
 
 $script:PackRoot = Join-Path $PSScriptRoot 'pack'
 $script:Executables = @('opt/keysgateway/KeysGateway.Server', 'opt/keysgateway/createdump', 'usr/bin/keysgateway')
@@ -220,6 +227,8 @@ function Test-KgPayloadEntries {
         }
         if ($entry.Type -ne 'File') { $problems.Add("$path is a $($entry.Type), not a regular file"); continue }
         if (-not $seen.Add($path)) { $problems.Add("$path is in the package twice"); continue }
+        $denied = Find-KgDeniedPattern -Name ($path -split '/')[-1]
+        if ($denied) { $problems.Add("$path is a denied file (matches $denied)") }
         $wantedMode = if ($script:Executables -contains $path) { 0x1ED } else { 0x1A4 }
         if (($entry.Mode -band 0x1FF) -ne $wantedMode) { $problems.Add(("{0} has mode {1}, not {2}" -f $path, [Convert]::ToString($entry.Mode -band 0x1FF, 8), [Convert]::ToString($wantedMode, 8))) }
         if ($Expected.Files.ContainsKey($path)) {

@@ -5,13 +5,19 @@
 .DESCRIPTION
     For every target runtime identifier the server is published self-contained, the result is staged (symbols,
     configuration files and documentation XML removed, license files added), a build manifest is written, the Windows
-    binaries are signed, and the requested packages are made. Outputs are below the artifacts directory:
+    binaries are signed, and the requested packages are made. For every target the licence checker that the installers
+    run before they install (KeysGateway.LicenseCheck) is published too, with the same version and release date, and
+    signed with the binaries on Windows. Outputs are below the artifacts directory:
       publish/<rid>/   the raw dotnet publish output
       stage/<rid>/     the cleaned, signed stage that every package is made from
+      work/licensecheck/<rid>/
+                       the licence checker: KeysGateway.LicenseCheck.exe (Windows) or KeysGateway.LicenseCheck (Linux),
+                       one trimmed self-contained file; not part of the stage, the XCOPY package or the image
       packages/        keysgateway-<version>-<rid>.zip|.tar.gz and SHA256SUMS (emptied at the start of each build, so
                        it holds exactly the packages of this run)
       logs/            build-<timestamp>.log
-    The version is <Version> in Directory.Build.props.
+    The version is <Version> in Directory.Build.props. The release date, compiled into the server and the licence
+    checker and recorded in the build manifest (releaseDate), is the UTC date of the HEAD commit (Get-KgReleaseDate).
 .PARAMETER Targets
     Runtime identifiers (win-x64, win-arm64, linux-x64, linux-arm64) separated by commas, or all, windows, linux. Default: all.
 .PARAMETER Packages
@@ -260,6 +266,8 @@ try {
     else {
         $version = Get-KgVersion
     }
+    # One release date for every publish of this build: the server and the licence checker must agree.
+    $releaseDate = Get-KgReleaseDate
 
     # Right before each signing step the folders are checked again: a file added above the checkout while the build
     # ran (a publish takes minutes) would have been read by the build. The checkout's own Directory.Build.targets and
@@ -284,7 +292,7 @@ try {
     }
     if ($kinds.Contains('xcopy') -and $rids.Count -eq 0) { throw 'Nothing to build.' }
 
-    Write-Host "KeysGateway build $version for $($rids -join ', '); packages: $($kinds -join ', '). Log: $logFile"
+    Write-Host "KeysGateway build $version (release date $releaseDate) for $($rids -join ', '); packages: $($kinds -join ', '). Log: $logFile"
     $publishRoot = Join-Path $ArtifactsDir 'publish'
     $stageRoot = Join-Path $ArtifactsDir 'stage'
     $packagesDir = Join-Path $ArtifactsDir 'packages'
@@ -292,6 +300,9 @@ try {
     New-Item -ItemType Directory -Path $packagesDir -Force | Out-Null
     Get-ChildItem -LiteralPath $packagesDir -Force | Remove-Item -Recurse -Force
     $unsigned = [System.Collections.Generic.List[string]]::new()
+    # The licence checker per runtime identifier (rid -> path of the executable), for the installer packagers.
+    $licenseCheckRoot = Join-Path $workRoot 'licensecheck'
+    $licenseChecks = [ordered]@{}
 
     # --- Publish, stage, manifest, sign.
     $signScript = Join-Path $PSScriptRoot 'sign.ps1'
@@ -303,14 +314,26 @@ try {
             if (-not (Test-Path -LiteralPath $publish)) { throw "-SkipPublish: $publish does not exist; publish first." }
         }
         else {
-            Invoke-KgPublish -Rid $rid -Out $publish -Version $version
+            Invoke-KgPublish -Rid $rid -Out $publish -Version $version -ReleaseDate $releaseDate
         }
+        $licenseCheckDir = Join-Path $licenseCheckRoot $rid
+        $licenseCheck = Join-Path $licenseCheckDir $(if ($rid -like 'win-*') { 'KeysGateway.LicenseCheck.exe' } else { 'KeysGateway.LicenseCheck' })
+        if ($SkipPublish) {
+            if (-not (Test-Path -LiteralPath $licenseCheck -PathType Leaf)) { throw "-SkipPublish: $licenseCheck does not exist; publish first." }
+        }
+        else {
+            $licenseCheck = [string] (Invoke-KgPublishLicenseCheck -Rid $rid -Out $licenseCheckDir -Version $version -ReleaseDate $releaseDate | Select-Object -Last 1)
+        }
+        $licenseChecks[$rid] = $licenseCheck
         New-KgStage -Publish $publish -Stage $stage -Version $version
         $signed = $false
         if ($rid -like 'win-*' -and -not $SkipSigning) {
             $toSign = @(Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Name -like 'KeysGateway*.dll' -or $_.Name -eq 'KeysGateway.Server.exe' } |
                     ForEach-Object { $_.FullName })
             if ($toSign.Count -eq 0) { throw "No KeysGateway binaries to sign were found in the stage of $rid." }
+            # The licence checker ships inside the signed installer and runs from Setup's temporary folder: signed with
+            # the same command, in the same call.
+            $toSign += $licenseCheck
             & $recheck "signing the binaries of $rid"
             $signArguments = @{ Files = $toSign }
             if ($RequireSigning) { $signArguments['Require'] = $true }
@@ -320,7 +343,7 @@ try {
             $signed = [bool] ($result | Select-Object -Last 1)
         }
         if ($rid -like 'win-*' -and -not $signed) { $unsigned.Add($rid) }
-        Write-KgManifest -Stage $stage -Rid $rid -Version $version -Signed $signed
+        Write-KgManifest -Stage $stage -Rid $rid -Version $version -ReleaseDate $releaseDate -Signed $signed
         Assert-KgStage -Stage $stage -Rid $rid -Version $version
     }
 
@@ -377,6 +400,7 @@ try {
         Write-Host "BUILD SUCCEEDED: $version"
     }
     foreach ($m in $made) { Write-Host "  $m" }
+    foreach ($rid in $licenseChecks.Keys) { Write-Host "  licence checker ${rid}: $($licenseChecks[$rid])" }
 }
 catch {
     Write-Host "BUILD FAILED: $($_.Exception.Message)"

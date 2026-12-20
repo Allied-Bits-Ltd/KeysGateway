@@ -181,6 +181,7 @@ jobs:
         run: >-
           docker build -f src/KeysGateway.Server/Dockerfile
           --build-arg "VERSION=$VERSION" --build-arg "REVISION=$GITHUB_SHA"
+          --build-arg "RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d)"
           -t "keysgateway:$VERSION-$ARCH" .
 
       - name: Check that the image starts

@@ -473,7 +473,10 @@ try {
     }
     $result = Invoke-Probe
     Check 'msbuild: the repository''s own Directory.Build.targets and .rsp stop the upward search' ($result -match 'targets=\[\] rsp=\[\]') $result
-    Check 'the publish passes -noAutoResponse' (@(Select-String -LiteralPath (Join-Path (Get-KgRepoRoot) 'setup' 'Common' 'KgBuild.psm1') -Pattern "^\s*'-noAutoResponse'").Count -eq 1)
+    $kgBuild = Join-Path (Get-KgRepoRoot) 'setup' 'Common' 'KgBuild.psm1'
+    $publishes = @(Select-String -LiteralPath $kgBuild -Pattern "^\s*'publish', \`$script:").Count
+    Check 'every publish (the server, the licence checker) passes -noAutoResponse' ($publishes -eq 2 -and
+        @(Select-String -LiteralPath $kgBuild -Pattern "^\s*'-noAutoResponse'").Count -eq $publishes) "$publishes publishes"
 
     # --- build.ps1: the bypass is refused with -RequireSigning, before anything runs. The signing command names a
     # missing file, so that nothing could be signed even if the check failed.

@@ -77,6 +77,9 @@ jobs:
       - name: Signing build checks test
         run: pwsh setup/test/build-trust-test.ps1
 
+      - name: Build helpers unit test
+        run: pwsh setup/test/build-unit-test.ps1
+
       - name: Linux package check self-test (bsdtar)
         run: |
           sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libarchive-tools
@@ -115,8 +118,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # The release date is the UTC date of the HEAD commit, as in a package build.
       - name: Build the image (not pushed)
-        run: docker build -f src/KeysGateway.Server/Dockerfile -t keysgateway:ci .
+        run: >-
+          docker build -f src/KeysGateway.Server/Dockerfile
+          --build-arg "RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d)"
+          -t keysgateway:ci .
 
   cloud-emulators:
     name: Cloud backends against emulators

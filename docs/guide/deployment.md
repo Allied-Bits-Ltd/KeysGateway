@@ -588,10 +588,12 @@ notes list the digest of the image index and of each platform image. Pull by dig
 gh attestation verify oci://ghcr.io/allied-bits-ltd/keysgateway:<version> --repo Allied-Bits-Ltd/KeysGateway
 ```
 
-**Build** from the repository root (the build needs the solution-wide files):
+**Build** from the repository root (the build needs the solution-wide files), with the release date of the build, the
+UTC date of the commit you build (the build fails without it):
 
 ```sh
-docker build -f src/KeysGateway.Server/Dockerfile -t keysgateway:1.0.0 .
+docker build -f src/KeysGateway.Server/Dockerfile \
+  --build-arg RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d) -t keysgateway:1.0.0 .
 ```
 
 **Prepare the configuration directory.** It holds `appsettings.json` and the certificates. In the configuration, use

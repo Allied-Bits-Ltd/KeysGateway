@@ -221,6 +221,7 @@ function New-InstallerBundle {
         [void] $sums.Append("$hash  $package`n")
     }
     [System.IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS'), $sums.ToString(), [System.Text.UTF8Encoding]::new($false))
+    Assert-KgNoDeniedFiles -Path $dir -What "The installer bundle $name"
     $archive = Join-Path $PackagesDir "$name.tar.gz"
     New-KgTarGz -Source $dir -Destination $archive -RootName $name -ExecutableNames @('install.sh', 'uninstall.sh')
     Remove-Item -LiteralPath $parent -Recurse -Force

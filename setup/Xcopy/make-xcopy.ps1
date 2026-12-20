@@ -44,7 +44,10 @@ $readme = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'README.txt')).
 # Empty data and logs folders: the configuration check requires the data directory to exist.
 New-Item -ItemType Directory -Path (Join-Path $root 'data'), (Join-Path $root 'logs') | Out-Null
 $stageManifest = Get-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Raw | ConvertFrom-Json
-Write-KgManifest -Stage $root -Rid $Rid -Version $Version -Signed ([bool] $stageManifest.signed)
+# The release date is that of the stage: a stage from an older build without one is refused.
+if ($null -eq $stageManifest.PSObject.Properties['releaseDate']) { throw "The stage manifest in '$Stage' has no release date; build the stage again." }
+$releaseDate = if ($stageManifest.releaseDate -is [DateTime]) { $stageManifest.releaseDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { "$($stageManifest.releaseDate)" }
+Write-KgManifest -Stage $root -Rid $Rid -Version $Version -ReleaseDate $releaseDate -Signed ([bool] $stageManifest.signed)
 Remove-Item -LiteralPath (Join-Path $root 'build-manifest.env')
 Assert-KgStage -Stage $root -Rid $Rid -Version $Version -Package
 

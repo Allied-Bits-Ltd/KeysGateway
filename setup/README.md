@@ -10,8 +10,8 @@ build them.
 - The .NET SDK named in `global.json` (a newer feature band or patch of the same major version is accepted).
 - Optional, Windows only: a code-signing command (see Signing).
 - For `-Packages windows`: Inno Setup 6.3 or later (`ISCC.exe`; see The Windows installer).
-- Optional: Docker, for the Linux container run test (`xcopy-test.ps1 -DockerContext <name>`) and for the Linux
-  packages built in a container (see The Linux packages).
+- Optional: Docker, for the Linux container run test and the server image build test (`xcopy-test.ps1 -DockerContext
+  <name>`) and for the Linux packages built in a container (see The Linux packages).
 - For `-Packages linux -LinuxBuild remote`: OpenSSH (`ssh`, `scp`) with key authentication to the build hosts.
 - For `-Packages linux`: bsdtar (libarchive) with xz support, to check the packages the builder returns (both packages
   are compressed with xz). On Windows that is `tar.exe` of current Windows 11 versions. Older Windows versions ship
@@ -49,6 +49,10 @@ The build prints `BUILD FAILED: <reason>` and exits with code 1 on any error. A 
 ```
 artifacts/publish/<rid>/    raw publish output (self-contained, not single-file, not trimmed, no .pdb)
 artifacts/stage/<rid>/      cleaned and signed stage; every package is made from it
+artifacts/work/licensecheck/<rid>/
+                            the licence checker that the installers run before they install: KeysGateway.LicenseCheck.exe
+                            (Windows, signed with the stage) or KeysGateway.LicenseCheck (Linux), one trimmed
+                            self-contained file; not part of the stage, the XCOPY package or the server image
 artifacts/packages/         keysgateway-<version>-<rid>.zip (Windows) or .tar.gz (Linux), the installers
                             (setup.exe, .deb, .rpm, the Linux installer .tar.gz) requested, and SHA256SUMS; emptied at the start of every build, so it holds exactly the packages of the last run
 artifacts/logs/             build logs
@@ -57,13 +61,29 @@ artifacts/logs/             build logs
 The stage contains the binaries, `LICENSE.md` (the PolyForm Noncommercial and Free Trial licenses), the two commercial
 licenses `LICENSE-Commercial-Internal-Server.md` and `LICENSE-Commercial-Public-Server.md` (all three from the repository's
 root), `THIRD-PARTY-NOTICES.md`, `appsettings.example.json`, the user guide in
-`docs/` and `build-manifest.json` / `build-manifest.env` (version, runtime identifier, commit, dirty flag, signed flag,
+`docs/` and `build-manifest.json` / `build-manifest.env` (version, release date, runtime identifier, commit, dirty flag, signed flag,
 SDK version, bundled .NET runtime version, file count; the JSON also lists the runtime and apphost packs under
 `runtimePacks`, which the lock files do not cover: name, version, `nuget` or `sdk`, and the SHA-512 NuGet recorded). The guide's links to files outside `docs/guide` become links to the repository at the release tag
 `v<version>`, which is also where `README.txt`, the installers and the package descriptions point for the guide online.
-Key material and configuration (`*.pem`, `*.pfx`, `*.key`, `*.snk`, `*.env`, `appsettings.json`) must not be in a stage
-or package; the build fails if one is. An unsigned Windows build ends with `BUILD SUCCEEDED (UNSIGNED)`.
+Key material and configuration (`*.pem`, `*.pfx`, `*.p12`, `*.key`, `*.snk`, `*.env`, `appsettings.json`), the licence
+key generator library (`AlliedBits.LicenseKeyLib.Generation*`, used only by the tests) and test signing material
+(`testsigner*`) must not be in a stage, a package or the Linux installer bundle; the build fails if one is. An unsigned Windows build ends with `BUILD SUCCEEDED (UNSIGNED)`.
 Symbols (`*.pdb`), documentation XML, `web.config` and every `appsettings*.json` except the example are removed.
+
+**Release date.** The licence check compares a key's limits with the release date compiled into the build. The build
+takes it once, from the checkout it builds: the UTC date of the HEAD commit (`git log -1 --format=%ct`), the same rule
+that `src/KeysGateway.Licensing/ReleaseDate.targets` applies to a plain `dotnet build`. It passes it as
+`-p:KeysGatewayReleaseDate=<yyyy-MM-dd>` to the server publish and to the licence checker publish of every target, so
+that the checker that an installer runs agrees with the server it installs, and records it in the build manifest
+(`releaseDate`). Without git or a commit the build fails. The server image takes it as a build argument:
+`docker build -f src/KeysGateway.Server/Dockerfile --build-arg RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d) .`
+(the build fails without it).
+
+**Licence checker.** `KeysGateway.LicenseCheck` is published for every target into `work/licensecheck/<rid>/`: trimmed
+(no trim warnings, 13 to 17 MB instead of 74 MB; `PublishTrimmed` is set in its project file, because as a publish
+property it would reach `KeysGateway.Licensing` and break the locked restore of its lock file), single-file,
+self-contained, with the version and release date of the build. A trim warning fails the build. With `-SkipPublish`
+the checker of the earlier run is reused.
 
 ### The XCOPY package
 
@@ -376,7 +396,8 @@ missing file is an error, while a missing default means no signing command) and 
 file with the file path as its only argument; its output is discarded and only its exit code counts. Each file gets
 five attempts and counts as signed only when the signature is valid, the signer has `O=Allied Bits Ltd.` and there is
 a timestamp. The script never handles passwords. `KeysGateway*.dll` and `KeysGateway.Server.exe` in the Windows
-stages are signed. Without a signing command signing is skipped with a message (an error with `-Require`).
+stages are signed, and the Windows licence checker (`KeysGateway.LicenseCheck.exe`, which runs from Setup's temporary
+folder) in the same call. Without a signing command signing is skipped with a message (an error with `-Require`).
 The command runs in its own folder with `NoDefaultCurrentDirectoryInExePath=1`, so that `cmd.exe` does not look for
 the programs it calls (`signtool`) in the current folder first; the Linux signing command runs the same way.
 `pwsh setup/sign.ps1 -SelfTest` tests the retry and verification logic with a stand-in command, and the refusals of
@@ -568,6 +589,17 @@ skip-worktree or assume-unchanged are refused, and a tag that is missing on `ori
 or an `origin` that cannot be reached is refused. CI runs it on Linux next to the signing self-test and on Windows.
 
 ```powershell
+pwsh setup/test/build-unit-test.ps1
+```
+
+Tests the build helpers that need no publish: the release date is `yyyy-MM-dd`, the UTC date of the HEAD commit (also
+for a commit late in the evening west of UTC, whose local date differs) and an error outside a git checkout; a release
+date that is not a real date and an unknown runtime identifier are refused by the publish helpers; a stage holding
+`AlliedBits.LicenseKeyLib.Generation.dll`, a `.pfx`, a `.p12`, a `.key` or a `testsigner*` file (also in a subfolder)
+is refused, as is such a file in the installer bundle (`Assert-KgNoDeniedFiles`); the manifest records the release date
+and a manifest without one is refused. CI runs it in the packaging-scripts job.
+
+```powershell
 pwsh setup/test/linux-payload-test.ps1
 ```
 
@@ -575,19 +607,21 @@ Tests the package check (`setup/Linux/PayloadCheck.psm1`) without a Linux builde
 packages laid out like `pack.sh`'s must pass, and each change a builder could make (a changed, added or missing file, a
 mode, owner (in a `.deb`, the numeric owner and the owner names must both be root, in the data and in the control archive), set-user-ID bit or link, a changed maintainer script or scriptlet, a duplicate, missing, extra or reordered `.deb` member, an extra rpm script
 or program (`%pretrans`, `%posttrans`), another rpm header tag, a header tag that appears twice, scriptlet flags, an
-rpm header that does not describe its payload) must be refused; a bsdtar without xz support is refused with a
+rpm header that does not describe its payload, a denied file such as `testsigner.pfx` even when the stage holds it too) must be refused; a bsdtar without xz support is refused with a
 message that says what is missing; and `KEYSGATEWAY_BSDTAR` is used when set (a missing file, a name without a path
 or a bsdtar without xz support is refused, and no other is tried). Needs bsdtar; CI runs it in the packaging-scripts job.
 
 ```powershell
-pwsh setup/test/xcopy-test.ps1 [-DockerContext <name>] [-SkipUpgrade]
+pwsh setup/test/xcopy-test.ps1 [-DockerContext <name>] [-SkipUpgrade] [-SkipImage]
 ```
 
 Run the build first. The test checks package names, `SHA256SUMS`, excluded files, tar modes and the manifest version
 for all four packages, then runs the package of the host runtime identifier (configuration with `config init`,
 `/health/live`, a token and the Vault API, stop, upgrade over the first extraction with a second build made with
-`-VersionOverride`). With `-DockerContext` it also runs the Linux package in an `ubuntu:24.04` container on that
-context and probes the health endpoint from inside the container.
+`-VersionOverride`). It also checks that every manifest has a release date and that no package holds the licence
+checker. With `-DockerContext` it also runs the Linux package in an `ubuntu:24.04` container on that context and probes
+the health endpoint from inside the container, and (unless `-SkipImage`) builds the server image there with
+`--build-arg RELEASE_DATE`, runs `admin help` in it, and checks that a build without `RELEASE_DATE` fails.
 
 ## Packages from CI
 

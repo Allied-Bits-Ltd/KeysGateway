@@ -23,8 +23,9 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/rpmdb"
 rpmq() { rpm --dbpath "$work/rpmdb" "$@"; }
 
-# Names that must never be in a package (symbols, configuration, key material).
-denied_re='(\.pdb|\.pem|\.pfx|\.key|\.snk|\.env|/appsettings\.json)$'
+# Names that must never be in a package (symbols, configuration, key material, the licence key generator library, test
+# signing material); the same names as Get-KgDeniedPatterns in setup/Common/KgBuild.psm1.
+denied_re='(\.pdb|\.pem|\.pfx|\.p12|\.key|\.snk|\.env|/appsettings\.json|/AlliedBits\.LicenseKeyLib\.Generation[^/]*|/testsigner[^/]*)$'
 expected_files='./opt/keysgateway/KeysGateway.Server
 ./opt/keysgateway/build-manifest.json
 ./usr/bin/keysgateway

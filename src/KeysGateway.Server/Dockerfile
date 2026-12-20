@@ -1,7 +1,10 @@
 # KeysGateway server image.
 #
-# Build from the repository root (the build context must contain the solution-wide props and global.json):
-#   docker build -f src/KeysGateway.Server/Dockerfile -t keysgateway:1.0.0 .
+# Build from the repository root (the build context must contain the solution-wide props and global.json), with the
+# release date of the build: the UTC date of the HEAD commit, which the licence check compares with a key's limits
+# (the build fails without it; the context holds no .git to read it from):
+#   docker build -f src/KeysGateway.Server/Dockerfile \
+#     --build-arg RELEASE_DATE=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d) -t keysgateway:1.0.0 .
 #
 # Runtime layout:
 #   /app                         the server
@@ -31,13 +34,24 @@ COPY src/KeysGateway.Storage.Sql/KeysGateway.Storage.Sql.csproj src/KeysGateway.
 COPY src/KeysGateway.Storage.Sqlite/KeysGateway.Storage.Sqlite.csproj src/KeysGateway.Storage.Sqlite/packages.lock.json src/KeysGateway.Storage.Sqlite/
 COPY src/KeysGateway.Backends.Aws/KeysGateway.Backends.Aws.csproj src/KeysGateway.Backends.Aws/packages.lock.json src/KeysGateway.Backends.Aws/
 COPY src/KeysGateway.Backends.Azure/KeysGateway.Backends.Azure.csproj src/KeysGateway.Backends.Azure/packages.lock.json src/KeysGateway.Backends.Azure/
+# The project imports ReleaseDate.targets, which must exist when the project is read for the restore.
+COPY src/KeysGateway.Licensing/KeysGateway.Licensing.csproj src/KeysGateway.Licensing/packages.lock.json src/KeysGateway.Licensing/ReleaseDate.targets src/KeysGateway.Licensing/
 COPY src/KeysGateway.Server/KeysGateway.Server.csproj src/KeysGateway.Server/packages.lock.json src/KeysGateway.Server/
 # Locked: the packages and their content hashes must match the committed lock files.
 RUN dotnet restore src/KeysGateway.Server/KeysGateway.Server.csproj --locked-mode
+# The release date (yyyy-MM-dd) compiled into the licence check. Declared after the restore, so that a new date keeps
+# the restore layer, and checked before the sources are copied, so that a build without it fails before compiling.
+ARG RELEASE_DATE
+RUN case "$RELEASE_DATE" in \
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; \
+        *) echo "RELEASE_DATE must be the release date as yyyy-MM-dd (got '$RELEASE_DATE'). Build with" \
+                "--build-arg RELEASE_DATE=\$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d)" >&2; exit 1 ;; \
+    esac
 COPY src/ src/
 # Analyzers already run in development and CI; skipping them here keeps the image build fast.
 RUN dotnet publish src/KeysGateway.Server/KeysGateway.Server.csproj -c Release --no-restore -o /app \
         -p:UseAppHost=false -p:RunAnalyzers=false -p:GenerateDocumentationFile=false \
+        -p:KeysGatewayReleaseDate=${RELEASE_DATE} \
     && rm -f /app/appsettings.example.json \
     && mkdir -p /data/var/lib/keysgateway /data/etc/keysgateway \
     && chmod 0700 /data/var/lib/keysgateway

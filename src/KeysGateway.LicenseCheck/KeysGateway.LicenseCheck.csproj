@@ -8,6 +8,9 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
+    <!-- Trimmed: no trim warnings, and 13-17 MB instead of 74 MB (see Invoke-KgPublishLicenseCheck in setup/Common/KgBuild.psm1).
+         Set here and not on the publish command line, where it would reach KeysGateway.Licensing and its lock file. -->
+    <PublishTrimmed>true</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\KeysGateway.Licensing\KeysGateway.Licensing.csproj" />

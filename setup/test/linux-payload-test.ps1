@@ -351,6 +351,27 @@ try {
     $result = Test-Package $path
     Check 'rpm: a changed binary is refused' ($result -match 'KeysGateway.Server differs from the stage') $result
 
+    # A denied file (key material, the licence key generator, test signing material) is refused even when the stage
+    # holds it too, so that the package matches the stage.
+    foreach ($deniedName in 'AlliedBits.LicenseKeyLib.Generation.dll', 'testsigner.pfx', 'license.key', 'signer.p12') {
+        $deniedStage = Join-Path $work ('stage-denied-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        Copy-Item -LiteralPath $stage -Destination $deniedStage -Recurse
+        New-File (Join-Path $deniedStage $deniedName) "x`n"
+        $savedExpected = $expected
+        $expected = Get-KgExpectedPayload -Stage $deniedStage -MessagesDir $messages
+        try {
+            $path = Join-Path $work ('denied-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '_amd64.deb')
+            New-Deb $path (Get-PackageEntries $deniedStage $messages -Deb)
+            $result = Test-Package $path
+            Check "deb: a denied file ($deniedName) that the stage holds too is refused" ($result -match "opt/keysgateway/$([regex]::Escape($deniedName)) is a denied file") $result
+            $path = Join-Path $work ('denied-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.x86_64.rpm')
+            New-Rpm $path (Get-PackageEntries $deniedStage $messages)
+            $result = Test-Package $path
+            Check "rpm: a denied file ($deniedName) that the stage holds too is refused" ($result -match "opt/keysgateway/$([regex]::Escape($deniedName)) is a denied file") $result
+        }
+        finally { $expected = $savedExpected }
+    }
+
     # bsdtar without xz support (tar.exe of older Windows versions) is refused with what is missing and where to get it.
     $fakeDir = Join-Path $work 'fake-tar'
     New-Item -ItemType Directory -Path $fakeDir | Out-Null

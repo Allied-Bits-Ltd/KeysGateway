@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 
 $script:RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 $script:ServerProject = Join-Path $script:RepoRoot 'src' 'KeysGateway.Server' 'KeysGateway.Server.csproj'
+# The pre-install licence key check that the installers run (not part of the server payload).
+$script:LicenseCheckProject = Join-Path $script:RepoRoot 'src' 'KeysGateway.LicenseCheck' 'KeysGateway.LicenseCheck.csproj'
 
 # The runtime identifiers that are built.
 $script:AllRids = @('win-x64', 'win-arm64', 'linux-x64', 'linux-arm64')
@@ -12,8 +14,10 @@ $script:AllRids = @('win-x64', 'win-arm64', 'linux-x64', 'linux-arm64')
 # Files a package must not contain: symbols, configuration (only the example is shipped), documentation XML, IIS config.
 $script:ExcludedPatterns = @('*.pdb', '*.xml', 'web.config')
 $script:ExampleConfig = 'appsettings.example.json'
-# Key material, secrets and configuration must never be in a stage or a package (the manifest .env is allowed in a stage only).
-$script:DeniedPatterns = @('*.pem', '*.pfx', '*.key', '*.snk', '*.env', 'appsettings.json')
+# Key material, secrets and configuration must never be in a stage or a package (the manifest .env is allowed in a stage
+# only): among them the licence key generator library (only the tests use it), certificates with their private keys,
+# licence key files and the test signing material (testsigner*).
+$script:DeniedPatterns = @('*.pem', '*.pfx', '*.p12', '*.key', '*.snk', '*.env', 'appsettings.json', 'AlliedBits.LicenseKeyLib.Generation*', 'testsigner*')
 # The public repository; the online user guide of a version is at its release tag v<version>.
 $script:RepositoryUrl = 'https://github.com/Allied-Bits-Ltd/KeysGateway'
 # The folder of the stage (and of the XCOPY package and the Windows installation) that holds the user guide.
@@ -64,6 +68,34 @@ function Get-KgDeniedPatterns {
     return , $script:DeniedPatterns
 }
 
+function Find-KgDeniedPattern {
+    <# .SYNOPSIS The denied pattern (Get-KgDeniedPatterns) that a file name matches, or $null. #>
+    param([Parameter(Mandatory)][string] $Name)
+    foreach ($pattern in $script:DeniedPatterns) {
+        if ($Name -like $pattern) { return $pattern }
+    }
+    return $null
+}
+
+function Assert-KgNoDeniedFiles {
+    <#
+    .SYNOPSIS
+        Throws when a folder, or any folder below it, holds a file whose name matches a denied pattern
+        (Get-KgDeniedPatterns); the message starts with What. Names in Allow are not refused.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][string] $What,
+        [string[]] $Allow = @()
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw "$What '$Path' does not exist." }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force)) {
+        if ($Allow -contains $file.Name) { continue }
+        $pattern = Find-KgDeniedPattern -Name $file.Name
+        if ($pattern) { throw "$What contains the denied file $($file.FullName) (matches $pattern)." }
+    }
+}
+
 function Get-KgRepoRoot {
     <# .SYNOPSIS The repository root (the directory that holds Directory.Build.props). #>
     return $script:RepoRoot
@@ -99,6 +131,37 @@ function Assert-KgVersionText {
     }
 }
 
+function Assert-KgReleaseDateText {
+    <# .SYNOPSIS Throws unless the text is a real date of the form yyyy-MM-dd. #>
+    param([AllowEmptyString()][string] $ReleaseDate)
+    $parsed = [DateTime]::MinValue
+    if ($ReleaseDate -notmatch '^\d{4}-\d{2}-\d{2}$' -or
+        -not [DateTime]::TryParseExact($ReleaseDate, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref] $parsed)) {
+        throw "'$ReleaseDate' is not a release date of the form yyyy-MM-dd."
+    }
+}
+
+function Get-KgReleaseDate {
+    <#
+    .SYNOPSIS
+        The release date of a build: the UTC date (yyyy-MM-dd) of the commit time of HEAD in the checkout, the same rule
+        as src/KeysGateway.Licensing/ReleaseDate.targets. build.ps1 computes it once and passes it to every publish
+        (-p:KeysGatewayReleaseDate), so that the server and the licence checker of a build carry the same date.
+        Throws when git or the commit is not available. In a signing build git is checked like every program the build
+        runs (Resolve-KgTool).
+    #>
+    param([string] $RepoRoot = $script:RepoRoot)
+    $git = Resolve-KgTool -Name 'git' -Optional -What 'git'
+    if (-not $git) { throw 'The release date is the date of the HEAD commit, and git was not found.' }
+    $text = "$(& $git -C $RepoRoot log -1 --format=%ct 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0 -or $text -notmatch '^\d+$') {
+        throw "The release date is the date of the HEAD commit, and git cannot read it in $RepoRoot (build from a git checkout)."
+    }
+    $date = [DateTimeOffset]::FromUnixTimeSeconds([long] $text).UtcDateTime.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    Assert-KgReleaseDateText $date
+    return $date
+}
+
 function Invoke-KgNative {
     <# .SYNOPSIS Runs a native command, shows its output (and so records it in the transcript), throws on a non-zero exit code. #>
     param(
@@ -126,22 +189,73 @@ function Invoke-KgPublish {
     param(
         [Parameter(Mandatory)][string] $Rid,
         [Parameter(Mandatory)][string] $Out,
-        [string] $Version
+        [string] $Version,
+        # The release date (yyyy-MM-dd, Get-KgReleaseDate) compiled into the licence check.
+        [Parameter(Mandatory)][AllowEmptyString()][string] $ReleaseDate
     )
     if ($script:AllRids -notcontains $Rid) { throw "Unknown runtime identifier '$Rid'." }
+    Assert-KgReleaseDateText $ReleaseDate
     if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
     $arguments = @(
         'publish', $script:ServerProject, '-c', 'Release', '-r', $Rid, '--self-contained', 'true',
         '-o', $Out, '-p:PublishSingleFile=false', '-p:PublishTrimmed=false',
         '-p:DebugType=None', '-p:DebugSymbols=false', '-p:TreatWarningsAsErrors=true', '-p:RestoreLockedMode=true', '-nologo',
         # No response files: neither MSBuild.rsp next to MSBuild nor a Directory.Build.rsp (the repository's own is empty).
-        '-noAutoResponse'
+        '-noAutoResponse', "-p:KeysGatewayReleaseDate=$ReleaseDate"
     )
     if ($Version) {
         $numeric = ($Version -split '-')[0]
         $arguments += @("-p:Version=$Version", "-p:FileVersion=$numeric", "-p:AssemblyVersion=$numeric")
     }
     Invoke-KgNative -File (Resolve-KgTool -Name 'dotnet') -Arguments $arguments -WorkingDirectory $script:RepoRoot
+}
+
+function Invoke-KgPublishLicenseCheck {
+    <#
+    .SYNOPSIS
+        Publishes the licence checker (KeysGateway.LicenseCheck) for one runtime identifier into Out: one self-contained,
+        trimmed executable, Release, no symbols, with the version and the release date of the server build it is
+        packaged with (the checker compares a key with them). Returns the path of the executable
+        (KeysGateway.LicenseCheck.exe on Windows, KeysGateway.LicenseCheck on Linux) and reports its size.
+    .NOTES
+        Trimmed, decided once (December 2026): the trimmed publish reports no trim warning (IL2xxx/IL3xxx) and gives the
+        same answers as the untrimmed one, at 13 MB instead of 74 MB on win-x64 and 17 MB instead of 74 MB on linux-x64.
+        PublishTrimmed (like PublishSingleFile and SelfContained) is set in KeysGateway.LicenseCheck.csproj, not passed
+        here: as a global property it would reach KeysGateway.Licensing too, add Microsoft.NET.ILLink.Tasks to its
+        package references and break the locked restore of its lock file, which the server build shares. A trim warning
+        fails the publish (TreatWarningsAsErrors); there is no untrimmed fallback.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Rid,
+        [Parameter(Mandatory)][string] $Out,
+        [Parameter(Mandatory)][string] $Version,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $ReleaseDate
+    )
+    if ($script:AllRids -notcontains $Rid) { throw "Unknown runtime identifier '$Rid'." }
+    Assert-KgReleaseDateText $ReleaseDate
+    Assert-KgVersionText $Version
+    if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
+    $numeric = ($Version -split '-')[0]
+    $arguments = @(
+        'publish', $script:LicenseCheckProject, '-c', 'Release', '-r', $Rid, '--self-contained', 'true', '-o', $Out,
+        '-p:DebugType=None', '-p:DebugSymbols=false', '-p:TreatWarningsAsErrors=true', '-p:RestoreLockedMode=true', '-nologo',
+        '-noAutoResponse', "-p:KeysGatewayReleaseDate=$ReleaseDate",
+        "-p:Version=$Version", "-p:FileVersion=$numeric", "-p:AssemblyVersion=$numeric"
+    )
+    Invoke-KgNative -File (Resolve-KgTool -Name 'dotnet') -Arguments $arguments -WorkingDirectory $script:RepoRoot
+    $name = if (Test-KgWindowsRid $Rid) { 'KeysGateway.LicenseCheck.exe' } else { 'KeysGateway.LicenseCheck' }
+    $executable = Join-Path $Out $name
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw "The licence checker publish for $Rid did not write $name." }
+    # One file: anything else in the output is documentation XML, which is not shipped.
+    $other = @(Get-ChildItem -LiteralPath $Out -Recurse -File | Where-Object { $_.Name -ne $name -and $_.Extension -ne '.xml' })
+    if ($other.Count -gt 0) { throw "The licence checker for $Rid is not a single file; the publish also wrote $($other[0].Name)." }
+    Assert-KgNoDeniedFiles -Path $Out -What "The licence checker publish for $Rid"
+    $machine = Get-KgBinaryMachine $executable
+    $expected = $Rid.Split('-')[1]
+    if ($machine -ne $expected) { throw "$name for $Rid is for '$machine', expected '$expected'." }
+    $size = (Get-Item -LiteralPath $executable).Length
+    Write-Host ([string]::Format([Globalization.CultureInfo]::InvariantCulture, 'Licence checker for {0}: {1} ({2:N1} MB, {3} bytes, trimmed)', $Rid, $executable, ($size / 1MB), $size))
+    return $executable
 }
 
 # The texts of the two commercial licenses (repository root); every package carries them next to LICENSE.md.
@@ -785,13 +899,16 @@ function Get-KgSdkVersion {
 }
 
 function Write-KgManifest {
-    <# .SYNOPSIS Writes build-manifest.json and build-manifest.env (version, rid, commit, dirty, SDK, bundled runtime, runtime and apphost packs, file count) into the stage. #>
+    <# .SYNOPSIS Writes build-manifest.json and build-manifest.env (version, release date, rid, commit, dirty, SDK, bundled runtime, runtime and apphost packs, file count) into the stage. #>
     param(
         [Parameter(Mandatory)][string] $Stage,
         [Parameter(Mandatory)][string] $Rid,
         [Parameter(Mandatory)][string] $Version,
+        # The release date compiled into the build (Get-KgReleaseDate).
+        [Parameter(Mandatory)][AllowEmptyString()][string] $ReleaseDate,
         [bool] $Signed = $false
     )
+    Assert-KgReleaseDateText $ReleaseDate
     $json = Join-Path $Stage 'build-manifest.json'
     $envFile = Join-Path $Stage 'build-manifest.env'
     Remove-Item -LiteralPath $json, $envFile -Force -ErrorAction SilentlyContinue
@@ -815,6 +932,7 @@ function Write-KgManifest {
     $manifest = [ordered]@{
         product   = 'KeysGateway'
         version   = $Version
+        releaseDate = $ReleaseDate
         rid       = $Rid
         commit    = $git.Commit
         dirty     = $git.Dirty
@@ -827,7 +945,7 @@ function Write-KgManifest {
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($json, ((ConvertTo-Json $manifest -Depth 5) + "`n"), $utf8)
     $lines = @(
-        "KG_VERSION=$Version", "KG_RID=$Rid", "KG_COMMIT=$($git.Commit)",
+        "KG_VERSION=$Version", "KG_RELEASE_DATE=$ReleaseDate", "KG_RID=$Rid", "KG_COMMIT=$($git.Commit)",
         "KG_DIRTY=$($git.Dirty.ToString().ToLowerInvariant())", "KG_SIGNED=$($Signed.ToString().ToLowerInvariant())", "KG_SDK=$sdk", "KG_RUNTIME=$runtime",
         "KG_FILE_COUNT=$count"
     )
@@ -880,11 +998,9 @@ function Assert-KgStage {
         }
     }
     foreach ($file in $files) {
-        foreach ($pattern in $script:DeniedPatterns) {
-            if ($file.Name -like $pattern -and -not (-not $Package -and $file.Name -eq 'build-manifest.env')) {
-                throw "Stage '$Stage' contains the denied file $($file.FullName) (matches $pattern)."
-            }
-        }
+        if (-not $Package -and $file.Name -eq 'build-manifest.env') { continue }
+        $pattern = Find-KgDeniedPattern -Name $file.Name
+        if ($pattern) { throw "Stage '$Stage' contains the denied file $($file.FullName) (matches $pattern)." }
     }
     $configs = @($files | Where-Object { $_.Name -like 'appsettings*.json' -and $_.Name -ne $script:ExampleConfig })
     if ($configs.Count -gt 0) { throw "Stage '$Stage' contains a configuration file: $($configs[0].FullName)." }
@@ -898,6 +1014,10 @@ function Assert-KgStage {
     $manifest = Get-Content -LiteralPath (Join-Path $Stage 'build-manifest.json') -Raw | ConvertFrom-Json
     if ($manifest.version -ne $Version) { throw "The manifest version '$($manifest.version)' is not '$Version'." }
     if ($manifest.rid -ne $Rid) { throw "The manifest rid '$($manifest.rid)' is not '$Rid'." }
+    if ($null -eq $manifest.PSObject.Properties['releaseDate']) { throw 'The manifest has no release date ("releaseDate").' }
+    # Some PowerShell versions read a date-like JSON string as a DateTime.
+    $releaseDate = if ($manifest.releaseDate -is [DateTime]) { $manifest.releaseDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { "$($manifest.releaseDate)" }
+    try { Assert-KgReleaseDateText $releaseDate } catch { throw "The manifest's release date is invalid: $($_.Exception.Message)" }
     if ($null -eq $manifest.PSObject.Properties['signed']) { throw 'The manifest has no "signed" value.' }
     if ((-not $windows) -and $manifest.signed) { throw 'A Linux stage cannot be signed.' }
     $declared = $manifest.fileCount
@@ -1491,7 +1611,7 @@ function Wait-KgSshHost {
     }
 }
 
-Export-ModuleMember -Function Get-KgDeniedPatterns, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler, Get-KgBroadWriteAccess, Assert-KgTrustedTool, Assert-KgReleaseCheckout,
+Export-ModuleMember -Function Get-KgDeniedPatterns, Find-KgDeniedPattern, Assert-KgNoDeniedFiles, Assert-KgReleaseDateText, Get-KgReleaseDate, Invoke-KgPublishLicenseCheck, Get-KgRepoRoot, Get-KgRids, Test-KgWindowsRid, Get-KgVersion, Assert-KgVersionText, Invoke-KgNative, Find-KgInnoCompiler, Get-KgBroadWriteAccess, Assert-KgTrustedTool, Assert-KgReleaseCheckout,
     Test-KgSigningBuild, Resolve-KgTool, Get-KgUnsafePathFolders, Get-KgUnsafeFolderReasons, Assert-KgSafeBuildFolders, Assert-KgSafePath, Get-KgDockerPluginFolders, Assert-KgSafeDockerPlugins, Invoke-KgSigningCommand, Get-KgPeSigningCommand, Get-KgLinuxSigningCommand,
     Clear-KgBuildOutputs, Get-KgIgnoredBuildInputs, Get-KgAncestorBuildInputs, Assert-KgSigningInputs, Get-KgRemoteTagCommit, Get-KgFinalPath, Get-KgTreeWriteAccess,
     Get-KgToolTreeRoot, Get-KgToolTreeCache, Start-KgToolTreeCache, Stop-KgToolTreeCache,
