@@ -10,12 +10,6 @@ has no matching heading and uses that section as the release notes.
 
 ## [Unreleased]
 
-### Added
-
-- The KeysGateway icon: on `KeysGateway.Server.exe`, on the Windows installer and uninstaller (with the wizard pictures),
-  in the `.deb` and `.rpm` packages (hicolor icon theme), in the NuGet packages (`PackageIcon`), and in the README and the
-  user guide. The files are in `assets/`; `tools/make-icon-assets.ps1` makes the derived ones.
-
 ## [1.0.0] - 2026-12-13
 
 The first release.
@@ -139,6 +133,9 @@ The first release.
   that covers the new build. A silent installation that does not give one, or gives a refused key, fails before it
   changes anything. Installations with `noncommercial` or `trial` need none, and neither do the XCOPY package, a
   package installed directly and the container image, which never ask for a key.
+- The KeysGateway icon: on `KeysGateway.Server.exe`, on the Windows installer and uninstaller (with the wizard pictures),
+  in the `.deb` and `.rpm` packages (hicolor icon theme), in the NuGet packages (`PackageIcon`), and in the README and the
+  user guide. The files are in `assets/`; `tools/make-icon-assets.ps1` makes the derived ones.
 
 ### Changed
 
