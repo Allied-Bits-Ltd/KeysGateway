@@ -657,7 +657,7 @@ check_key_paths() {
     return 0
 }
 
-# shellcheck disable=SC2317 # called through the EXIT trap
+# shellcheck disable=SC2317,SC2329 # called through the EXIT trap
 remove_key_dir() {
     if [ -n "$key_dir" ]; then
         rm -rf -- "$key_dir"
@@ -666,7 +666,9 @@ remove_key_dir() {
 }
 
 # make_key_dir: the private directory (0700, made under umask 077) for the key input and the checker's error output,
-# removed when the script exits (an earlier EXIT trap still runs).
+# removed when the script exits (an earlier EXIT trap still runs). It takes no arguments: set -- below only parses the
+# earlier trap.
+# shellcheck disable=SC2120
 make_key_dir() {
     local previous
     [ -z "$key_dir" ] || return 0
@@ -1078,6 +1080,7 @@ obtain_license_key() {
         fi
     fi
     ensure_checker_dependencies
+    # shellcheck disable=SC2119 # make_key_dir takes no arguments
     make_key_dir
     if [ -n "$license_key_source" ]; then
         source=$license_key_source
@@ -1581,7 +1584,7 @@ create_configuration() {
 
 # validate_server: the offline check the service makes at start-up, run as root with the pepper file itself (the
 # service gets it as a credential) and the development keys only in its own environment.
-# shellcheck disable=SC2317 # called through run
+# shellcheck disable=SC2317,SC2329 # called through run
 validate_server() (
     if [ -f "$development_env" ]; then
         while IFS= read -r line; do
