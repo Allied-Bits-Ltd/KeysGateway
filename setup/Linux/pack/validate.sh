@@ -37,6 +37,8 @@ expected_files='./opt/keysgateway/KeysGateway.Server
 ./usr/share/doc/keysgateway/appsettings.example.json
 ./usr/share/doc/keysgateway/guide/README.md
 ./usr/share/doc/keysgateway/guide/installation.md
+./usr/share/icons/hicolor/48x48/apps/keysgateway.png
+./usr/share/icons/hicolor/scalable/apps/keysgateway.svg
 ./usr/share/keysgateway/messages/en.msg'
 
 # Checks a listing of "<mode> <owner> <group> <path>" lines (paths starting with ./).
@@ -66,8 +68,8 @@ check_listing() {
     awk '{print $4}' "$listing" | grep -E "$denied_re" > "$work/denied" || true
     if [ -s "$work/denied" ]; then fail "denied files:"; cat "$work/denied"; else pass "no symbols, configuration or key material"; fi
 
-    awk '{print $4}' "$listing" | grep -Ev '^\./(opt/keysgateway|usr/bin/keysgateway$|usr/lib/systemd/system/keysgateway\.service$|usr/share/doc/keysgateway|usr/share/keysgateway)' \
-        | grep -Ev '^\./(usr(/bin|/lib(/systemd(/system)?)?|/share(/doc)?)?|opt)?/?$' > "$work/stray" || true
+    awk '{print $4}' "$listing" | grep -Ev '^\./(opt/keysgateway|usr/bin/keysgateway$|usr/lib/systemd/system/keysgateway\.service$|usr/share/doc/keysgateway|usr/share/keysgateway|usr/share/icons/hicolor)' \
+        | grep -Ev '^\./(usr(/bin|/lib(/systemd(/system)?)?|/share(/doc|/icons)?)?|opt)?/?$' > "$work/stray" || true
     if [ -s "$work/stray" ]; then fail "files outside the package's directories:"; cat "$work/stray"; else pass "no files outside the package's directories"; fi
 }
 

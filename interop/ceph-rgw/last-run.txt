@@ -1,0 +1,87 @@
+# Ceph RGW SSE-KMS (quay.io/ceph/ceph:v19), 2026-12-15
+--    Setup: PKI, secrets, gateway configuration (image quay.io/ceph/ceph:v19)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (KMIP :25699, Vault :28203)
+--    Ceph: cluster and RADOS Gateway
+PASS  network
+PASS  Ceph container created
+PASS  bootstrap script copied
+PASS  gateway files copied
+PASS  Ceph container started
+PASS  single-node cluster and RADOS Gateway are up
+PASS  S3 client container
+PASS  phase scripts copied into the containers
+PASS  test files in the S3 client
+PASS  the S3 endpoint answers with the user's credentials
+--    Ceph RGW with the kmip backend
+PASS  key created and activated at the gateway (KMIP)
+PASS  RGW configured for the KMIP backend
+PASS  bucket created
+PASS  unencrypted control object
+PASS  SSE-KMS object written (key rgw-bucket-key)
+PASS  object reports SSE aws:kms
+PASS  object reports the key id
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart SSE-KMS upload (12 MB, aws s3 cp)
+PASS  multipart object reads back unchanged
+PASS  unknown key id: the write is refused
+PASS  no plaintext in the raw RADOS objects of obj-kms (1 objects)
+PASS  no plaintext in the raw RADOS objects of big-kms (4 objects)
+PASS  plaintext visible in the unencrypted control object (the raw check works)
+--    Ceph RGW (kmip): RADOS Gateway restart
+PASS  RADOS Gateway restarts and the S3 endpoint is back
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart object reads back unchanged
+--    Ceph RGW (kmip): gateway outage
+PASS  gateway stops
+PASS  the SSE-KMS object cannot be read
+PASS  the unencrypted object is still readable
+PASS  gateway back
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart object reads back unchanged
+--    Ceph RGW (kmip): wrong credential
+PASS  RGW configured with a valid but unmapped client certificate
+PASS  the SSE-KMS object cannot be read
+PASS  the unencrypted object is still readable
+PASS  RGW configured with the right certificate again
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart object reads back unchanged
+--    Ceph RGW with the vault backend
+PASS  key written to the gateway (Vault KV v2)
+PASS  RGW configured for the Vault backend (KV)
+PASS  bucket created
+PASS  unencrypted control object
+PASS  SSE-KMS object written (key ceph/bucketkey)
+PASS  object reports SSE aws:kms
+PASS  object reports the key id
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart SSE-KMS upload (12 MB, aws s3 cp)
+PASS  multipart object reads back unchanged
+PASS  unknown key id: the write is refused
+PASS  no plaintext in the raw RADOS objects of obj-kms (2 objects)
+PASS  no plaintext in the raw RADOS objects of big-kms (8 objects)
+PASS  plaintext visible in the unencrypted control object (the raw check works)
+--    Ceph RGW (vault): RADOS Gateway restart
+PASS  RADOS Gateway restarts and the S3 endpoint is back
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart object reads back unchanged
+--    Ceph RGW (vault): gateway outage
+PASS  gateway stops
+PASS  the SSE-KMS object cannot be read
+PASS  the unencrypted object is still readable
+PASS  gateway back
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart object reads back unchanged
+--    Ceph RGW (vault): wrong credential
+PASS  RGW configured with a wrong token
+PASS  the SSE-KMS object cannot be read
+PASS  the unencrypted object is still readable
+PASS  RGW configured with the right token again
+PASS  SSE-KMS object reads back unchanged
+PASS  multipart object reads back unchanged
+--    Calls the RADOS Gateway made (from the gateway log)
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+
+Summary: 72 passed, 0 failed

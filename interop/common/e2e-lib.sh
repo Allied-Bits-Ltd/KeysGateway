@@ -144,6 +144,34 @@ vault_api() {
   curl -sf --ssl-no-revoke --cacert "$(win "$WORK/ca.pem")" -X "$1" -H "X-Vault-Token: $(cat "$WORK/$3")" "https://localhost:$VAULT_PORT/v1/$2"
 }
 
+# set_log_level LEVEL: the gateway's default log level (Information if this is not called). Call after write_config and
+# before gateway_start. Debug shows every Vault request with its status; Trace adds the names of the query parameters.
+set_log_level() { sed -i -E 's/"Default": "Information"/"Default": "'"$1"'"/' "$WORK/appsettings.json"; }
+
+# vault_put TOKEN-FILE PATH JSON: a Vault API write from this machine (prints the body; fails on HTTP >= 400).
+vault_put() {
+  curl -sf --ssl-no-revoke --cacert "$(win "$WORK/ca.pem")" -X POST -H "X-Vault-Token: $(cat "$WORK/$1")" \
+    -H 'Content-Type: application/json' -d "$3" "https://localhost:$VAULT_PORT/v1/$2"
+}
+
+# vault_calls [PRINCIPAL]: the Vault calls made, from the gateway log (needs log level Debug): one line per distinct
+# principal (token name), method, path and status, with the count and the gateway's name for the operation. Paths are
+# identifiers only. With PRINCIPAL, only that token's calls.
+vault_calls() {
+  sed -nE 's/.*Vault request ([A-Z]+) ([^ :]+): operation ([^ ]+) by (.*) completed with status ([0-9]+) in .*/\4 \1 \2 -> \5 (\3)/p' "$WORK/gateway.log" |
+    { if [ -n "${1:-}" ]; then grep -E "^$1 "; else cat; fi; } | sort | uniq -c
+}
+# kmip_calls [PRINCIPAL]: the KMIP operations made, from the gateway's audit lines (Information level): one line per
+# distinct principal (client rule name), operation and outcome, with the count.
+kmip_calls() {
+  sed -nE 's/.*audit protocol=kmip principal=([^ ]+) remote=[^ ]+ namespace=[^ ]+ operation=([^ ]+) target=[^ ]* outcome=([^ ]+) .*/\1 \2 -> \3/p' "$WORK/gateway.log" |
+    { if [ -n "${1:-}" ]; then grep -E "^$1 "; else cat; fi; } | sort | uniq -c
+}
+# vault_refusals: requests the gateway refused or has no endpoint for (a gap if the client needs them).
+vault_refusals() {
+  grep -E 'no endpoint for|refused with status|refused \(|mount lookup|no mount of token' "$WORK/gateway.log" | sed -E 's/^ *//' | cut -c1-200 | sort | uniq -c
+}
+
 # copy_to CONTAINER DEST-DIR FILE...: copy work files into a (created or running) container.
 copy_to() {
   local c="$1" dest="$2"; shift 2

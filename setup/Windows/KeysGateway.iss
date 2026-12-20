@@ -46,6 +46,11 @@ RestartApplications=no
 ShowLanguageDialog=auto
 LanguageDetectionMethod=uilanguage
 WizardStyle=modern
+; The KeysGateway icon: of setup.exe and the uninstaller, and the wizard pictures (BMP files made by
+; tools/make-icon-assets.ps1 from the logo, one per DPI scale).
+SetupIconFile=..\..\assets\keysgateway.ico
+WizardImageFile=images\large-164.bmp,images\large-205.bmp,images\large-246.bmp,images\large-328.bmp
+WizardSmallImageFile=images\small-55.bmp,images\small-69.bmp,images\small-83.bmp,images\small-97.bmp,images\small-110.bmp,images\small-138.bmp
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir={#OutputDir}
@@ -496,13 +501,13 @@ begin
   Result := (Code = 0) or ((Code >= 10) and (Code <= 18));
 end;
 
-(* Checks a key file with KeysGateway.LicenseCheck.exe (extracted once to {tmp}) for the license type LicenseIndex. The
-  command line holds paths only, never the key: cmd.exe redirects the checker's output into {tmp}\license-check.out,
+{ Checks a key file with KeysGateway.LicenseCheck.exe (extracted once to the temporary folder) for the license type LicenseIndex. The
+  command line holds paths only, never the key: cmd.exe redirects the checker's output into license-check.out in the temporary folder,
   which is read into Output (one "key=value" per line). Returns the checker's exit code, or -1 when it could not run.
-  cmd.exe is kept (rather than Inno's ExecAndCaptureOutput) because it writes the output to files in {tmp} with the
+  cmd.exe is kept (rather than Inno's ExecAndCaptureOutput) because it writes the output to files in the temporary folder with the
   quoting already tested here; its expansion is the risk: it expands %NAME% even inside quotes, and !NAME! when delayed
-  expansion is on in the registry. /V:OFF turns delayed expansion off, and a key file path or {tmp} that holds a % or
-  a ! is refused as a check that could not run (the "could not run" message), so that no path can change the command. *)
+  expansion is on in the registry. /V:OFF turns delayed expansion off, and a key file path or the temporary folder that holds a % or
+  a ! is refused as a check that could not run (the "could not run" message), so that no path can change the command. }
 function RunLicenseCheck(const KeyFile: String; LicenseIndex: Integer; var Output: TArrayOfString): Integer;
 var
   Exe, OutFile, ErrFile, Params, Line: String;
@@ -1245,7 +1250,7 @@ begin
   end;
 end;
 
-(* Writes the memo to {tmp}\license-input.key (UTF-8) for the checker; the text is never logged. *)
+{ Writes the memo to license-input.key in the temporary folder (UTF-8) for the checker; the text is never logged. }
 function SaveMemoKey: Boolean;
 var
   Lines: TArrayOfString;

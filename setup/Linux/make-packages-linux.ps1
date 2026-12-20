@@ -170,7 +170,11 @@ function New-Bundle {
     param([string] $Directory, [string] $RunScript)
     $root = Join-Path $Directory 'kgpack'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'pack') -Destination (Join-Path $root 'pack') -Recurse -Force
-    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'pack') -Recurse -File) {
+    # The icons come from assets/, not from a second copy in pack/: pack.sh installs them from pack/icons.
+    $iconDir = Join-Path $root 'pack' 'icons'
+    New-Item -ItemType Directory -Path $iconDir -Force | Out-Null
+    foreach ($icon in Get-KgLinuxIcons) { Copy-Item -LiteralPath $icon.Source -Destination (Join-Path $iconDir $icon.Name) -Force }
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'pack') -Recurse -File -Exclude '*.png') {
         if ([System.IO.File]::ReadAllText($file.FullName).Contains("`r")) { throw "$($file.FullName) has CR line endings (setup/Linux needs LF)." }
     }
     [System.IO.File]::WriteAllText((Join-Path $root 'run.sh'), "set -eu`n$RunScript`n", [System.Text.UTF8Encoding]::new($false))

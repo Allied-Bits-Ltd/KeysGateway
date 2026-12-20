@@ -1,0 +1,29 @@
+# Terraform Vault provider (hashicorp/terraform:1.13), 2026-12-14
+--    Setup: PKI, secrets, gateway configuration (image hashicorp/terraform:1.13)
+PASS  test PKI
+PASS  pepper, development key and tokens
+PASS  gateway starts (Vault :28201)
+PASS  secret kv/app written
+--    Terraform: start
+PASS  container created
+PASS  container started
+PASS  work directory with main.tf and the CA
+PASS  terraform version
+PASS  terraform init (downloads the vault provider)
+--    Terraform: with skip_child_token = true
+PASS  apply: read kv/app, write kv/written-by-terraform
+PASS  output shows the value read through the gateway
+PASS  the gateway holds the written secret (version 1)
+PASS  plan again: no changes
+PASS  apply a change: a new KV version
+PASS  the gateway holds version 2
+PASS  destroy: the secret is deleted
+PASS  the gateway no longer returns the destroyed secret
+--    Terraform: wrong token and the provider's default (child token)
+PASS  wrong token: refused with 403
+PASS  default skip_child_token = false: the provider asks for a child token
+--    Vault calls Terraform made (from the gateway log)
+--    Gateway log hygiene
+PASS  gateway log contains no token, pepper or development key
+
+Summary: 20 passed, 0 failed

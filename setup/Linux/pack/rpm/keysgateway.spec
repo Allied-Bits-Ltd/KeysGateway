@@ -140,3 +140,6 @@ exit 0
 /usr/lib/systemd/system/keysgateway.service
 /usr/share/doc/keysgateway
 /usr/share/keysgateway
+# The icon files only: the hicolor directories belong to the icon theme.
+/usr/share/icons/hicolor/*/apps/keysgateway.png
+/usr/share/icons/hicolor/scalable/apps/keysgateway.svg

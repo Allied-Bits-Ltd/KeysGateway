@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/keysgateway-512.png" alt="KeysGateway logo" width="128" height="128">
+</p>
+
 # KeysGateway
 
 [![CI](https://github.com/Allied-Bits-Ltd/KeysGateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Allied-Bits-Ltd/KeysGateway/actions/workflows/ci.yml)

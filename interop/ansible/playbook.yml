@@ -1,0 +1,82 @@
+# community.hashi_vault against KeysGateway, with a static token (auth_method token).
+# Connection settings come from the environment: ANSIBLE_HASHI_VAULT_ADDR, ANSIBLE_HASHI_VAULT_TOKEN,
+# ANSIBLE_HASHI_VAULT_CA_CERT.
+- hosts: localhost
+  gather_facts: false
+  # The lookups read the ANSIBLE_HASHI_VAULT_* variables; the modules need their connection options set.
+  module_defaults:
+    group/community.hashi_vault.vault:
+      url: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_ADDR') }}"
+      token: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_TOKEN') }}"
+      ca_cert: "{{ lookup('ansible.builtin.env', 'ANSIBLE_HASHI_VAULT_CA_CERT') }}"
+      auth_method: token
+  tasks:
+    - name: kv2_get lookup reads the secret
+      ansible.builtin.set_fact:
+        app: "{{ lookup('community.hashi_vault.vault_kv2_get', 'app', engine_mount_point='kv') }}"
+    - ansible.builtin.assert:
+        that:
+          - app.secret.username == 'alice'
+          - app.secret.password == 'ansible-e2e-secret-value-1'
+          - app.metadata.version == 1
+
+    - name: vault_read lookup reads the raw API path
+      ansible.builtin.set_fact:
+        raw: "{{ lookup('community.hashi_vault.vault_read', 'kv/data/app') }}"
+    - ansible.builtin.assert:
+        that: raw.data.data.username == 'alice'
+
+    - name: vault_list lookup lists a folder
+      ansible.builtin.set_fact:
+        listing: "{{ lookup('community.hashi_vault.vault_list', 'kv/metadata/other') }}"
+    - ansible.builtin.assert:
+        that: "'db' in listing.data['keys']"
+
+    - name: legacy hashi_vault lookup reads one field
+      ansible.builtin.set_fact:
+        legacy: "{{ lookup('community.hashi_vault.hashi_vault', 'secret=kv/data/app:password') }}"
+    - ansible.builtin.assert:
+        that: legacy == 'ansible-e2e-secret-value-1'
+
+    - name: kv2_write module writes a secret
+      community.hashi_vault.vault_kv2_write:
+        engine_mount_point: kv
+        path: written-by-ansible
+        data:
+          copied: "{{ app.secret.username }}"
+          revision: one
+      register: write1
+    - ansible.builtin.assert:
+        that: write1.changed
+
+    - name: kv2_write again with the same data and read_before_write changes nothing
+      community.hashi_vault.vault_kv2_write:
+        engine_mount_point: kv
+        read_before_write: true
+        path: written-by-ansible
+        data:
+          copied: "{{ app.secret.username }}"
+          revision: one
+      register: write2
+    - ansible.builtin.assert:
+        that: not write2.changed
+
+    - name: kv2_write with other data creates a new version
+      community.hashi_vault.vault_kv2_write:
+        engine_mount_point: kv
+        read_before_write: true
+        path: written-by-ansible
+        data:
+          copied: "{{ app.secret.username }}"
+          revision: two
+      register: write3
+    - ansible.builtin.assert:
+        that: write3.changed
+
+    - name: kv2_delete module soft-deletes the secret
+      community.hashi_vault.vault_kv2_delete:
+        engine_mount_point: kv
+        path: written-by-ansible
+      register: del1
+    - ansible.builtin.assert:
+        that: del1.changed

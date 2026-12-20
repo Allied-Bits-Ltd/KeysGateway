@@ -1,0 +1,4 @@
+# Vault calls made by KES against the gateway, 2026-12-14
+      1 (unauthenticated) PUT auth/approle/login -> 403 (kv-unknown)
+
+# requests the gateway refused or has no endpoint for

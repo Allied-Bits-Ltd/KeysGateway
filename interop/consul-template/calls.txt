@@ -1,0 +1,10 @@
+# Vault calls made by consul-template against the gateway, 2026-12-14
+     16 consul-template GET kv/data/app -> 200 (kv-data-read)
+     15 consul-template GET kv/metadata/other -> 200 (kv-list)
+      2 consul-template GET sys/internal/ui/mounts/kv/data/app -> 200 (sys-ui-mounts)
+     15 consul-template GET sys/internal/ui/mounts/kv/metadata/other -> 200 (sys-ui-mounts)
+      2 consul-template POST kv/data/app -> 200 (kv-data-write)
+      1 consul-template POST kv/data/other/db -> 200 (kv-data-write)
+      2 consul-template PUT auth/token/renew-self -> 200 (token-renew-self)
+
+# requests the gateway refused or has no endpoint for

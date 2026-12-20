@@ -117,6 +117,17 @@ refused with Invalid Field.
   read 2.0 responses, so only KMIP 1.2 to 1.4 were run with it.
 - **kmipclient built from source.** The pg_tde runs used the real client inside the pg_tde binaries, but kmipclient was
   not built and tested on its own.
+- **MongoDB Enterprise** was not tested: the licence of its free images does not allow testing. Percona Server for MongoDB
+  was tested (see [clients.md](clients.md#percona-server-for-mongodb)).
+- **External Secrets Operator** was not run: it needs a Kubernetes cluster. Other clients that read KV v2 with a static token
+  were tested (see [clients.md](clients.md#other-kv-v2-readers-with-a-static-token)).
+
+### Clients that cannot use the gateway
+
+- **MinIO KES** with the Vault keystore: KES authenticates to Vault with AppRole or Kubernetes only, and the gateway has
+  neither (a login call to `auth/approle/login` is refused with 403). KES has no static-token setting.
+- **The Terraform Vault provider with its default settings** creates a child token (`auth/token/create`), which the gateway
+  does not implement. Set `skip_child_token = true`.
 
 ## Vault API coverage
 

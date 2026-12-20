@@ -749,6 +749,23 @@ shell-visible texts (`Sh*`, `Common*`) must not contain a backslash. `pwsh setup
 tooling (it also compiles a small script with Inno Setup when `ISCC.exe` is present). The German texts still need a
 review by a native speaker.
 
+## The icon
+
+The logo is in `assets/` (`keysgateway-<size>.png`, `keysgateway.svg`, and `keysgateway.ico`). It is used by:
+
+- `KeysGateway.Server.exe` (`<ApplicationIcon>` in `KeysGateway.Server.csproj`),
+- the Windows installer and uninstaller (`SetupIconFile`) and its wizard pictures, `setup/Windows/images/*.bmp`
+  (`WizardImageFile`, `WizardSmallImageFile`, one file per DPI scale),
+- the `.deb` and `.rpm` packages, in the hicolor icon theme (`usr/share/icons/hicolor/<size>/apps/keysgateway.png` and
+  `scalable/apps/keysgateway.svg`): `make-packages-linux.ps1` copies the files of `assets/` into the build bundle (`pack/icons`),
+  `pack.sh` installs them, and the payload check (`Get-KgLinuxIcons` in `PayloadCheck.psm1`) expects exactly these files,
+- the NuGet packages (`PackageIcon`, `assets/keysgateway-128.png`, in `Directory.Build.props`),
+- the README and the user guide (`docs/guide/images/keysgateway.png`, copied to `docs/images` in the stage).
+
+`pwsh tools/make-icon-assets.ps1` (Windows) rebuilds `keysgateway.ico` and the wizard pictures from the logo PNGs; commit
+the results. A new logo means new `keysgateway-<size>.png` and `.svg` files, a copy of the 128-pixel one in
+`docs/guide/images/keysgateway.png`, and a run of that script.
+
 ## Adding the platform packagers
 
 The Windows and Linux packagers are separate scripts that `build.ps1` calls when requested and when they exist:
