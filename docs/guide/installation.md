@@ -68,7 +68,9 @@ The installers manage only `license.key` in the configuration folder and ignore 
 
 Without a key file the server logs this information event: "No license key found. The product may be used only for
 evaluation or under a non-commercial license". That is expected for a noncommercial or trial installation. Check a key
-at any time with [`license check`](cli.md#license-check) (on Linux: `sudo keysgateway license check`).
+at any time with [`license check`](cli.md#license-check): on Linux `sudo keysgateway license check`; on Windows, in
+an elevated Command Prompt, `KeysGateway.Server.exe license check --contentRoot "%ProgramData%\KeysGateway\config"`
+(without `--contentRoot` the command looks in the current directory and finds no key).
 
 ### If a key is refused
 

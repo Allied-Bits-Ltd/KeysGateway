@@ -284,6 +284,17 @@ and runs the command as the calling user, and `/etc/keysgateway/license.key` is 
 the outcome is "unreadable") although the key is in place. Use `sudo`, or the account of the service. In a container,
 run the command in the image with the configuration mounted ([Deployment](deployment.md#license-key)).
 
+On Windows, the content root is the current directory unless `--contentRoot` is given, so in the installation folder
+the command looks for `license.key` there and says "No license key found" although the service has a key. For an
+installation made with the Windows installer, give the configuration folder, in an elevated Command Prompt (the folder
+is readable by SYSTEM, Administrators and the service only):
+
+```bat
+"C:\Program Files\KeysGateway\KeysGateway.Server.exe" license check --contentRoot "%ProgramData%\KeysGateway\config"
+```
+
+In PowerShell write the folder as `"$env:ProgramData\KeysGateway\config"`.
+
 ## config validate
 
 ```text
