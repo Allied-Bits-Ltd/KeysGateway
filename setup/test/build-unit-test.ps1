@@ -108,7 +108,7 @@ try {
     $code = if (Test-Path -LiteralPath $generated) { [System.IO.File]::ReadAllText($generated) } else { '' }
     Check 'the release date targets compile a valid date' ($run.Code -eq 0 -and $code -match 'new global::System\.DateOnly\(2024, 2, 29\)' -and $code -match 'MajorVersion \{ get; \} = 3;') "$($run.Text) $code"
 
-    $message = Get-Failure { Invoke-KgPublishLicenseCheck -Rid 'osx-arm64'-Out (Join-Path $work 'never') -Version '1.0.0' -ReleaseDate '2026-01-01' }
+    $message = Get-Failure { Invoke-KgPublishLicenseCheck -Rid 'osx-arm64' -Out (Join-Path $work 'never') -Version '1.0.0' -ReleaseDate '2026-01-01' }
     Check 'the licence checker publish refuses an unknown runtime identifier' ($message -match 'osx-arm64') $message
 
     # --- Denied files in a stage. The stage has every required file (empty), so Assert-KgStage gets to the denied
