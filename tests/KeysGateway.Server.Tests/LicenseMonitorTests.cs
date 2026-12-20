@@ -15,6 +15,8 @@ namespace KeysGateway.Server.Tests;
 /// <summary>The licence check at start-up and the monitor that repeats it after a configuration reload or a key file change.</summary>
 public sealed class LicenseMonitorTests : IDisposable
 {
+    private const string BrokenCheckerText = "RAW-CHECKER-EXCEPTION-TEXT";
+
     internal static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
     internal static readonly TimeSpan Debounce = TimeSpan.FromMilliseconds(100);
 
@@ -302,20 +304,99 @@ public sealed class LicenseMonitorTests : IDisposable
             source.Provider.Throw = true;
             source.Provider.Fire();
             CollectingLoggerFactory.LogEntry failed = await WaitForAsync(e => e.EventId == 6071);
-            Assert.Equal(LogLevel.Debug, failed.Level);
+            Assert.Equal(LogLevel.Warning, failed.Level);
             Assert.Contains(nameof(InvalidOperationException), failed.Message, StringComparison.Ordinal);
             Assert.Null(failed.Exception);
+
+            // Once per outage: further failing checks are not reported again.
+            source.Provider.Fire();
+            await Task.Delay(Debounce + (5 * PollInterval), Ct);
+            source.Provider.Fire();
+            await Task.Delay(Debounce + (5 * PollInterval), Ct);
+            Assert.Single(logs.Entries, e => e.EventId == 6071);
 
             source.Provider.Throw = false;
             source.Provider.Fire();
             await WaitForAsync(e => e.EventId == 7301);
             Assert.False(monitor.ExecuteTask!.IsCompleted);
+
+            // A check succeeded: the next outage is reported again.
+            source.Provider.Throw = true;
+            source.Provider.Fire();
+            await WaitForAsync(e => e.EventId == 6071 && logs.Entries.Count(x => x.EventId == 6071) == 2);
             Assert.All(logs.Entries, e => Assert.DoesNotContain(ThrowingProvider.SecretText, e.Text, StringComparison.Ordinal));
         }
         finally
         {
             await monitor.StopAsync(Ct);
         }
+    }
+
+    [Fact]
+    public void A_configuration_that_cannot_be_read_does_not_fail_the_monitor_constructor()
+    {
+        ThrowingSource source = new();
+        IConfigurationRoot configuration = new ConfigurationBuilder().Add(source).Build();
+        source.Provider.Throw = true;
+
+        using LicenseMonitor monitor = Monitor(configuration);
+
+        Assert.Throws<InvalidOperationException>(() => monitor.CheckNow(LicenseLog.ConfigurationReloadTrigger));
+    }
+
+    [Fact]
+    public async Task A_checker_that_cannot_be_created_fails_checks_once_per_outage_and_not_the_monitor()
+    {
+        IConfigurationRoot configuration = Configuration();
+        using LicenseMonitor monitor = new(configuration, dir, BrokenChecker, clock, PollInterval, logs.CreateLogger<LicenseMonitor>()) { Debounce = Debounce };
+        await monitor.StartAsync(Ct);
+        try
+        {
+            await WaitForAsync(e => e.EventId == 6070);
+            configuration.Reload();
+            CollectingLoggerFactory.LogEntry failed = await WaitForAsync(e => e.EventId == 6071);
+            Assert.Equal(LogLevel.Warning, failed.Level);
+            Assert.Contains(nameof(TypeInitializationException), failed.Message, StringComparison.Ordinal);
+
+            configuration.Reload();
+            await File.WriteAllTextAsync(DefaultKeyPath, Mint("Broken Checker Ltd."), Ct);
+            await Task.Delay(Debounce + (5 * PollInterval), Ct);
+            configuration.Reload();
+            await Task.Delay(Debounce + (5 * PollInterval), Ct);
+
+            Assert.Single(logs.Entries, e => e.EventId == 6071);
+            Assert.False(monitor.ExecuteTask!.IsCompleted);
+        }
+        finally
+        {
+            await monitor.StopAsync(Ct);
+        }
+    }
+
+    [Fact]
+    public void A_startup_check_that_throws_is_logged_by_type_and_returns_no_result()
+    {
+        LicenseCheckResult? result = LicenseMonitor.CheckAtStartup(Configuration(), dir, BrokenChecker, logs.CreateLogger<LicenseMonitor>());
+
+        Assert.Null(result);
+        CollectingLoggerFactory.LogEntry failed = Assert.Single(logs.Entries);
+        Assert.Equal(6072, failed.EventId);
+        Assert.Equal(LogLevel.Warning, failed.Level);
+        Assert.Contains(nameof(TypeInitializationException), failed.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(BrokenCheckerText, failed.Text, StringComparison.Ordinal);
+        Assert.Null(failed.Exception);
+    }
+
+    [Fact]
+    public void A_startup_check_reports_the_license()
+    {
+        File.WriteAllText(DefaultKeyPath, Mint("Startup Ltd."));
+
+        LicenseCheckResult? result = LicenseMonitor.CheckAtStartup(Configuration(), dir, () => checker, logs.CreateLogger<LicenseMonitor>());
+
+        Assert.Equal(LicenseOutcome.Valid, result?.Outcome);
+        Assert.Contains("(startup)", Assert.Single(logs.Entries, e => e.EventId == 7310).Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries, e => e.EventId == 6072);
     }
 
     [Fact]
@@ -372,6 +453,10 @@ public sealed class LicenseMonitorTests : IDisposable
     internal static IConfigurationRoot Configuration(string? keyFile = null) => new ConfigurationBuilder()
         .AddInMemoryCollection(keyFile is null ? new Dictionary<string, string?>() : new Dictionary<string, string?> { [LicenseKeyFile.KeyFileSetting] = keyFile })
         .Build();
+
+    // What LicenseChecker.Default throws when the compiled-in release date is not a date.
+    private static LicenseChecker BrokenChecker() =>
+        throw new TypeInitializationException("KeysGateway.Licensing.BuildInfo", new InvalidOperationException(BrokenCheckerText));
 
     private string Mint(string licensee) => licensing.Mint(Data(licensee));
 

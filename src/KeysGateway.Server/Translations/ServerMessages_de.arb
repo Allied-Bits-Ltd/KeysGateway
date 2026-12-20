@@ -279,5 +279,6 @@
   "StarterHeader": "KeysGateway-Startkonfiguration. Sie enthält keine Geheimnisse. Jede Einstellung ist im Benutzerhandbuch beschrieben (configuration.md);\n{ExampleFile} zeigt die optionalen.\nNoch zu tun: die Client-Regeln (Kmip:ClientRules) und die Vault-Token (Vault:Tokens; erzeugen Sie sie mit '{TokenCommand}') hinzufügen.\nSetzen Sie RootKeyCheck des Namespace nach seiner ersten Anfrage (das Gateway protokolliert den Wert; '{CheckCommand}' gibt ihn aus).",
   "LogBackupUnrecordedIgnored": "Das Sicherungsverzeichnis {Directory} enthält {Count} Dateien mit Namen geplanter Sicherungen von Backend {Backend}, die das Gateway nicht verzeichnet hat; die Aufbewahrung zählt und löscht sie nicht",
   "LogLicenseMonitorWatching": "Die Konfiguration und die Lizenzschlüsseldatei werden auf Änderungen überwacht; die Datei wird alle {Interval} geprüft",
-  "LogLicenseMonitorCheckFailed": "Eine Lizenzprüfung ist unerwartet fehlgeschlagen ({Error}); die Lizenzüberwachung läuft weiter"
+  "LogLicenseMonitorCheckFailed": "Eine Lizenzprüfung ist unerwartet fehlgeschlagen ({Error}); die Lizenzüberwachung läuft weiter",
+  "LogLicenseStartupCheckFailed": "Die Lizenzprüfung beim Start ist unerwartet fehlgeschlagen ({Error}); KeysGateway startet trotzdem"
 }

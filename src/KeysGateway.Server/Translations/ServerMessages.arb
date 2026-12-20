@@ -551,5 +551,7 @@
   "LogLicenseMonitorWatching": "Watching the configuration and the license key file for changes; the file is checked every {Interval}",
   "@LogLicenseMonitorWatching": { "x-log-level": "Debug", "x-log-event-id": 6070, "x-log-event-name": "LogLicenseMonitorWatching", "placeholders": { "Interval": { "type": "String" } } },
   "LogLicenseMonitorCheckFailed": "A license check failed unexpectedly ({Error}); the license monitor keeps watching",
-  "@LogLicenseMonitorCheckFailed": { "description": "Error is an exception type name.", "x-log-level": "Debug", "x-log-event-id": 6071, "x-log-event-name": "LogLicenseMonitorCheckFailed", "placeholders": { "Error": { "type": "String" } } }
+  "@LogLicenseMonitorCheckFailed": { "description": "Error is an exception type name. Logged once per outage: again only after a check has succeeded.", "x-log-level": "Warning", "x-log-event-id": 6071, "x-log-event-name": "LogLicenseMonitorCheckFailed", "placeholders": { "Error": { "type": "String" } } },
+  "LogLicenseStartupCheckFailed": "The license check at start-up failed unexpectedly ({Error}); KeysGateway starts anyway",
+  "@LogLicenseStartupCheckFailed": { "description": "Error is an exception type name.", "x-log-level": "Warning", "x-log-event-id": 6072, "x-log-event-name": "LogLicenseStartupCheckFailed", "placeholders": { "Error": { "type": "String" } } }
 }

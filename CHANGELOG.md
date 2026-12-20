@@ -24,8 +24,9 @@ has no matching heading and uses that section as the release notes.
   before the package is installed; the script installs the OpenSSL library that it needs first (`--no-deps` stops and
   names the package instead). Both installers also check an installed key on an upgrade.
 - At start-up, and again whenever the configuration or the key file changes, the server logs which license it runs
-  under (events 7300 to 7305, Debug and Trace details 7310 to 7313, 6070 and 6071), or that there is no key: "No
-  license key found. The product may be used only for evaluation or under a non-commercial license".
+  under (events 7300 to 7305, Debug and Trace details 7310 to 7313 and 6070, warnings 6071 and 6072 when a check fails
+  unexpectedly), or that there is no key: "No license key found. The product may be used only for evaluation or under a
+  non-commercial license".
 - `KeysGateway.Server license check` (on Linux `keysgateway license check`) checks the key file and shows what it
   grants; exit codes 0 valid, 1 no key, 2 usage error, 3 refused or unreadable.
 - The setting `License:KeyFile` names the key file for deployments without the installers; the default is

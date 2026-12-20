@@ -187,8 +187,9 @@ builder.Services.ConfigureEventLogSource(builder.Configuration);
 using DeferredLoggerFactory startupLoggers = new();
 
 // The licence is reported before the gateway is composed, so its events are replayed even when the start-up fails later.
-// The result never changes the start-up, the request handling or the exit code.
-LicenseMonitor.CheckOnce(builder.Configuration, builder.Environment.ContentRootPath, LicenseChecker.Default, startupLoggers.CreateLogger<LicenseMonitor>(), LicenseLog.StartupTrigger);
+// The result never changes the start-up, the request handling or the exit code, and a check that throws (even while the
+// checker is created) is logged by the exception type and the start-up goes on.
+LicenseMonitor.CheckAtStartup(builder.Configuration, builder.Environment.ContentRootPath, () => LicenseChecker.Default, startupLoggers.CreateLogger<LicenseMonitor>());
 GatewayRuntime runtime;
 try
 {
@@ -381,7 +382,7 @@ builder.Services.AddHostedService(sp => new ConfigurationReloader(
 builder.Services.AddHostedService(sp => new LicenseMonitor(
     builder.Configuration,
     builder.Environment.ContentRootPath,
-    LicenseChecker.Default,
+    () => LicenseChecker.Default,
     TimeProvider.System,
     filePollInterval,
     sp.GetRequiredService<ILogger<LicenseMonitor>>()));
