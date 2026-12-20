@@ -360,7 +360,9 @@ try {
     if ($kinds.Contains('windows')) {
         & $recheck 'the Windows installers'
         $global:LASTEXITCODE = 0
-        & $windowsPackager -StageRoot $stageRoot -Rids $windowsRids -Version $version -PackagesDir $packagesDir -ArtifactsDir $ArtifactsDir -InnoSetupPath $iscc
+        $windowsChecks = [ordered]@{}
+        foreach ($rid in $windowsRids) { $windowsChecks[$rid] = $licenseChecks[$rid] }
+        & $windowsPackager -StageRoot $stageRoot -Rids $windowsRids -Version $version -PackagesDir $packagesDir -ArtifactsDir $ArtifactsDir -LicenseChecks $windowsChecks -InnoSetupPath $iscc
         if ($LASTEXITCODE -ne 0) { throw "The Windows packager failed (exit code $LASTEXITCODE)." }
     }
     if ($kinds.Contains('linux')) {

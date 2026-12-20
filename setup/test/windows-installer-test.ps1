@@ -15,9 +15,12 @@
          that is not empty: setup refuses before copying any file (exit code 7, or non-zero for the data folder,
          which the data page already refuses), nothing is installed, the junction target's ACL is unchanged; an
          installation folder (/DIR) that holds other files: exit code 7, its files and ACL unchanged
+      0g. licence keys: /LICENSE=internal without /LICENSEKEYFILE, /LICENSEKEYFILE naming a missing file, and a refused
+         key (a corrupted text file): exit code 7, the reason in the log, nothing installed, no license.key
       1. invalid configuration (/CONFIG without certificates) with /PEPPERFILE and /NOFIREWALL: exit code 10, service
          installed but stopped, the validation run and its result in setup.log, the given pepper installed, no
-         firewall rule; then uninstall with /PURGECONFIG: configuration and logs deleted, data kept
+         firewall rule; the noncommercial license installs without a key; then uninstall with /PURGECONFIG:
+         configuration and logs deleted, data kept
       2. fresh silent install with /CONFIG (a Development configuration), /DATADIR, /DIR (with a space) and /NOSTART
          (service privileges reduced to SeChangeNotifyPrivilege and SeCreateGlobalPrivilege, firewall rule for the
          Domain and Private profiles only):
@@ -26,16 +29,22 @@
          on the installation folder only), pepper file present, firewall rule for the network ports, Event Log
          source, development key in the service environment; neither the pepper nor the development key in setup.log,
          the setup logs, %TEMP%, C:\Windows\Temp or any process command line seen during the installer runs
+      2b. a silent upgrade to build N+1 with /LICENSE=internal whose installed license.key does not cover the build
+         (a corrupted file stands in for it): exit code 7 before anything changes (version, binaries, service, key)
       3. upgrade to build N+1 while running, with /FIREWALLPUBLIC: configuration, pepper and data kept, still running,
          the firewall rule covers the Public profile too
-      4. service stopped and disabled by the administrator, upgrade to build N+2: still stopped and disabled, the
-         firewall rule still covers the Public profile (kept from the installation)
+      4. service stopped and disabled by the administrator, upgrade to build N+2 switching to the noncommercial license
+         while a license.key is installed: still stopped and disabled, the firewall rule still covers the Public profile
+         (kept from the installation), the key renamed to license.key.old (silent: no question)
       5. service enabled and started again, repair (same version): still running, configuration unchanged
       6. repair with /LANG=de: the setup log shows the German texts
       7. silent uninstall: service, firewall rule, Event Log source and binaries gone; configuration, data and logs kept;
          the deleted development key is reported (message DevelopmentKeyRemoved), its value is in no log
       8. reinstall over the kept configuration (kept unchanged), then uninstall with /PURGECONFIG: configuration and
          logs deleted, data kept
+      9. only with -LicenseKeyFile: fresh install with /LICENSE=<-LicenseKeyType> and /LICENSEKEYFILE: exit code 0, the
+         key stored as license.key with the configuration folder's ACL, its text in no log; a silent upgrade keeps it;
+         then uninstall with /PURGECONFIG. Skipped (and reported) without the parameter.
     Everything the test created is removed at the end. Builds N+1 and N+2 are made with build.ps1 -VersionOverride.
 .PARAMETER ArtifactsDir
     The artifacts directory of the build under test. Default: <repository>/artifacts. A folder with only packages/
@@ -47,13 +56,20 @@
     Use it for a release build; without it, a build of one architecture (build.ps1 -Targets win-x64) passes part 1.
 .PARAMETER KeepWork
     Keep the work folder (logs of every installer run) for inspection.
+.PARAMETER LicenseKeyFile
+    A licence key signed by the production signer that covers this build (scenario 9). Without it, scenario 9 is skipped;
+    the refusal scenarios run always.
+.PARAMETER LicenseKeyType
+    The licence type of -LicenseKeyFile: internal (default) or public.
 #>
 [CmdletBinding()]
 param(
     [string] $ArtifactsDir,
     [switch] $UnitOnly,
     [switch] $RequireAllArchitectures,
-    [switch] $KeepWork
+    [switch] $KeepWork,
+    [string] $LicenseKeyFile,
+    [ValidateSet('internal', 'public')][string] $LicenseKeyType = 'internal'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -183,6 +199,10 @@ if ($existing.Count -gt 0) {
 $setupN = Join-Path $ArtifactsDir 'packages' "KeysGateway-$version-$hostRid-setup.exe"
 if (-not (Test-Path -LiteralPath $setupN)) { Write-Host "Build the installer first: $setupN is missing."; exit 2 }
 if (-not (Test-Path -LiteralPath $stageExe)) { Write-Host "No KeysGateway.Server.exe for $hostRid (stage or XCOPY package): $stageExe"; exit 2 }
+if ($LicenseKeyFile) {
+    $LicenseKeyFile = [System.IO.Path]::GetFullPath($LicenseKeyFile)
+    if (-not (Test-Path -LiteralPath $LicenseKeyFile -PathType Leaf)) { Write-Host "-LicenseKeyFile: $LicenseKeyFile does not exist."; exit 2 }
+}
 
 # In the administrator's own temporary folder (not readable by other users).
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('kg-installer-test-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -346,6 +366,8 @@ function Find-Secret([string[]] $Secrets, [string[]] $Files) {
 
 function Get-FileHashOrNull([string] $Path) { if (Test-Path -LiteralPath $Path) { (Get-FileHash -LiteralPath $Path).Hash } else { $null } }
 
+function Get-LastInnoLog { return [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($script:innoLogs[$script:innoLogs.Count - 1])) }
+
 function New-DevelopmentConfig([string] $Path, [hashtable] $Ports, [switch] $WithoutCertificates) {
     $arguments = @('config', 'init', '--out', $Path, '--backend', 'development', '--data-dir', $dataDir, '--acknowledge-single-copy',
         '--pepper-file', (Join-Path $configDir 'secrets\token-pepper'), '--log-file', (Join-Path $logDir 'keysgateway.log'),
@@ -442,6 +464,26 @@ try {
     Check '/LICENSE=bogus: the log names the value' ((Get-Content -LiteralPath $innoLogs[$innoLogs.Count - 1] -Raw) -match 'License type refused: invalid value bogus')
     Test-NothingInstalled 'unknown license type'
     Remove-TestFolder $root
+
+    Write-Host 'Scenario 0g: Internal Server and Public Server without a valid license key'
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/LICENSE=internal'))
+    Check 'internal without /LICENSEKEYFILE: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'internal without /LICENSEKEYFILE: the log says that the key is missing' ((Get-LastInnoLog) -match 'License key refused: no key file given')
+    Test-NothingInstalled 'internal without a key'
+    $missingKey = Join-Path $work 'no-such-license.key'
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/LICENSE=public', "/LICENSEKEYFILE=`"$missingKey`""))
+    Check 'missing key file: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'missing key file: the log names the file' ((Get-LastInnoLog) -match ('License key refused: the file ' + [regex]::Escape($missingKey) + '.*was not found'))
+    Test-NothingInstalled 'missing key file'
+    $corruptedKey = Join-Path $work 'corrupted.key'
+    [System.IO.File]::WriteAllText($corruptedKey, "This is not a license key.`r`nABCDE-FGHIJ-KLMNO`r`n")
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/LICENSE=internal', "/LICENSEKEYFILE=`"$corruptedKey`""))
+    Check 'refused key: setup refuses before installing (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'refused key: the log has the checker outcome (corrupted)' ((Get-LastInnoLog) -match 'outcome corrupted')
+    Check 'refused key: the key text is not in the log' (-not (Get-LastInnoLog).Contains('ABCDE-FGHIJ'))
+    Test-NothingInstalled 'refused key'
+    Check 'refused key: no license.key in the configuration folder' (-not (Test-Path -LiteralPath (Join-Path $configDir 'license.key')))
+    Remove-TestFolder $root
     # Exit code 11 (configuring failed after the files were copied) has no reliable trigger in this test: the folder
     # checks that could fail already run (and refuse) before any file is copied.
 
@@ -459,6 +501,7 @@ try {
     Check 'invalid configuration: setup.log has the validation run and its result' ($logText -match 'config validate' -and $logText -match 'message ConfigInvalid')
     Check '/PEPPERFILE: the given pepper was installed' ((Get-FileHashOrNull (Join-Path $configDir 'secrets\token-pepper')) -eq (Get-FileHashOrNull $givenPepper))
     Check '/NOFIREWALL: no firewall rule' (-not (Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue))
+    Check 'noncommercial: installed without a license key (no license.key)' ($facts -and -not (Test-Path -LiteralPath (Join-Path $configDir 'license.key')))
     $code = Invoke-Uninstaller @('/PURGECONFIG')
     Check 'uninstall /PURGECONFIG: service removed' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
     Check 'uninstall /PURGECONFIG: configuration deleted' (-not (Test-Path -LiteralPath $configDir))
@@ -469,10 +512,11 @@ try {
     # ------------------------------------------------------------------ 2. fresh install
     Write-Host 'Scenario 2: fresh silent install with /NOSTART'
     New-TestCertificates (Join-Path $configDir 'certs')
-    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/NOSTART', '/LICENSE=internal'))
+    # The trial license (no key): Internal Server and Public Server need a production-signed key (scenario 9).
+    $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/NOSTART', '/LICENSE=trial'))
     Check 'fresh install: exit code 0' ($code -eq 0) "exit $code"
-    Check 'fresh install: the license type is recorded for the next upgrade' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'internal')
-    Check 'fresh install: the installer log names the license type' ((Get-Content -LiteralPath $innoLogs[$innoLogs.Count - 1] -Raw) -match 'License type: internal')
+    Check 'fresh install: the license type is recorded for the next upgrade' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'trial')
+    Check 'fresh install: the installer log names the license type' ((Get-Content -LiteralPath $innoLogs[$innoLogs.Count - 1] -Raw) -match 'License type: trial')
     Check 'fresh install: LICENSE.md and the two commercial licenses are installed' (@('LICENSE.md', 'LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md' |
             Where-Object { Test-Path -LiteralPath (Join-Path $appDir $_) }).Count -eq 3)
     $serviceSid = Get-ServiceSid
@@ -535,6 +579,23 @@ try {
     $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File | ForEach-Object { $_.Name })
     Check 'the service wrote its data directory' ($dataFiles.Count -gt 0)
 
+    # ------------------------------------------------------------------ 2b. installed key does not cover the build
+    Write-Host "Scenario 2b: silent upgrade to $($builds[1].Version) with /LICENSE=internal and an installed key that does not cover it"
+    $installedKey = Join-Path $configDir 'license.key'
+    Copy-Item -LiteralPath $corruptedKey -Destination $installedKey
+    $exeHash = Get-FileHashOrNull (Join-Path $appDir 'KeysGateway.Server.exe')
+    $keyHash = Get-FileHashOrNull $installedKey
+    $code = Invoke-Installer $builds[1].Setup @('/LICENSE=internal')
+    Check 'uncovered installed key: setup refuses (exit code 7)' ($code -eq 7) "exit $code"
+    Check 'uncovered installed key: the log says why' ((Get-LastInnoLog) -match 'License key refused: the installed key .*does not cover this build')
+    Check 'uncovered installed key: the version is unchanged' ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $version)
+    Check 'uncovered installed key: the binaries are unchanged' ((Get-FileHashOrNull (Join-Path $appDir 'KeysGateway.Server.exe')) -eq $exeHash)
+    Check 'uncovered installed key: the license type is unchanged' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'trial')
+    Check 'uncovered installed key: the key file is unchanged and not renamed' ((Get-FileHashOrNull $installedKey) -eq $keyHash -and -not (Test-Path -LiteralPath "$installedKey.old"))
+    $facts = Get-ServiceFacts
+    Check 'uncovered installed key: the service still runs' ($facts -and $facts.State -eq 'Running') "$($facts.State)"
+    Remove-Item -LiteralPath $installedKey -Force
+
     # ------------------------------------------------------------------ 3. upgrade while running
     Write-Host "Scenario 3: upgrade to $($builds[1].Version) while running"
     # A page that the newer version does not have (a removed or renamed page) must not stay behind.
@@ -543,7 +604,7 @@ try {
     # No /LICENSE= : the license type of the installed version is kept.
     $code = Invoke-Installer $builds[1].Setup @('/FIREWALLPUBLIC') -WithoutLicense
     Check 'upgrade: exit code 0' ($code -eq 0) "exit $code"
-    Check 'upgrade without /LICENSE=: the recorded license type is kept' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'internal')
+    Check 'upgrade without /LICENSE=: the recorded license type is kept' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'trial')
     $rule = Get-NetFirewallRule -Name KeysGateway -ErrorAction SilentlyContinue
     Check 'upgrade with /FIREWALLPUBLIC: the firewall rule covers the Public profile too' ($rule -and $rule.Profile.ToString() -eq 'Domain, Private, Public') "$(if ($rule) { $rule.Profile })"
     Check 'upgrade: a guide page the new version lacks is removed' (-not (Test-Path -LiteralPath $stalePage))
@@ -561,9 +622,16 @@ try {
     Write-Host "Scenario 4: stopped and disabled, upgrade to $($builds[2].Version)"
     Stop-Service -Name KeysGateway
     Set-Service -Name KeysGateway -StartupType Disabled
-    # /LICENSE= given by Invoke-Installer (noncommercial): a changed license type replaces the recorded one.
+    # /LICENSE= given by Invoke-Installer (noncommercial): a changed license type replaces the recorded one, and an
+    # installed key (any file stands in for it) is renamed to license.key.old without a question.
+    Copy-Item -LiteralPath $corruptedKey -Destination $installedKey
+    $keyHash = Get-FileHashOrNull $installedKey
     $code = Invoke-Installer $builds[2].Setup @()
     Check 'stopped upgrade: exit code 0' ($code -eq 0) "exit $code"
+    Check 'switch to noncommercial: license.key renamed to license.key.old' (-not (Test-Path -LiteralPath $installedKey) -and (Get-FileHashOrNull "$installedKey.old") -eq $keyHash)
+    $setupLogText = if (Test-Path -LiteralPath $setupLog) { Get-Content -LiteralPath $setupLog -Raw } else { '' }
+    Check 'switch to noncommercial: setup.log reports the rename (message LicenseKeyRetired)' ($setupLogText -match 'message LicenseKeyRetired')
+    Remove-Item -LiteralPath "$installedKey.old" -Force -ErrorAction SilentlyContinue
     Check 'stopped upgrade: the license type was changed by /LICENSE=' ((Get-Item -LiteralPath $uninstallKey).GetValue('Inno Setup CodeFile: LicenseType') -eq 'noncommercial')
     $facts = Get-ServiceFacts
     Check 'stopped upgrade: still stopped' ($facts.State -eq 'Stopped') $facts.State
@@ -643,6 +711,36 @@ try {
     Check 'purge: logs deleted' (-not (Test-Path -LiteralPath $logDir))
     Check 'purge: data kept' (@(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0)
     Check 'purge: service removed' (-not (Get-Service -Name KeysGateway -ErrorAction SilentlyContinue))
+
+    # ------------------------------------------------------------------ 9. a valid key (production-signed, given by the tester)
+    if ($LicenseKeyFile) {
+        Write-Host "Scenario 9: fresh install with /LICENSE=$LicenseKeyType and /LICENSEKEYFILE, then an upgrade that keeps the key"
+        Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-TestCertificates (Join-Path $configDir 'certs')
+        $code = Invoke-Installer $setupN ($common + @("/CONFIG=`"$validConfig`"", '/NOSTART', "/LICENSE=$LicenseKeyType", "/LICENSEKEYFILE=`"$LicenseKeyFile`""))
+        Check 'valid key: exit code 0' ($code -eq 0) "exit $code"
+        Check 'valid key: the log says that the key was accepted' ((Get-LastInnoLog) -match 'License key accepted')
+        Check 'valid key: stored as license.key' ((Get-FileHashOrNull $installedKey) -eq (Get-FileHashOrNull $LicenseKeyFile))
+        if (Test-Path -LiteralPath $installedKey) {
+            $problems = Test-ExactAcl $installedKey $aclSpec[$configDir]
+            Check 'valid key: license.key has the ACL of the configuration folder' ($problems.Count -eq 0) ($problems -join '; ')
+            $explicit = @((Get-Acl -LiteralPath $installedKey).GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+            Check 'valid key: license.key has no explicit access entries' ($explicit.Count -eq 0)
+        }
+        $code = Invoke-Installer $builds[1].Setup @() -WithoutLicense
+        Check 'valid key, upgrade: exit code 0 (the installed key is kept)' ($code -eq 0) "exit $code"
+        Check 'valid key, upgrade: license.key unchanged, no license.key.old' ((Get-FileHashOrNull $installedKey) -eq (Get-FileHashOrNull $LicenseKeyFile) -and -not (Test-Path -LiteralPath "$installedKey.old"))
+        $keyText = ([System.IO.File]::ReadAllText($LicenseKeyFile)).Trim()
+        $keyParts = @($keyText, ($keyText -replace '\s', ''))
+        $keyParts += @($keyText -split '\s+' | Where-Object { $_.Length -ge 12 } | Select-Object -First 3)
+        $hits = Find-Secret $keyParts (@($setupLog) + $innoLogs.ToArray())
+        Check 'valid key: the key text is in no log' ($hits.Count -eq 0) ($hits -join ', ')
+        $code = Invoke-Uninstaller @('/PURGECONFIG')
+        Check 'valid key: purge deletes the configuration with the key' (-not (Test-Path -LiteralPath $installedKey))
+    }
+    else {
+        Write-Host '  skip scenario 9 (a valid license key): pass -LicenseKeyFile with a production-signed key that covers this build'
+    }
 }
 catch {
     Check "unexpected error: $($_.Exception.Message)" $false $_.ScriptStackTrace

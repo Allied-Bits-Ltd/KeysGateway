@@ -10,8 +10,9 @@
                  folder that holds no database; then creates or protects the installation, configuration, log and
                  data folders and stops the service; exit 0, or 2 (refused/failed)
       Stop       stops the KeysGateway service (if it exists and runs); exit 0, or 2 when it cannot be stopped
-      Configure  creates or updates the service, sets the folder permissions, registers the Event Log source, places
-                 the token pepper and the configuration (never overwriting either), sets the development key of an
+      Configure  creates or updates the service, sets the folder permissions, registers the Event Log source, stores
+                 the licence key (-LicenseKeyFile) or renames an installed one to license.key.old (-RetireLicenseKey),
+                 places the token pepper and the configuration (never overwriting either), sets the development key of an
                  evaluation configuration, sets the firewall rule and validates the configuration;
                  exit 0 = valid, 1 = installed but the configuration is missing or invalid, 2 = failed
       Start      starts the service and checks that it keeps running; exit 0, or 1 when it did not start
@@ -49,6 +50,11 @@ param(
     # a certificate authority, a server certificate for -CertificateHosts (comma separated) and a client certificate.
     [switch] $GenerateCertificates,
     [string] $CertificateHosts,
+    # Configure: the licence key to store as <ConfigDir>\license.key (a file that the installer checked; never a key on
+    # the command line). A different installed key is renamed to license.key.old first.
+    [string] $LicenseKeyFile,
+    # Configure: rename an installed <ConfigDir>\license.key to license.key.old (a licence without a key was chosen).
+    [switch] $RetireLicenseKey,
     # A fresh installation (no earlier installation registered): Prepare checks for planted folders.
     [switch] $Fresh,
     [string] $MessageFile
@@ -743,6 +749,108 @@ function Copy-KgNewFile([string] $Source, [string] $Destination) {
 
 $script:ChildEnvironment = @{}
 
+# --------------------------------------------------------------------------------------------- licence key
+
+$script:LicenseKeyName = 'license.key'
+$script:LicenseKeyOldName = 'license.key.old'
+
+function Test-KgLicenseKeyTarget([string] $Path) {
+    <# $true when Path may be replaced or renamed: it does not exist, or it is a file and not a link. A link (junction,
+       symbolic link) or a folder at the name is refused with the message LinkRefused: renaming or deleting it could
+       touch what it points to, and a key copied through it would land elsewhere. #>
+    $attributes = Get-KgItemAttributes $Path
+    if ($null -eq $attributes) { return $true }
+    if ((Test-KgIsLink $attributes) -or ($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+        Write-KgLog "Refused: '$Path' is a link or a folder, not a licence key file."
+        Add-KgMessage 'LinkRefused' @($Path)
+        return $false
+    }
+    return $true
+}
+
+function Move-KgLicenseKeyFile([string] $ConfigDir) {
+    <# Renames <ConfigDir>\license.key to license.key.old; an older license.key.old is deleted first. Both names have
+       been checked by the caller. #>
+    $key = Join-Path $ConfigDir $script:LicenseKeyName
+    $old = Join-Path $ConfigDir $script:LicenseKeyOldName
+    if ($null -ne (Get-KgItemAttributes $old)) {
+        $attributes = Get-KgItemAttributes $old
+        if (($attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { [System.IO.File]::SetAttributes($old, ($attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))) }
+        [System.IO.File]::Delete($old)
+        Write-KgLog "The older $old was replaced."
+    }
+    [System.IO.File]::Move($key, $old)
+    Write-KgLog "The installed licence key $key was renamed to $old."
+    return $old
+}
+
+function Install-KgLicenseKey {
+    <#
+    Stores a licence key file as <ConfigDir>\license.key. A different installed key is renamed to license.key.old (an
+    older license.key.old is replaced); the same key is kept as it is. The new file is created in the folder, so it
+    inherits the folder's protected ACL (no explicit entries). Links at either name are refused. Returns $true when
+    license.key holds the key afterwards. Nothing of the key text is logged.
+    #>
+    param([string] $Source, [string] $ConfigDir)
+    if (-not $Source -or -not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        Write-KgLog "The licence key file '$Source' does not exist."
+        Add-KgMessage 'FileNotFound' @($Source)
+        return $false
+    }
+    $key = Join-Path $ConfigDir $script:LicenseKeyName
+    $old = Join-Path $ConfigDir $script:LicenseKeyOldName
+    if (-not (Test-KgLicenseKeyTarget $key)) { return $false }
+    if ($null -ne (Get-KgItemAttributes $key)) {
+        $new = [System.IO.File]::ReadAllBytes($Source)
+        $installed = [System.IO.File]::ReadAllBytes($key)
+        $same = $new.Length -eq $installed.Length
+        if ($same) { for ($i = 0; $i -lt $new.Length; $i++) { if ($new[$i] -ne $installed[$i]) { $same = $false; break } } }
+        [Array]::Clear($new, 0, $new.Length); [Array]::Clear($installed, 0, $installed.Length)
+        if ($same) {
+            Write-KgLog "The installed licence key $key is the given key; it is kept."
+            Add-KgMessage 'LicenseKeyStored' @($key)
+            return $true
+        }
+        if (-not (Test-KgLicenseKeyTarget $old)) { return $false }
+        [void] (Move-KgLicenseKeyFile $ConfigDir)
+    }
+    Copy-KgNewFile $Source $key
+    Write-KgLog "The licence key was stored in $key ($((Get-Item -LiteralPath $key).Length) bytes)."
+    Add-KgMessage 'LicenseKeyStored' @($key)
+    return $true
+}
+
+function Move-KgLicenseKeyAside {
+    <# Renames an installed <ConfigDir>\license.key to license.key.old (an older one is replaced), when a licence without
+       a key was chosen. Returns $true when a key was renamed, $false when there was none or a link was refused. #>
+    param([string] $ConfigDir)
+    $key = Join-Path $ConfigDir $script:LicenseKeyName
+    $old = Join-Path $ConfigDir $script:LicenseKeyOldName
+    if ($null -eq (Get-KgItemAttributes $key)) { Write-KgLog "No licence key is installed ($key)."; return $false }
+    if (-not (Test-KgLicenseKeyTarget $key)) { return $false }
+    if (-not (Test-KgLicenseKeyTarget $old)) { return $false }
+    [void] (Move-KgLicenseKeyFile $ConfigDir)
+    Add-KgMessage 'LicenseKeyRetired' @($old)
+    return $true
+}
+
+function Assert-KgLicenseKeyParameters {
+    if ($LicenseKeyFile -and $RetireLicenseKey) { throw '-LicenseKeyFile and -RetireLicenseKey cannot be given together.' }
+}
+
+function Invoke-KgLicenseKeyStep {
+    <# The licence key part of Configure: -LicenseKeyFile stores the key, -RetireLicenseKey renames an installed one.
+       Returns $false when the key could not be stored or a link was refused. #>
+    Assert-KgLicenseKeyParameters
+    if ($LicenseKeyFile) { return (Install-KgLicenseKey -Source $LicenseKeyFile -ConfigDir $ConfigDir) }
+    if ($RetireLicenseKey) {
+        $key = Join-Path $ConfigDir $script:LicenseKeyName
+        if ($null -eq (Get-KgItemAttributes $key)) { Write-KgLog "No licence key is installed ($key); nothing to rename."; return $true }
+        return (Move-KgLicenseKeyAside -ConfigDir $ConfigDir)
+    }
+    return $true
+}
+
 # --------------------------------------------------------------------------------------------- actions
 
 function Invoke-KgStop {
@@ -1094,6 +1202,8 @@ function Set-KgFirewall([int[]] $Ports) {
 }
 
 function Invoke-KgConfigure {
+    # Before anything is changed.
+    Assert-KgLicenseKeyParameters
     foreach ($name in 'InstallDir', 'ConfigDir', 'DataDir', 'LogDir') {
         if (-not (Get-Variable -Name $name -ValueOnly)) { throw "-$name is required." }
     }
@@ -1101,6 +1211,8 @@ function Invoke-KgConfigure {
     Set-KgPermissions
     Open-KgLogFile
     Register-KgEventSource
+    # The key that the installer checked; a failure here is a failed configuration (exit 2) once the rest is done.
+    $licenseOk = Invoke-KgLicenseKeyStep
     $pepperOk = Set-KgPepper
     $configOk = Set-KgConfiguration
     $configPath = Join-Path $ConfigDir 'appsettings.json'
@@ -1114,6 +1226,7 @@ function Invoke-KgConfigure {
         if ($facts) { Set-KgFirewall $facts.Ports }
         else { Write-KgLog 'The firewall rule was not changed: the ports are not known without a readable configuration.' }
     }
+    if (-not $licenseOk) { return 2 }
     if (-not ($pepperOk -and $configOk)) { return 1 }
 
     if ($facts) { Set-KgChildEnvironment $facts.DevelopmentKeyVariables } else { $script:ChildEnvironment = @{} }
@@ -1415,7 +1528,7 @@ try {
     # setup.log is written only into a verified log folder: Prepare opens it after its checks and the lock; the other
     # actions open it when the folder is not a link and is owned by an administrator.
     if ($Action -ne 'Prepare') { Open-KgLogFile }
-    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall), firewall public $([bool] $FirewallPublic), fresh $([bool] $Fresh))"
+    Write-KgLog "kg-setup $Action (install '$InstallDir', config '$ConfigDir', data '$DataDir', logs '$LogDir', firewall $([bool] $Firewall), firewall public $([bool] $FirewallPublic), fresh $([bool] $Fresh), licence key file '$LicenseKeyFile', retire licence key $([bool] $RetireLicenseKey))"
     # The last output of an action is its exit code.
     $result = switch ($Action) {
         'Prepare' { Invoke-KgPrepare }

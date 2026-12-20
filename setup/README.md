@@ -109,6 +109,25 @@ recorded one (`Inno Setup CodeFile: LicenseType` in its uninstall entry). Giving
 signs `setup.exe` and the uninstaller through `setup/sign.ps1 -Require` (Sign Tool `kgsign`, defined on the ISCC command
 line); an unsigned stage gives an unsigned installer. The `AppId` in the script never changes (upgrade detection).
 
+**Licence key.** For Internal Server and Public Server, a "License key" page follows the license page: a memo without
+word wrap for the pasted key (grouped, wrapped and single-line keys all work) and a "Load from file..." button (at most
+64 KiB; UTF-8, ANSI and UTF-16 files). Next writes the text to `{tmp}\license-input.key` (Setup's own temporary
+folder) and checks it with `KeysGateway.LicenseCheck.exe --key-file <file> --type internal|public`: the checker of
+the same build (`make-setup-windows.ps1 -LicenseChecks`, defined as `LicenseCheckExe`), packed with `dontcopy` and
+extracted to `{tmp}` once; `cmd.exe` redirects its output to `{tmp}\license-check.out`, so the command line holds
+paths only, never the key. The setup log gets the outcome and the licensee, never the key text. A valid key's details
+(licensee, type, seats, versions, term, evaluation, clock warning) appear on the Ready page; a refusal shows the reason
+with three choices: "Enter another key" (stay), "Choose another license" (back to the license type page, page by page
+through the license text) and "Cancel installation" (the wizard's usual cancel confirmation follows; Esc in that
+dialog also means cancel, so it never cancels without asking). On an upgrade with an installed `config\license.key`
+that is valid for the chosen type, the page offers "Keep the installed key" (default) or "Enter a new key"; an
+installed key that does not cover the build must be replaced. Choosing noncommercial or trial while a
+`config\license.key` exists asks whether to rename it to `license.key.old` (No stays on the license type page).
+`kg-setup.ps1 -Action Configure -LicenseKeyFile <file>` stores the checked key as `config\license.key` (a new file,
+so it inherits the folder's protected ACL; a different installed key is renamed to `license.key.old`, replacing an
+older one; links at either name are refused), and `-RetireLicenseKey` renames it. Uninstalling keeps the key with the
+configuration unless the configuration is purged.
+
 The installer needs Windows 10 1809 / Server 2019 or later and administrator rights. It installs the binaries to
 `C:\Program Files\KeysGateway` (selectable) and the helper `setup\kg-setup.ps1` (Windows PowerShell 5.1), which
 creates the `KeysGateway` service (account `NT SERVICE\KeysGateway`, delayed automatic start, restart on failure,
@@ -138,8 +157,14 @@ and cannot open the evaluation data. `kg-setup.ps1 -Action Remove` logs this (ne
 `DevelopmentKeyRemoved`, which the uninstaller shows.
 
 Silent use: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LANG=<en|de> /LOG=<file> /LICENSE=<type> /DIR=<folder> /DATADIR=<folder>
-/CONFIG=<appsettings.json> /PEPPERFILE=<file> /NOFIREWALL /FIREWALLPUBLIC /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
-configuration folder only when it has no `appsettings.json` or `token-pepper` yet. A silent first installation without
+/CONFIG=<appsettings.json> /PEPPERFILE=<file> /LICENSEKEYFILE=<file> /NOFIREWALL /FIREWALLPUBLIC /NOSTART`. `/CONFIG` and `/PEPPERFILE` are copied into the
+configuration folder only when it has no `appsettings.json` or `token-pepper` yet. `/LICENSEKEYFILE` gives the licence
+key for `/LICENSE=internal` or `public`; it is copied to `{tmp}`, checked in `PrepareToInstall` before anything changes,
+and stored as `config\license.key`. A silent installation with one of these types fails (exit code 7, the reason in the
+log) without the switch, with a missing file or with a refused key; a silent upgrade without it keeps the installed key
+and fails the same way when no key is installed or the installed one does not cover the build. A silent switch to
+noncommercial or trial renames an installed key to `license.key.old` (logged). In an interactive installation the
+switch fills the key page. A silent first installation without
 `/CONFIG` installs no configuration (`config\appsettings.example.json` shows the settings) and does not start the
 service. Uninstall: `unins000.exe /VERYSILENT [/PURGECONFIG]` removes the service, the firewall rule, the Event Log
 source and the binaries; the configuration and logs are deleted only with `/PURGECONFIG` (interactively: a question,
@@ -523,7 +548,7 @@ The variable is refused together with `-RequireSigning`, so a release build alwa
 ## Tests
 
 ```powershell
-pwsh setup/test/windows-installer-test.ps1 [-UnitOnly] [-RequireAllArchitectures] [-KeepWork]
+pwsh setup/test/windows-installer-test.ps1 [-UnitOnly] [-RequireAllArchitectures] [-KeepWork] [-LicenseKeyFile <file> [-LicenseKeyType internal|public]]
 ```
 
 Run the build with `-Packages windows` first. Without elevation (or with `-UnitOnly`) it runs the unit tests of
@@ -534,6 +559,9 @@ uninstalls the real service for the host architecture; it refuses to run when Ke
 removes everything it created at the end. `-ArtifactsDir` may also name a folder that holds only `packages/`, such as
 a signed release built on another computer: the build manifest and `KeysGateway.Server.exe` then come from the
 XCOPY package (`keysgateway-<version>-<rid>.zip`) of the same build.
+The licence key refusals (no `/LICENSEKEYFILE`, a missing file, a corrupted key, an installed key that does not
+cover the build) run always; a valid key needs a key signed by the production signer, given with `-LicenseKeyFile`,
+and is skipped (reported) without it.
 
 ```powershell
 pwsh setup/test/run-linux-tests.ps1 -ArtifactsDir <dir N> -NextArtifactsDir <dir N+1> -DockerContext <name> [-Arch x64|arm64] [-Distributions ubuntu-24.04,debian-12,rocky-9] [-ScriptsFromSource] [-KeepContainers]

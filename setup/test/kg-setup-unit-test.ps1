@@ -475,6 +475,97 @@ try {
         Check "config reader on a 'config init' file: KEYSGATEWAY_DEVELOPMENT_KEY" ((@($facts.DevelopmentKeyVariables) -join ',') -eq 'KEYSGATEWAY_DEVELOPMENT_KEY')
     }
 
+    # Licence key storage (Configure -LicenseKeyFile / -RetireLicenseKey). The key text is test data, never a real key.
+    $keyConfig = Join-Path $work 'keyconfig'
+    New-Item -ItemType Directory -Path $keyConfig | Out-Null
+    Set-KgDirectoryAcl -Path $keyConfig -Rules $rules
+    $storedKey = Join-Path $keyConfig 'license.key'
+    $oldKey = Join-Path $keyConfig 'license.key.old'
+    $keyFiles = @{}
+    foreach ($name in 'a', 'b', 'c') {
+        $keyFiles[$name] = Join-Path $work "key-$name.key"
+        [System.IO.File]::WriteAllText($keyFiles[$name], "TEST-KEY-$name-" + ('Q' * 40) + "`r`n")
+    }
+    function Get-TestBytes([string] $Path) { if (Test-Path -LiteralPath $Path) { [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($Path)) } else { '' } }
+    $script:Messages.Clear()
+    $ok = Install-KgLicenseKey -Source $keyFiles['a'] -ConfigDir $keyConfig
+    Check 'licence key: the first key is copied to license.key' ($ok -and (Get-TestBytes $storedKey) -eq (Get-TestBytes $keyFiles['a']) -and -not (Test-Path -LiteralPath $oldKey)) "returned $ok"
+    Check 'licence key: the message LicenseKeyStored names license.key' ($script:Messages -contains "LicenseKeyStored|$storedKey") ($script:Messages -join '; ')
+    if (Test-Path -LiteralPath $storedKey) {
+        $keyAcl = Get-Acl -LiteralPath $storedKey
+        $explicit = @($keyAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+        $inherited = @($keyAcl.GetAccessRules($false, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique | Sort-Object)
+        Check 'licence key: no explicit access entries on license.key' ($explicit.Count -eq 0) (($explicit | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights)" }) -join '; ')
+        Check 'licence key: license.key inherits the configuration folder ACL' (-not $keyAcl.AreAccessRulesProtected -and ($inherited -join ',') -eq ((@('S-1-5-18', $me) | Sort-Object) -join ',')) ($inherited -join ',')
+    }
+    $script:Messages.Clear()
+    $ok = Install-KgLicenseKey -Source $keyFiles['a'] -ConfigDir $keyConfig
+    Check 'licence key: the same key again is kept, no license.key.old' ($ok -and (Get-TestBytes $storedKey) -eq (Get-TestBytes $keyFiles['a']) -and -not (Test-Path -LiteralPath $oldKey)) "returned $ok"
+    $ok = Install-KgLicenseKey -Source $keyFiles['b'] -ConfigDir $keyConfig
+    Check 'licence key: a different key leaves the first as license.key.old' ($ok -and (Get-TestBytes $storedKey) -eq (Get-TestBytes $keyFiles['b']) -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['a'])) "returned $ok"
+    $ok = Install-KgLicenseKey -Source $keyFiles['c'] -ConfigDir $keyConfig
+    Check 'licence key: a third key replaces license.key.old' ($ok -and (Get-TestBytes $storedKey) -eq (Get-TestBytes $keyFiles['c']) -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['b'])) "returned $ok"
+    $logged = ($script:LogBuffer.ToArray() -join "`n")
+    Check 'licence key: the rename and the replaced license.key.old are logged' ($logged -match 'license\.key\.old' -and $logged -match 'replaced') ''
+    Check 'licence key: no key text in the log or the messages' ($logged -notmatch 'TEST-KEY' -and ($script:Messages -join ' ') -notmatch 'TEST-KEY')
+    $script:Messages.Clear()
+    $ok = Move-KgLicenseKeyAside -ConfigDir $keyConfig
+    Check 'licence key: Move-KgLicenseKeyAside renames license.key to license.key.old' ($ok -and -not (Test-Path -LiteralPath $storedKey) -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['c'])) "returned $ok"
+    Check 'licence key: the message LicenseKeyRetired names license.key.old' ($script:Messages -contains "LicenseKeyRetired|$oldKey") ($script:Messages -join '; ')
+    $ok = Move-KgLicenseKeyAside -ConfigDir $keyConfig
+    Check 'licence key: Move-KgLicenseKeyAside without a key changes nothing' (-not $ok -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['c']))
+    $script:Messages.Clear()
+    $ok = Install-KgLicenseKey -Source (Join-Path $work 'no-such.key') -ConfigDir $keyConfig
+    Check 'licence key: a missing source is refused (FileNotFound)' (-not $ok -and -not (Test-Path -LiteralPath $storedKey) -and ($script:Messages -contains "FileNotFound|$(Join-Path $work 'no-such.key')")) ($script:Messages -join '; ')
+    # A link planted as license.key or license.key.old is refused; what it points to is not touched.
+    $keyTarget = Join-Path $work 'key-link-target'
+    New-Item -ItemType Directory -Path $keyTarget | Out-Null
+    Set-Content -LiteralPath (Join-Path $keyTarget 'inside.txt') -Value 'x'
+    & cmd.exe /c mklink /J $storedKey $keyTarget | Out-Null
+    $script:Messages.Clear()
+    $ok = Install-KgLicenseKey -Source $keyFiles['a'] -ConfigDir $keyConfig
+    Check 'licence key: a link at license.key is refused (LinkRefused)' (-not $ok -and ($script:Messages -contains "LinkRefused|$storedKey") -and (Test-Path -LiteralPath (Join-Path $keyTarget 'inside.txt')) -and
+        (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['c'])) ($script:Messages -join '; ')
+    $script:Messages.Clear()
+    $ok = Move-KgLicenseKeyAside -ConfigDir $keyConfig
+    Check 'licence key: Move-KgLicenseKeyAside refuses a link at license.key' (-not $ok -and ($script:Messages -contains "LinkRefused|$storedKey") -and (Test-Path -LiteralPath (Join-Path $keyTarget 'inside.txt'))) ($script:Messages -join '; ')
+    & cmd.exe /c rmdir $storedKey
+    Remove-Item -LiteralPath $oldKey -Force
+    & cmd.exe /c mklink /J $oldKey $keyTarget | Out-Null
+    [System.IO.File]::WriteAllText($storedKey, 'TEST-KEY-installed')
+    $script:Messages.Clear()
+    $ok = Install-KgLicenseKey -Source $keyFiles['a'] -ConfigDir $keyConfig
+    Check 'licence key: a link at license.key.old is refused, license.key is kept' (-not $ok -and ($script:Messages -contains "LinkRefused|$oldKey") -and
+        ([System.IO.File]::ReadAllText($storedKey)) -eq 'TEST-KEY-installed' -and (Test-Path -LiteralPath (Join-Path $keyTarget 'inside.txt'))) ($script:Messages -join '; ')
+    & cmd.exe /c rmdir $oldKey
+    Remove-Item -LiteralPath $storedKey -Force
+
+    # The Configure parameters: -LicenseKeyFile stores, -RetireLicenseKey renames, both together are refused.
+    $helperCommand = Get-Command $helper
+    Check 'Configure has the parameters -LicenseKeyFile and -RetireLicenseKey' ($helperCommand.Parameters.ContainsKey('LicenseKeyFile') -and $helperCommand.Parameters.ContainsKey('RetireLicenseKey'))
+    $savedKeyParams = $ConfigDir, $LicenseKeyFile, $RetireLicenseKey
+    $ConfigDir = $keyConfig
+    $LicenseKeyFile = $keyFiles['b']; $RetireLicenseKey = $false
+    $script:Messages.Clear()
+    $ok = Invoke-KgLicenseKeyStep
+    Check 'Configure -LicenseKeyFile stores the key' ($ok -and (Get-TestBytes $storedKey) -eq (Get-TestBytes $keyFiles['b'])) "returned $ok"
+    $LicenseKeyFile = ''; $RetireLicenseKey = $true
+    $ok = Invoke-KgLicenseKeyStep
+    Check 'Configure -RetireLicenseKey renames the key' ($ok -and -not (Test-Path -LiteralPath $storedKey) -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['b'])) "returned $ok"
+    $ok = Invoke-KgLicenseKeyStep
+    Check 'Configure -RetireLicenseKey without an installed key succeeds' ($ok) "returned $ok"
+    $LicenseKeyFile = ''; $RetireLicenseKey = $false
+    $ok = Invoke-KgLicenseKeyStep
+    Check 'Configure without key parameters leaves the key files alone' ($ok -and -not (Test-Path -LiteralPath $storedKey) -and (Get-TestBytes $oldKey) -eq (Get-TestBytes $keyFiles['b']))
+    $ConfigDir, $LicenseKeyFile, $RetireLicenseKey = $savedKeyParams
+    $engineForKey = if ($PSVersionTable.PSEdition -eq 'Core') { (Get-Command pwsh).Source } else { Join-Path $PSHOME 'powershell.exe' }
+    $bothMessages = Join-Path $work 'both.txt'
+    & $engineForKey -NoProfile -ExecutionPolicy Bypass -File $helper -Action Configure -InstallDir (Join-Path $work 'none-app') -ConfigDir (Join-Path $work 'none-config') `
+        -DataDir (Join-Path $work 'none-data') -LogDir (Join-Path $work 'none-logs') -LicenseKeyFile $keyFiles['a'] -RetireLicenseKey -MessageFile $bothMessages | Out-Null
+    $bothCode = $LASTEXITCODE
+    Check 'Configure with -LicenseKeyFile and -RetireLicenseKey is refused before any change' ($bothCode -eq 2 -and -not (Test-Path -LiteralPath (Join-Path $work 'none-config')) -and
+        ([System.IO.File]::ReadAllText($bothMessages)) -match 'RetireLicenseKey') "exit $bothCode"
+
     # Message lines.
     Check 'message line format' ((Format-KgMessageLine 'ConfigInvalid' @('C:\a|b', "x`r`ny")) -eq 'ConfigInvalid|C:\a/b|x  y')
     Check 'message line without arguments' ((Format-KgMessageLine 'ConfigValid' @()) -eq 'ConfigValid')

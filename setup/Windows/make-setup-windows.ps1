@@ -9,6 +9,10 @@
     <ArtifactsDir>/obj/windows-setup (nothing generated is committed).
     When the stage was signed (build-manifest.json "signed": true), Inno Setup signs setup.exe and the uninstaller with
     setup/sign.ps1 -Require; an unsigned stage gives an unsigned installer.
+    The licence key checker of each architecture (KeysGateway.LicenseCheck.exe, published by build.ps1 with the same
+    version and release date) is packed into the installer (not installed); a signed stage needs a signed checker.
+.PARAMETER LicenseChecks
+    Runtime identifier -> path of KeysGateway.LicenseCheck.exe for that architecture (build.ps1 passes its table).
 .PARAMETER InnoSetupPath
     Inno Setup's folder or ISCC.exe (see Find-KgInnoCompiler in setup/Common/KgBuild.psm1 for the default search).
 #>
@@ -19,6 +23,7 @@ param(
     [Parameter(Mandatory)][string] $Version,
     [Parameter(Mandatory)][string] $PackagesDir,
     [Parameter(Mandatory)][string] $ArtifactsDir,
+    [Parameter(Mandatory)][System.Collections.IDictionary] $LicenseChecks,
     [string] $InnoSetupPath
 )
 Set-StrictMode -Version Latest
@@ -47,12 +52,20 @@ try {
         $stage = [System.IO.Path]::GetFullPath((Join-Path $StageRoot $rid))
         Assert-KgStage -Stage $stage -Rid $rid -Version $Version
         $manifest = Get-Content -LiteralPath (Join-Path $stage 'build-manifest.json') -Raw | ConvertFrom-Json
+        $licenseCheck = if ($LicenseChecks.Contains($rid)) { [string] $LicenseChecks[$rid] } else { '' }
+        if (-not $licenseCheck -or -not (Test-Path -LiteralPath $licenseCheck -PathType Leaf)) { throw "No licence checker for $rid ('$licenseCheck')." }
+        $licenseCheck = [System.IO.Path]::GetFullPath($licenseCheck)
+        # The installer extracts it under this name (ExtractTemporaryFile in KeysGateway.iss).
+        if ((Split-Path -Leaf $licenseCheck) -ne 'KeysGateway.LicenseCheck.exe') { throw "The licence checker of $rid must be named KeysGateway.LicenseCheck.exe: $licenseCheck" }
+        if ($manifest.signed -and -not (Get-AuthenticodeSignature -LiteralPath $licenseCheck).SignerCertificate) {
+            throw "The stage of $rid is signed, but its licence checker is not: $licenseCheck"
+        }
         $innoArch = switch ($rid) { 'win-x64' { 'x64os' } 'win-arm64' { 'arm64' } default { throw "No Inno Setup architecture for '$rid'." } }
         $baseName = "KeysGateway-$Version-$rid-setup"
         $arguments = @(
             "/DAppVersion=$Version", "/DNumericVersion=$numeric", "/DInnoArch=$innoArch", "/DStageDir=$stage",
             "/DOutputDir=$packagesFull", "/DOutputBaseFilename=$baseName", "/DLicenseDir=$licenseDir", "/DLanguagesFile=$languages",
-            "/DGuideUrl=$(Get-KgGuideUrl -Version $Version)", "/DRepositoryUrl=$(Get-KgRepositoryUrl)")
+            "/DGuideUrl=$(Get-KgGuideUrl -Version $Version)", "/DRepositoryUrl=$(Get-KgRepositoryUrl)", "/DLicenseCheckExe=$licenseCheck")
         if ($manifest.signed) {
             # $f is the quoted file name, $q a quote (Inno Setup's SignTool syntax).
             # Inno Setup runs this pwsh while the signing token is present.

@@ -172,6 +172,8 @@
   "WinHelperPurgeRefused": "{Path} enthält eine Verknüpfung und wurde nicht gelöscht. Löschen Sie den Ordner selbst.",
   "WinHelperPurgeBusy": "{Path} wurde nicht gelöscht: Der KeysGateway-Dienst oder ein Prozess seines Kontos läuft noch. Löschen Sie den Ordner selbst.",
   "WinHelperUnsafeParent": "Der Ordner {Path} ist nicht sicher: Andere Benutzer können seinen übergeordneten Ordner {Parent} umbenennen oder ändern und ihn so ersetzen. Verwenden Sie den Standardort, oder erlauben Sie nur Administratoren, {Parent} zu ändern.",
+  "WinHelperLicenseKeyStored": "Der Lizenzschlüssel wurde in {Path} gespeichert.",
+  "WinHelperLicenseKeyRetired": "Der installierte Lizenzschlüssel wurde in {Path} umbenannt.",
   "WinHelperFailed": "Fehler: {Message}",
   "ShRunAsRoot": "Führen Sie dieses Skript als root aus, zum Beispiel mit sudo.",
   "ShUsage": "Aufruf: {Script} [Optionen]",
