@@ -108,6 +108,28 @@ public sealed partial class ServerProcessTests : IDisposable
     }
 
     [Fact]
+    public async Task A_bare_license_command_with_the_wrappers_content_root_prints_the_usage()
+    {
+        // The Linux wrapper appends --contentRoot to every command.
+        using Process server = Start(["license"], new Dictionary<string, string>(), out Output output, contentRootLast: true);
+        try
+        {
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            await server.WaitForExitAsync(timeout.Token);
+        }
+        finally
+        {
+            Stop(server);
+        }
+
+        await server.WaitForExitAsync(Ct);
+        Assert.Equal(LicenseCommands.Usage, server.ExitCode);
+        Assert.Contains("license check [--contentRoot <dir>]", output.ErrorText, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unknown license command", output.ErrorText, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_corrupt_database_exits_with_1_and_a_locked_one_with_75_without_a_stack_trace()
     {
         string material = Path.Combine(dir, "material.db");
@@ -300,7 +322,7 @@ public sealed partial class ServerProcessTests : IDisposable
         },
     };
 
-    private Process Start(IEnumerable<string> args, Dictionary<string, string> environment, out Output output)
+    private Process Start(IEnumerable<string> args, Dictionary<string, string> environment, out Output output, bool contentRootLast = false)
     {
         string serverDll = Path.Combine(AppContext.BaseDirectory, "KeysGateway.Server.dll");
         ProcessStartInfo start = new(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host && File.Exists(host) ? host : "dotnet")
@@ -311,11 +333,21 @@ public sealed partial class ServerProcessTests : IDisposable
             WorkingDirectory = dir,
         };
         start.ArgumentList.Add(serverDll);
-        start.ArgumentList.Add("--contentRoot");
-        start.ArgumentList.Add(dir);
+        if (!contentRootLast)
+        {
+            start.ArgumentList.Add("--contentRoot");
+            start.ArgumentList.Add(dir);
+        }
+
         foreach (string arg in args)
         {
             start.ArgumentList.Add(arg);
+        }
+
+        if (contentRootLast)
+        {
+            start.ArgumentList.Add("--contentRoot");
+            start.ArgumentList.Add(dir);
         }
 
         // Only what the test sets: no listener or environment settings of the machine running the tests.

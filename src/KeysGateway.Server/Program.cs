@@ -101,7 +101,8 @@ if (args.Length >= 1 && args[0] == "license")
     (List<string> licenseHostArgs, List<string> licenseArgs) = SplitHostOptions(args, 2);
     if (args.Length < 2 || args[1] != "check")
     {
-        return LicenseCommands.Other(args[1..], Console.Out, Console.Error);
+        // Without the host options, so that a bare "license" (the Linux wrapper appends --contentRoot) prints the usage.
+        return LicenseCommands.Other(SplitHostOptions(args, 1).CommandArgs, Console.Out, Console.Error);
     }
 
     if (licenseArgs.Count > 0)
