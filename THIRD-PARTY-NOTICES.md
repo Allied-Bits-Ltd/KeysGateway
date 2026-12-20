@@ -15,6 +15,7 @@ This file lists every runtime dependency; each one was approved by the project o
 | `Microsoft.Data.Sqlite` | Storage.Sqlite | MIT | in use |
 | `System.Threading.RateLimiting` | Core | MIT | in use |
 | `AlliedBits.Tlumach` (message translations; its source generator runs at build time only) | all | Apache-2.0 | in use |
+| `AlliedBits.LicenseKeyLib` (licence key validation) | Licensing, Server, LicenseCheck | Apache-2.0 | in use |
 | `Microsoft.Extensions.Hosting.Systemd`, `Microsoft.Extensions.Hosting.WindowsServices` | Server | MIT | in use |
 | `SQLitePCLRaw` (bundle, core, provider; dependency of `Microsoft.Data.Sqlite`) | Storage.Sqlite | Apache-2.0 | in use |
 | SQLite native library (dependency of `SQLitePCLRaw`) | Storage.Sqlite | Public domain | in use |
@@ -38,7 +39,14 @@ referenced directly.
 The full license texts of these components are distributed with their NuGet packages. Apache-2.0 requires a
 component's NOTICE file to be reproduced when it has one. The Apache-2.0 packages above (`AWSSDK.*` and
 `SQLitePCLRaw.*`) ship no NOTICE file in their NuGet packages (checked for the versions listed), so there is
-none to reproduce.
+none to reproduce. `AlliedBits.LicenseKeyLib` 1.0.0 ships this NOTICE file:
+
+```text
+AlliedBits.LicenseKeyLib
+Copyright (c) Allied Bits Ltd.
+
+This product includes software developed at Allied Bits Ltd.
+```
 
 ### Container image
 
