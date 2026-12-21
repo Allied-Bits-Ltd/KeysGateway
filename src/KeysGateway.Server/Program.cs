@@ -226,8 +226,8 @@ static int StartupFailed(WebApplicationBuilder builder, DeferredLoggerFactory st
 }
 
 // Under systemd (Type=notify) or the Windows service manager these integrate start-up, shutdown and logging;
-// elsewhere they do nothing.
-builder.Host.UseSystemd();
+// elsewhere they do nothing. SystemdIntegration stands in for UseSystemd, which misses systemd under ProtectProc.
+SystemdIntegration.Add(builder.Services);
 builder.Host.UseWindowsService(o => o.ServiceName = "KeysGateway");
 
 builder.Services.AddSingleton(TimeProvider.System);

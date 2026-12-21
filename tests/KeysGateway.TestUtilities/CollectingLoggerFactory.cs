@@ -10,7 +10,9 @@ public sealed class CollectingLoggerFactory : ILoggerFactory
     private readonly ConcurrentQueue<LogEntry> entries = new();
 
     /// <summary>Gets the entries logged so far, in order.</summary>
+#pragma warning disable S2365 // A snapshot is intended: loggers keep writing while tests read; used in hundreds of asserts.
     public IReadOnlyList<LogEntry> Entries => [.. entries];
+#pragma warning restore S2365
 
     /// <summary>Gets the entries of one category.</summary>
     /// <param name="category">The category.</param>

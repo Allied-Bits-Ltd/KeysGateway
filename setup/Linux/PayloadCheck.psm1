@@ -159,10 +159,11 @@ function Get-KgExpectedPayload {
     foreach ($item in Get-ChildItem -LiteralPath $stageFull -Recurse -Force) {
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "The stage holds the link $($item.FullName); it cannot be checked against the packages." }
         $relative = [System.IO.Path]::GetRelativePath($stageFull, $item.FullName).Replace('\', '/')
-        # The moves of pack.sh: build-manifest.env is left out, the documents go to usr/share/doc/keysgateway, the
+        # The moves of pack.sh: build-manifest.env is left out, the documents (the license texts, the notices and the
+        # example configuration, as listed in pack.sh) go to usr/share/doc/keysgateway, the
         # user guide (docs/) to usr/share/doc/keysgateway/guide, everything else to opt/keysgateway.
         $target = if ($relative -eq 'build-manifest.env') { $null }
-        elseif ($relative -in 'LICENSE.md', 'THIRD-PARTY-NOTICES.md', 'appsettings.example.json') { "$script:DocRoot/$relative" }
+        elseif ($relative -in 'LICENSE.md', 'LICENSE-Commercial-Internal-Server.md', 'LICENSE-Commercial-Public-Server.md', 'THIRD-PARTY-NOTICES.md', 'appsettings.example.json') { "$script:DocRoot/$relative" }
         elseif ($relative -eq 'docs') { "$script:DocRoot/guide" }
         elseif ($relative.StartsWith('docs/')) { "$script:DocRoot/guide/" + $relative.Substring(5) }
         else { "opt/keysgateway/$relative" }

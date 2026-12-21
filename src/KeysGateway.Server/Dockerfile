@@ -22,7 +22,7 @@
 
 # The base images are pinned by digest (the multi-architecture indexes of the tags on 2026-12-13); Dependabot proposes
 # updates of tag and digest together. Keep the SDK and the runtime on the same .NET major version.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS build
 WORKDIR /src
 # Restore first, from the project files only, so the layer is reused while only code changes.
 COPY global.json nuget.config Directory.Build.props Directory.Packages.props LICENSE.md ./
@@ -51,6 +51,8 @@ RUN case "$RELEASE_DATE" in \
         echo "RELEASE_DATE '$RELEASE_DATE' is not a valid date; give a real calendar date as yyyy-MM-dd." >&2; exit 1; \
     fi
 COPY src/ src/
+# The server project embeds the application icon.
+COPY assets/keysgateway.ico assets/
 # Analyzers already run in development and CI; skipping them here keeps the image build fast.
 RUN dotnet publish src/KeysGateway.Server/KeysGateway.Server.csproj -c Release --no-restore -o /app \
         -p:UseAppHost=false -p:RunAnalyzers=false -p:GenerateDocumentationFile=false \
@@ -59,7 +61,7 @@ RUN dotnet publish src/KeysGateway.Server/KeysGateway.Server.csproj -c Release -
     && mkdir -p /data/var/lib/keysgateway /data/etc/keysgateway \
     && chmod 0700 /data/var/lib/keysgateway
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled@sha256:2721816bf06e13da5a162a9e3ee759ae475697f75730e25cca647976034896e0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled@sha256:b0d2fb5222beaf8dd6501192a8cafbef42a04fcfcc72602ecd4c4e756aacc2fb AS final
 # Set by the release workflow; the defaults describe a local build.
 ARG VERSION=1.0.0
 ARG REVISION=unknown

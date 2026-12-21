@@ -193,6 +193,13 @@ What 1.0.0 does differently from the pre-release builds, described as it behaves
   bundled .NET runtime. CI and the release build install the .NET SDK named in `global.json`, which does not roll
   forward to a newer major SDK.
 
+### Fixed
+
+- Linux packages: the service started but systemd stopped it after `TimeoutStartSec`, because the gateway did not
+  recognise systemd under `ProtectProc=invisible` and never reported that it was ready. It now also recognises
+  systemd by the notification socket.
+- Linux installer: the online user guide link held the versions of the runtime packs from the build manifest.
+
 ### Security
 
 The protections below were added or tightened during the security review before this release.
