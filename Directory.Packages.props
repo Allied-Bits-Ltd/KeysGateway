@@ -20,18 +20,18 @@
 
   <!-- Runtime: Microsoft-published extension abstractions. -->
   <ItemGroup>
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.Options" Version="11.0.1" />
   </ItemGroup>
 
   <!-- Runtime: per-principal rate limiting (Core) and service-manager integration (Server);
        Microsoft-published. -->
   <ItemGroup>
-    <PackageVersion Include="System.Threading.RateLimiting" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.16" />
+    <PackageVersion Include="System.Threading.RateLimiting" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Systemd" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="11.0.1" />
   </ItemGroup>
 
   <!-- Runtime: localization of messages (Allied Bits). Includes the source generator that turns the translation
@@ -47,7 +47,7 @@
 
   <!-- Runtime: SQLite metadata store provider. Brings SQLitePCLRaw and native SQLite. -->
   <ItemGroup>
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.1" />
   </ItemGroup>
 
   <!-- Runtime: official cloud SDKs. Each is confined to its backend package. -->
