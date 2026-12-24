@@ -4,9 +4,9 @@
     "net10.0": {
       "AlliedBits.Tlumach": {
         "type": "Direct",
-        "requested": "[2.2.0, )",
-        "resolved": "2.2.0",
-        "contentHash": "aEbK6V4y3ZuIMmxDsj3ZKaN8HR89ur/nh90uyQoqY+0b2wQzsEXGgHuUyMWqn1y1RrEYwMxlDfc0pYlQk9hScA=="
+        "requested": "[2.2.1, )",
+        "resolved": "2.2.1",
+        "contentHash": "tGfBsw1sj+XRxi8K4EI6RbjdSyWctwRXjAQNX8OgKABqfdMjN3uMgZ/er9cf6/eWEyb7+dOT09eYAZYAmLJIKQ=="
       },
       "Meziantou.Analyzer": {
         "type": "Direct",
@@ -184,7 +184,7 @@
       "keysgateway.abstractions": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )"
+          "AlliedBits.Tlumach": "[2.2.1, )"
         }
       },
       "keysgateway.backends.aws": {
@@ -193,14 +193,14 @@
           "AWSSDK.KeyManagementService": "[4.1.1.2, )",
           "AWSSDK.SecretsManager": "[4.1.1.3, )",
           "AWSSDK.SecurityToken": "[4.1.2, )",
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "KeysGateway.Abstractions": "[1.0.0, )"
         }
       },
       "keysgateway.backends.azure": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "Azure.Identity": "[1.21.0, )",
           "Azure.Security.KeyVault.Keys": "[4.10.2, )",
           "Azure.Security.KeyVault.Secrets": "[4.12.0, )",
@@ -210,14 +210,14 @@
       "keysgateway.core": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "KeysGateway.Abstractions": "[1.0.0, )"
         }
       },
       "keysgateway.kmip": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "KeysGateway.Abstractions": "[1.0.0, )",
           "KeysGateway.Core": "[1.0.0, )"
         }
@@ -226,20 +226,20 @@
         "type": "Project",
         "dependencies": {
           "AlliedBits.LicenseKeyLib": "[1.0.0, )",
-          "AlliedBits.Tlumach": "[2.2.0, )"
+          "AlliedBits.Tlumach": "[2.2.1, )"
         }
       },
       "keysgateway.storage.sql": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "KeysGateway.Abstractions": "[1.0.0, )"
         }
       },
       "keysgateway.storage.sqlite": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "KeysGateway.Storage.Sql": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[10.0.16, )"
         }
@@ -247,7 +247,7 @@
       "keysgateway.vault": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "KeysGateway.Core": "[1.0.0, )"
         }
       },

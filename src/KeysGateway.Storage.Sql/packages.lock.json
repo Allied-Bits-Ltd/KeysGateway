@@ -4,9 +4,9 @@
     "net10.0": {
       "AlliedBits.Tlumach": {
         "type": "Direct",
-        "requested": "[2.2.0, )",
-        "resolved": "2.2.0",
-        "contentHash": "aEbK6V4y3ZuIMmxDsj3ZKaN8HR89ur/nh90uyQoqY+0b2wQzsEXGgHuUyMWqn1y1RrEYwMxlDfc0pYlQk9hScA=="
+        "requested": "[2.2.1, )",
+        "resolved": "2.2.1",
+        "contentHash": "tGfBsw1sj+XRxi8K4EI6RbjdSyWctwRXjAQNX8OgKABqfdMjN3uMgZ/er9cf6/eWEyb7+dOT09eYAZYAmLJIKQ=="
       },
       "Meziantou.Analyzer": {
         "type": "Direct",
@@ -62,7 +62,7 @@
       "keysgateway.abstractions": {
         "type": "Project",
         "dependencies": {
-          "AlliedBits.Tlumach": "[2.2.0, )",
+          "AlliedBits.Tlumach": "[2.2.1, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.16, )"
         }
       },
