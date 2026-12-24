@@ -4,15 +4,15 @@
     "net10.0": {
       "Meziantou.Analyzer": {
         "type": "Direct",
-        "requested": "[3.0.344, )",
-        "resolved": "3.0.344",
-        "contentHash": "SoujFQ4sDV+tx0NzVKq6mfjpguPJHySmylKoSJvh/FlHc38Dd4R43a9kNF1zH8inxtB40pzkbgUuk5Sk2l3PWA=="
+        "requested": "[3.0.350, )",
+        "resolved": "3.0.350",
+        "contentHash": "xd14HPiNBikAFcP7s+fTHmg7Vb0THaaXRi0uApcJScPbgNZwPPes8ZjX+IuwteBwOxJBUNsvJSSFyZ2WuZ2B2g=="
       },
       "Microsoft.CodeAnalysis.NetAnalyzers": {
         "type": "Direct",
-        "requested": "[11.0.100, )",
-        "resolved": "11.0.100",
-        "contentHash": "7oXelnecJ8xdGGoXtkoLZGHV07z07BDLjidGcaU3MwUGiTVDZWCGnJYdFqiN7aKVjTGzC5sxhaAnmxkj296+7Q=="
+        "requested": "[11.0.101, )",
+        "resolved": "11.0.101",
+        "contentHash": "xdy2pPM8oPFAgG1pHCcyVHZZeD7Dp84PdTxTxjo92Td6yA4taINRyotPna507F9z8XL0LxJ9WpqS+A2ZK258/g=="
       },
       "Microsoft.NET.ILLink.Tasks": {
         "type": "Direct",
