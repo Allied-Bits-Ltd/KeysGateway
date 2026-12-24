@@ -37,7 +37,7 @@
   <!-- Runtime: localization of messages (Allied Bits). Includes the source generator that turns the translation
        files into typed classes; no further runtime packages on net10.0. -->
   <ItemGroup>
-    <PackageVersion Include="AlliedBits.Tlumach" Version="2.2.0" />
+    <PackageVersion Include="AlliedBits.Tlumach" Version="2.2.1" />
   </ItemGroup>
 
   <!-- Runtime: licence key validation (Allied Bits). -->
