@@ -10,29 +10,29 @@
       },
       "AWSSDK.KeyManagementService": {
         "type": "Direct",
-        "requested": "[4.1.1.2, )",
-        "resolved": "4.1.1.2",
-        "contentHash": "NnvKTRhPiWNIkk6LoVO3amRwWBimYEX43S37wbi+5Ofddg639x65p1mYUz0wsYer4SL8kO6D0015xnEOT1ykWg==",
+        "requested": "[4.1.1.4, )",
+        "resolved": "4.1.1.4",
+        "contentHash": "GsqvwrC/TXLXCmybcyOhYcyU4t42PCQWUJ/hHlRYQN+ScLaZD35afMZsR2AeTTEXZBjwBRd8ovk6K3nx/Wv1ZQ==",
         "dependencies": {
-          "AWSSDK.Core": "[4.1.1.3, 5.0.0)"
+          "AWSSDK.Core": "[4.1.3, 5.0.0)"
         }
       },
       "AWSSDK.SecretsManager": {
         "type": "Direct",
-        "requested": "[4.1.1.3, )",
-        "resolved": "4.1.1.3",
-        "contentHash": "zsdaZtBWtctdYMsXTc++THkBlrB3cSeDIEUZqRlY1oeqJ0w74r4vihyDFw9XlkCuWHz9Y8P5/8dA96dYlkfp6Q==",
+        "requested": "[4.1.1.5, )",
+        "resolved": "4.1.1.5",
+        "contentHash": "xM3FRkE7GOQ7+i71+ClsMpUPG9SFlVCcn+rzsk9y9ID6TaAmFGmKOU02csysCRdKzfNK72Fw2pmC3G/vchKLIA==",
         "dependencies": {
-          "AWSSDK.Core": "[4.1.1.3, 5.0.0)"
+          "AWSSDK.Core": "[4.1.3, 5.0.0)"
         }
       },
       "AWSSDK.SecurityToken": {
         "type": "Direct",
-        "requested": "[4.1.2, )",
-        "resolved": "4.1.2",
-        "contentHash": "H+NoKFuYYGm4pTjSb2VSN4nGpKAOgLrwxIroIeYLTxOYdmGHEA2jHkDyI8RR0Tq+DgIsLq4nj+yQXUsNrb4JPw==",
+        "requested": "[4.1.3.2, )",
+        "resolved": "4.1.3.2",
+        "contentHash": "j+Tu+3iNJrXbEmsT7f7i5caos67552Z6XNMsjWeFjHhZwkED/lvazyUm++ni9arNEf90si0Q4LSvj2vw+ETogg==",
         "dependencies": {
-          "AWSSDK.Core": "[4.1.1.3, 5.0.0)"
+          "AWSSDK.Core": "[4.1.3, 5.0.0)"
         }
       },
       "Meziantou.Analyzer": {
@@ -88,8 +88,8 @@
       },
       "AWSSDK.Core": {
         "type": "Transitive",
-        "resolved": "4.1.1.3",
-        "contentHash": "3RoXkLV9Fa9We4ZgafbWoBGhYGEeB9XJUWN7Nr0jTgQoJMhI6aIdv1QPZJ849/kl+udW/yiuRjSiA5VrU+S7bw==",
+        "resolved": "4.1.3",
+        "contentHash": "c5x9VvkpLmEFmJlySQslWzPujYqpxqZfGlogl2B7kzqwD3BAbE+62eymYDK1wPvXSWll02FmAAlz6nj07DJvsg==",
         "dependencies": {
           "AWSSDK.Extensions.Numerics": "[4.1.0, 5.0.0)",
           "System.IO.Hashing": "11.0.0"
